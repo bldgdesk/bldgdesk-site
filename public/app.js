@@ -111,7 +111,7 @@ async function home() {
     <div><p>Deals that never reach the open market, offered by owners and their brokers. Browse what is on the desk, sign one confidentiality agreement per deal, and open its deal room.</p>
       <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div></div>
   </section>
-  ${tape(listings, 'Latest deals')}
+  ${total ? tape(listings, 'Latest deals') : '<div class="empty"><h3>Nothing is on the desk yet</h3><p class="muted">The first deals are being reviewed. Save a buy box to be told when one that fits you is listed, or list a deal of your own.</p><div class="row"><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a class="btn ghost" href="/list">List a deal</a></div></div>'}
   ${total > listings.length ? `<p class="pager"><span class="muted small">Showing ${listings.length} of ${total}</span><a href="/deals">See every deal</a></p>` : ''}
   <ol class="steps">
     <li><h3>Find a deal</h3><p class="muted">Every deal shows the market, size, asking price and cap rate. The address and the seller stay hidden.</p></li>
@@ -238,7 +238,6 @@ async function deal(id) {
       : `${l.my_offer ? `<p class="small">Your offer: <b>${money(l.my_offer.price)}</b>, ${esc(l.my_offer.status)}. <a href="#offer">See it</a></p>` : ''}
          <button class="btn ghost" id="watch">${l.watching ? 'Remove from watchlist' : 'Save to watchlist'}</button>
          ${locked ? '<a class="btn" href="#room">Sign to open the deal room</a>' : `<a class="btn" href="#offer">${l.my_offer && ['submitted', 'countered'].includes(l.my_offer.status) ? 'Revise your offer' : 'Submit an offer'}</a>`}`}
-    <a href="/underwrite?deal=${l.id}">Underwrite this deal</a>
     ${l.published_at ? `<p class="small muted">Listed ${day(l.published_at)}</p>` : ''}
   </aside></div>${a.owner ? '<div id="after"></div>' : ''}`;
   const w = $('#watch'); if (w) w.onclick = () => act(w, async () => { if (needLogin()) return; await api(l.watching ? 'DELETE' : 'POST', `/api/listings/${id}/watch`); toast(l.watching ? 'Removed from watchlist' : 'Saved to watchlist'); render(); });
@@ -664,7 +663,7 @@ function stateMap(m) {
 function pricing() {
   const c = S.cfg, pro = S.me && S.me.plan === 'pro';
   main.innerHTML = `<h1>Pricing</h1><p class="muted">Listing a deal is always free.</p>
-  <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li><li>Underwriting tool and 1031 exchange tracker</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
+  <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li><li>1031 exchange tracker</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
   <div><h2>Pro</h2><p class="p">${esc(c.proPriceLabel)}</p><ul><li>Everything in Free</li><li>The seller's direct phone and email in every deal room you open</li>${c.earlyHours ? `<li>Every new deal ${c.earlyHours} hours before it opens to all members</li>` : ''}<li>Up to 20 buy boxes</li>${c.nycData ? '<li>Unlimited New York City property reports and the air rights screen</li>' : ''}</ul>
   ${pro ? '<p><b>You are on Pro.</b></p>' : c.billingEnabled ? '<button class="btn" id="up">Upgrade to Pro</button>' : c.contactEmail ? `<a class="btn" href="mailto:${esc(c.contactEmail)}?subject=${encodeURIComponent('Pro membership')}">Request Pro by email</a>` : '<p class="muted">Online sign-up for Pro opens soon.</p>'}</div></div>`;
   const up = $('#up'); if (up) up.onclick = async () => { if (needLogin()) return; try { location.href = (await api('POST', '/api/billing/checkout')).url; } catch (e) { toast(e.message, true); } };
@@ -915,7 +914,7 @@ const routes = [
   [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
-  [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/underwrite$/, underwrite], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage],
+  [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage],
   [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/verify$/, verify], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
 ];
 async function refreshMe() { const m = await api('GET', '/api/me'); S.me = m.user; S.unread = m.unread; S.referrals = m.referrals; }
