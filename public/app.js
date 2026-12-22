@@ -1,0 +1,952 @@
+'use strict';
+/* Single-page front end. No build step, no dependencies. */
+const S = { me: null, cfg: null, unread: 0, referrals: 0 };
+const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } } };
+const main = document.getElementById('main');
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (n) => (n == null ? '—' : '$' + Number(n).toLocaleString('en-US'));
+const short = (n) => (n == null ? '—' : n >= 1e6 ? '$' + (n / 1e6).toFixed(2) + 'M' : '$' + Math.round(n / 1e3) + 'K');
+const pct = (n) => (n == null ? '—' : Number(n).toFixed(2) + '%');
+const plural = (n, one, many) => `${Number(n || 0).toLocaleString('en-US')} ${Number(n) === 1 ? one : many}`;
+// Reads figures as people type them: "$12,500,000", "9.2M", "750k", "5 million", "18 units". Returns null for blank and NaN when unreadable.
+function parseFigure(v) {
+  let t = String(v ?? '').trim().toLowerCase().replace(/[$,\s]/g, '');
+  if (!t) return null;
+  t = t.replace(/(units?|keys?|sf|sqft|squarefeet|%|percent|days?|years?|yrs?|x)$/, '');
+  const m = t.match(/^(-?\d*\.?\d+)(k|thousand|m|mm|mil|mn|million|b|bn|billion)?$/);
+  if (!m) return NaN;
+  return Number(m[1]) * ({ k: 1e3, thousand: 1e3, m: 1e6, mm: 1e6, mil: 1e6, mn: 1e6, million: 1e6, b: 1e9, bn: 1e9, billion: 1e9 }[m[2]] || 1);
+}
+const size = (l) => (l.units ? `${l.units.toLocaleString()} ${l.asset_type === 'Hospitality' ? 'keys' : 'units'}` : l.sqft ? `${l.sqft.toLocaleString()} SF` : '—');
+const day = (s) => (s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '');
+const when = (s) => (s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '');
+const bytes = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+const STATUS = { draft: ['Draft', 'quiet'], pending: ['In review', 'hold'], live: ['Live', 'live'], under_contract: ['Under contract', 'hold'], sold: ['Sold', 'quiet'], withdrawn: ['Withdrawn', 'quiet'], rejected: ['Needs changes', 'stamp'] };
+const tag = (status) => `<span class="tag ${STATUS[status][1]}">${STATUS[status][0]}</span>`;
+const redact = (cls = '') => `<span class="redact ${cls}" role="img" title="Shown after you sign the confidentiality agreement" aria-label="Hidden until you sign the confidentiality agreement"></span>`;
+
+function toast(msg, err) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; }, err ? 15000 : 3500); // errors stay long enough to read; a click dismisses them
+}
+document.getElementById('toast').addEventListener('click', (e) => { e.currentTarget.className = ''; });
+// Runs a button's action once: the button is disabled while it works, and any error is shown.
+async function act(btn, fn) {
+  if (btn.disabled) return; btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
+}
+async function api(method, url, body) {
+  const opt = { method, headers: {}, credentials: 'same-origin' };
+  if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(url, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(data.error || 'Something went wrong. Try again.'); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+const formData = (form) => {
+  const o = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === 'checkbox') { if (el.dataset.multi) { (o[el.name] ||= []); if (el.checked) o[el.name].push(el.value); } else o[el.name] = el.checked; }
+    else o[el.name] = el.value;
+  }
+  return o;
+};
+function onSubmit(form, fn) {
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = $('button[type=submit]', form); if (btn) btn.disabled = true;
+    $$('[aria-invalid]', form).forEach((el) => el.removeAttribute('aria-invalid'));
+    try { await fn(formData(form)); }
+    catch (err) {
+      toast(err.message, true);
+      const bad = err.data && err.data.field && form.elements[err.data.field]; // point at the field the server could not accept
+      if (bad && bad.focus) { bad.setAttribute('aria-invalid', 'true'); bad.focus(); }
+    } finally { if (btn) btn.disabled = false; }
+  });
+  form.addEventListener('input', (e) => e.target.removeAttribute && e.target.removeAttribute('aria-invalid'));
+}
+function go(path) { history.pushState(null, '', path); render(); }
+const needLogin = () => { if (!S.me) { go('/login?next=' + encodeURIComponent(location.pathname + location.search)); return true; } return false; };
+const opts = (arr, sel, any) => (any ? `<option value="">${any}</option>` : '') + arr.map((a) => { const [v, t] = Array.isArray(a) ? a : [a, a]; return `<option value="${esc(v)}"${String(sel ?? '') === String(v) ? ' selected' : ''}>${esc(t)}</option>`; }).join('');
+
+function nav() {
+  const here = location.pathname;
+  const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/property' && (here === '/air-rights' || here === '/rankings'));
+  const a = (href, text) => `<a href="${href}"${cur(href) ? ' aria-current="page"' : ''}>${text}</a>`;
+  $('#nav').innerHTML = a('/deals', 'Deals') + a('/markets', 'Markets') + (S.cfg.nycData ? a('/property', 'NYC records') : '') + a('/lenders', 'Lenders') + a('/list', 'List a deal') + a('/pricing', 'Pricing') +
+    (S.me
+      ? (S.me.role === 'admin' ? a('/admin', 'Admin') : '') + `<a href="/dashboard"${cur('/dashboard') ? ' aria-current="page"' : ''}>Dashboard${S.unread ? `<span class="dot" aria-label="${plural(S.unread, 'unread alert', 'unread alerts')}">${S.unread}</span>` : ''}</a><button class="linkbtn" id="logout">Sign out</button>`
+      : a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
+  const lo = $('#logout'); if (lo) lo.onclick = async () => { await api('POST', '/api/auth/logout'); S.me = null; S.unread = 0; go('/'); };
+  const ct = $('#contact'); if (ct) ct.innerHTML = S.cfg.contactEmail ? `<a href="mailto:${esc(S.cfg.contactEmail)}">Contact</a>` : '';
+}
+
+// ------------------------------------------------------------ the tape
+function tape(listings, caption, opt = {}) {
+  if (!listings.length) return `<div class="empty"><h3>No deals match these filters</h3><p class="muted">Widen the filters, or save the search as a buy box and we will alert you when a matching deal is listed.</p><div class="row"><a class="btn ghost" href="/deals">Clear filters</a></div></div>`;
+  return `<table class="tape">${caption ? `<caption>${caption}</caption>` : ''}
+  <thead><tr><th>No.</th><th>Deal</th><th>Market</th><th>Type</th><th class="num">Size</th><th class="num">Asking</th><th class="num">Cap rate</th><th>Offered by</th><th>Address</th></tr></thead>
+  <tbody>${listings.map((l) => `<tr data-href="/deals/${l.id}">
+    <td class="no" data-label="No.">${l.deal_no}</td>
+    <td class="c-title"><a href="/deals/${l.id}">${esc(l.title)}</a>${l.status === 'under_contract' ? tag('under_contract') : ''}${l.early ? '<span class="tag live">Early access</span>' : ''}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.is_portfolio ? '<span class="tag quiet">Portfolio</span>' : ''}${l.is_sample ? '<span class="tag quiet">Sample</span>' : ''}</td>
+    <td data-label="Market">${esc(l.city)}, ${l.state}</td><td data-label="Type">${esc(l.asset_type)}</td>
+    <td class="num" data-label="Size">${size(l)}</td><td class="num" data-label="Asking">${short(l.price)}</td><td class="num" data-label="Cap rate">${pct(l.cap_rate)}</td>
+    <td class="c-src">${esc(l.deal_type_label)}</td><td class="c-addr" data-label="Address">${opt.open ? '<span class="tag live">Open to you</span>' : redact()}</td></tr>`).join('')}</tbody></table>
+  ${opt.open ? '' : '<p class="hint">A black bar marks what is shown after you sign the confidentiality agreement for that deal.</p>'}`;
+}
+main.addEventListener('click', (e) => {
+  const tr = e.target.closest('tr[data-href]');
+  if (tr && !e.target.closest('a,button,input,select')) go(tr.dataset.href);
+});
+
+// ------------------------------------------------------------ pages
+async function home() {
+  const { listings, total } = await api('GET', '/api/listings?per=8');
+  main.innerHTML = `
+  <section class="hero">
+    <div><h1>Off-market buildings, on one desk.</h1></div>
+    <div><p>Deals that never reach the open market, offered by owners and their brokers. Browse what is on the desk, sign one confidentiality agreement per deal, and open its deal room.</p>
+      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div></div>
+  </section>
+  ${tape(listings, 'Latest deals')}
+  ${total > listings.length ? `<p class="pager"><span class="muted small">Showing ${listings.length} of ${total}</span><a href="/deals">See every deal</a></p>` : ''}
+  <ol class="steps">
+    <li><h3>Find a deal</h3><p class="muted">Every deal shows the market, size, asking price and cap rate. The address and the seller stay hidden.</p></li>
+    <li><h3>Sign the confidentiality agreement</h3><p class="muted">One signature opens that deal's room: the address, the seller's notes and the documents the seller has uploaded.</p></li>
+    <li><h3>Deal with the seller</h3><p class="muted">Message the owner or their broker through the site and submit an offer with your price, deposit and timing.</p></li>
+  </ol>
+  <section class="band"><div><h2>Tell us what you buy</h2><p class="muted">Save a buy box and get an alert the day a matching deal is listed.</p></div>
+    <a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a></section>`;
+}
+
+async function deals() {
+  const p = new URLSearchParams(location.search), c = S.cfg, g = (k) => p.get(k) || '';
+  const data = await api('GET', '/api/listings?' + p.toString());
+  const pages = Math.max(1, Math.ceil(data.total / data.per));
+  const link = (pg) => { const n = new URLSearchParams(p); n.set('page', pg); return '/deals?' + n; };
+  main.innerHTML = `<h1>Deals</h1>
+  <form class="filters" id="f">
+    <div class="wide"><label for="q">Search</label><input id="q" name="q" value="${esc(g('q'))}" placeholder="City, state or keyword"></div>
+    <div><label for="st">State</label><select id="st" name="state">${opts(c.states, g('state'), 'Any')}</select></div>
+    <div><label for="at">Property type</label><select id="at" name="asset_type">${opts(c.assetTypes, g('asset_type'), 'Any')}</select></div>
+    <div><label for="dt">Offered by</label><select id="dt" name="deal_type">${opts(Object.entries(c.dealTypes), g('deal_type'), 'Any')}</select></div>
+    <div><label for="so">Sort</label><select id="so" name="sort">${opts([['newest', 'Newest'], ['price_asc', 'Price, low to high'], ['price_desc', 'Price, high to low'], ['cap_desc', 'Cap rate'], ['units_desc', 'Units']], g('sort') || 'newest')}</select></div>
+    <div><label for="pmin">Min price</label><input id="pmin" name="price_min" inputmode="numeric" value="${esc(g('price_min'))}"></div>
+    <div><label for="pmax">Max price</label><input id="pmax" name="price_max" inputmode="numeric" value="${esc(g('price_max'))}"></div>
+    <div><label for="um">Min units</label><input id="um" name="units_min" inputmode="numeric" value="${esc(g('units_min'))}"></div>
+    <div><label for="cm">Min cap rate %</label><input id="cm" name="cap_min" inputmode="decimal" value="${esc(g('cap_min'))}"></div>
+    <div><label class="check"><input type="checkbox" name="portfolio" ${g('portfolio') === '1' ? 'checked' : ''}><span>Portfolios only</span></label></div>
+    <div class="row"><button class="btn" type="submit">Apply filters</button><a href="/deals">Clear</a></div>
+  </form>
+  <div class="pager"><span class="muted small">${plural(data.total, 'deal', 'deals')}${data.total ? `, page ${data.page} of ${pages}` : ''}</span><button class="btn ghost sm" id="savebox">Save this search as a buy box</button></div>
+  ${tape(data.listings)}
+  ${pages > 1 ? `<div class="pager"><span></span><span class="row">${data.page > 1 ? `<a class="btn ghost sm" href="${link(data.page - 1)}">Previous</a>` : ''}${data.page < pages ? `<a class="btn ghost sm" href="${link(data.page + 1)}">Next</a>` : ''}</span></div>` : ''}`;
+  $('#f').addEventListener('submit', (e) => {
+    e.preventDefault(); const o = formData(e.target), n = new URLSearchParams();
+    $$('[aria-invalid]', e.target).forEach((el) => el.removeAttribute('aria-invalid'));
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'portfolio') { if (v) n.set(k, '1'); continue; }
+      if (!v || (k === 'sort' && v === 'newest')) continue;
+      if (/price|units|cap/.test(k)) {
+        const f = parseFigure(v); // an unreadable figure stops the search, so it is never run as if no limit was set
+        if (Number.isNaN(f)) { const el = e.target.elements[k]; el.setAttribute('aria-invalid', 'true'); el.focus(); toast(`We could not read "${v}". Enter a number such as 5,000,000 or 5M.`, true); return; }
+        n.set(k, String(f));
+      } else n.set(k, v);
+    }
+    go('/deals' + (n.toString() ? '?' + n : ''));
+  });
+  $('#savebox').onclick = async () => {
+    if (!S.me) store.set('saveSearch', '1'); // carry the request through sign-in
+    if (needLogin()) return;
+    if (!g('asset_type') && !g('state') && !g('price_min') && !g('price_max')) { toast('Choose a property type, a state or a price range first, then save the search.', true); return; }
+    try {
+      await api('POST', '/api/criteria', { name: [g('asset_type') || 'Any type', g('state') || 'any state'].join(', '), asset_types: g('asset_type') ? [g('asset_type')] : [], states: g('state') ? [g('state')] : [], deal_types: g('deal_type') ? [g('deal_type')] : [], price_min: g('price_min'), price_max: g('price_max'), units_min: g('units_min'), cap_min: g('cap_min') });
+      toast('Saved as a buy box. Alerts are on.');
+    } catch (err) { toast(err.message, true); }
+  };
+  if (S.me && store.get('saveSearch')) { store.set('saveSearch', ''); $('#savebox').click(); }
+}
+
+const ndaText = () => { const site = esc(S.cfg.siteName), fee = esc(String(S.cfg.feePct)); return `<p><b>Summary.</b> You agree to keep this deal confidential, not to go around ${site} or the listing party, and to pay ${site} a fee of ${fee}% of the purchase price at closing if you or an affiliate buys this property.</p>
+<p><b>Confidentiality, non-circumvention and fee agreement.</b> By signing, you ("Buyer") agree with the seller of this property, with any broker listing it (together, the "Listing Party"), and with the operator of ${site} ("${site}"), as follows.</p>
+<p>1. <b>Confidential information.</b> All information in the deal room, including the property address, the identity of the owner, rent rolls, financial statements and offering materials, and the fact that the property is available (the "Information"), is confidential. Buyer will use it only to evaluate a purchase of the property.</p>
+<p>2. <b>Permitted sharing.</b> Buyer may share the Information only with its partners, lenders, attorneys and advisers who need it for that evaluation and who are bound to keep it confidential. Buyer is responsible for any breach by them.</p>
+<p>3. <b>No contact.</b> Buyer will not contact the property's owner, tenants, staff or lenders, or visit the property, except through ${site} or with the Listing Party's consent.</p>
+<p>4. <b>Non-circumvention.</b> For 24 months from the date of signing, Buyer will not, directly or through an affiliate, partner, nominee or anyone acting with it, buy, contract to buy, finance, lease as a whole, or acquire any interest in the property or in the entity that owns it, or negotiate with the owner about doing so, except in a transaction in which ${site} and the Listing Party are recognised and paid as this agreement and the listing provide.</p>
+<p>5. <b>${site} fee.</b> If, within 24 months from the date of signing, Buyer or anyone described in paragraph 4 closes on the purchase of the property, of any part of it, or of a controlling interest in the entity that owns it, Buyer will pay ${site} a fee equal to ${fee}% of the gross purchase price. The fee is earned at closing, is due at closing, and will be shown on the closing statement. It is owed whether or not the deal was completed through the site, and it is separate from, and in addition to, any commission owed to a listing or cooperating broker. No fee is owed if no closing occurs.</p>
+<p>6. <b>Capacity.</b> Buyer is acting as a principal, or as a licensed broker for a principal it has named to the Listing Party. Buyer will not claim a commission from the seller unless the seller has agreed to one in writing.</p>
+<p>7. <b>No warranty.</b> The Information is provided without any representation or warranty. Buyer will rely on its own review. Nothing in the Information is an offer, and no one is bound to sell until a contract is signed.</p>
+<p>8. <b>Return.</b> On request, Buyer will delete or return the Information and confirm that it has done so.</p>
+<p>9. <b>Remedies.</b> Money damages may not be enough for a breach of paragraphs 1 to 4, so a court may also order Buyer to comply. If Buyer breaches paragraph 4 or does not pay the fee when due, Buyer will also pay interest at 9% a year and the reasonable legal fees and costs of collecting it.</p>
+<p>10. <b>Who may enforce.</b> The seller, the Listing Party and ${site} may each enforce this agreement.</p>
+<p>11. <b>Term.</b> The confidentiality obligations last two years from the date of signing. Paragraphs 4, 5 and 9 apply to any closing within their 24-month period and survive until the fee is paid.</p>
+<p>12. <b>General.</b> New York law governs this agreement, and disputes will be heard in the state or federal courts in New York County. Buyer agrees that typing its name and submitting this form is its signature, recorded with the date, time and network address, and has the same effect as a signature on paper.</p>`; };
+
+async function deal(id) {
+  let l;
+  try { l = (await api('GET', `/api/listings/${id}`)).listing; }
+  catch (e) {
+    if (!(e.data && e.data.early)) throw e;
+    main.innerHTML = `<div class="empty"><h1>This deal is in early access</h1><p class="muted">Buyers whose buy box matches it, and Pro members, see a new deal first. It opens to every member within a day.</p><div class="row">${S.me ? '<a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a href="/pricing">See Pro</a>' : `<a class="btn" href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a>`}<a href="/deals">Browse deals</a></div></div>`;
+    return;
+  }
+  const a = l.access, locked = !a.unlocked, here = encodeURIComponent(location.pathname);
+  main.innerHTML = `<div class="deal"><div>
+    <p class="muted small"><a href="/deals">Deals</a> / ${l.deal_no} ${tag(l.status)}${l.early ? '<span class="tag live">Early access</span>' : ''}${l.is_sample ? '<span class="tag quiet">Sample</span>' : ''}</p>
+    <h1>${esc(l.title)}</h1>
+    <p class="muted">${esc(l.city)}, ${l.state} &nbsp;|&nbsp; ${esc(l.asset_type)} &nbsp;|&nbsp; ${esc(l.deal_type_label)}${l.is_portfolio ? ` &nbsp;|&nbsp; Portfolio${l.property_count ? ` of ${l.property_count}` : ''}` : ''}</p>
+    ${l.early && !a.owner ? `<p class="note info">Early access. You are seeing this deal before it opens to every member on ${when(l.public_at)}.</p>` : ''}
+    <dl class="facts">
+      <div><dt>Asking price</dt><dd>${money(l.price)}</dd></div><div><dt>Cap rate</dt><dd>${pct(l.cap_rate)}</dd></div>
+      <div><dt>Net operating income</dt><dd>${money(l.noi)}</dd></div><div><dt>Size</dt><dd>${size(l)}</dd></div>
+      ${l.units && l.price ? `<div><dt>Price per unit</dt><dd>${money(Math.round(l.price / l.units))}</dd></div>` : ''}
+      ${l.sqft && l.price ? `<div><dt>Price per SF</dt><dd>${money(Math.round(l.price / l.sqft))}</dd></div>` : ''}
+      ${l.sqft && l.units ? `<div><dt>Building area</dt><dd>${l.sqft.toLocaleString()} SF</dd></div>` : ''}
+      ${l.year_built ? `<div><dt>Year built</dt><dd>${l.year_built}</dd></div>` : ''}
+    </dl>
+    ${l.photos.length ? `<div class="photos">${l.photos.map((p) => `<img src="${p.url}" alt="Photo of the property" loading="lazy">`).join('')}</div>` : ''}
+    <p class="pre">${esc(l.summary)}</p>
+    <section class="room" id="room">
+      <header><h2>Deal room</h2><span class="tag ${locked ? 'stamp' : 'live'}">${locked ? 'Confidential' : 'Open to you'}</span></header>
+      <div class="body">
+        <dl class="kv">
+          <dt>Address</dt><dd>${locked ? redact('long') : esc(l.address)}</dd>
+          <dt>${l.deal_type === 'broker' ? 'Listing broker' : 'Seller contact'}</dt><dd>${l.contact ? `${esc(l.contact.name)}${l.contact.company ? `, ${esc(l.contact.company)}` : ''}${l.contact.license ? ` <span class="muted small">(license ${esc(l.contact.license)})</span>` : ''}${l.contact.phone ? `, ${esc(l.contact.phone)}` : ''}${l.contact.email ? `, <a href="mailto:${esc(l.contact.email)}">${esc(l.contact.email)}</a>` : ''}` : locked ? redact() : `Message the seller below. Their direct phone and email are shown to Pro members, and to you once the seller accepts your offer. <a href="/pricing">See Pro</a>`}</dd>
+          <dt>Documents</dt><dd>${locked ? `${l.doc_count ? `${plural(l.doc_count, 'file', 'files')} ` : ''}${redact('short')}` : (l.docs.length ? l.docs.map((d) => `<div><a href="${d.url}">${esc(d.name)}</a> <span class="muted small">${bytes(d.size)}</span></div>`).join('') : 'None uploaded yet')}</dd>
+          ${locked ? '' : `<dt>Seller's notes</dt><dd class="pre">${esc(l.details) || '—'}</dd>${l.fee_terms ? `<dt>Commission terms</dt><dd>${esc(l.fee_terms)}</dd>` : ''}`}
+          ${l.coop ? `<dt>Buyers' brokers</dt><dd>${l.coop === 'open' ? 'Welcome' : 'Principals only'}</dd>` : ''}
+          ${!locked && S.cfg.nycData && l.state === 'NY' ? `<dt>Public records</dt><dd><a href="/property?q=${encodeURIComponent(l.address)}">Look up this building's ownership, debt and violations</a> <span class="muted small">(New York City only)</span></dd>` : ''}
+        </dl>
+        ${locked ? `<div id="nda">${S.me ? `
+          <div class="ndatext" tabindex="0">${ndaText()}</div>
+          <form id="ndaform" class="stack">
+            <div><label for="sn">Type your full name to sign</label><input id="sn" name="signed_name" autocomplete="name" required placeholder="${esc(S.me.name)}"></div>
+            <label class="check"><input type="checkbox" name="agree" required><span>I agree to this confidentiality agreement</span></label>
+            <button class="btn" type="submit">Sign and open the deal room</button>
+          </form>` : `<p class="muted">Create a free account and sign the confidentiality agreement to see the address, the documents and the seller's notes, and to message the seller.</p>
+          <div class="row"><a class="btn" href="/signup?next=${here}">Create account</a><a href="/login?next=${here}">Sign in</a></div>`}</div>` : ''}
+      </div>
+    </section>
+    ${a.owner ? '' : '<div id="after"></div>'}
+  </div>
+  <aside class="side stack${a.owner ? ' own' : ''}">
+    <div><div class="muted small">Asking</div><div class="price">${money(l.price)}</div></div>
+    ${a.owner ? `<p class="small muted">${l.viewer_is_admin ? 'You are viewing this deal as an admin.' : 'This is your deal.'} ${plural(l.views, 'view', 'views')}, ${plural(l.nda_count, 'signed agreement', 'signed agreements')}, ${plural(l.match_count, 'matching buy box', 'matching buy boxes')}.${l.days_left != null ? ` Comes off the list in ${plural(l.days_left, 'day', 'days')} unless you confirm it.` : ''}</p>${l.review_note ? `<p class="note small">${esc(l.review_note)}</p>` : ''}<a class="btn" href="/list/${l.id}">Edit deal</a>`
+      : `${l.my_offer ? `<p class="small">Your offer: <b>${money(l.my_offer.price)}</b>, ${esc(l.my_offer.status)}. <a href="#offer">See it</a></p>` : ''}
+         <button class="btn ghost" id="watch">${l.watching ? 'Remove from watchlist' : 'Save to watchlist'}</button>
+         ${locked ? '<a class="btn" href="#room">Sign to open the deal room</a>' : `<a class="btn" href="#offer">${l.my_offer && ['submitted', 'countered'].includes(l.my_offer.status) ? 'Revise your offer' : 'Submit an offer'}</a>`}`}
+    <a href="/underwrite?deal=${l.id}">Underwrite this deal</a>
+    ${l.published_at ? `<p class="small muted">Listed ${day(l.published_at)}</p>` : ''}
+  </aside></div>${a.owner ? '<div id="after"></div>' : ''}`;
+  const w = $('#watch'); if (w) w.onclick = () => act(w, async () => { if (needLogin()) return; await api(l.watching ? 'DELETE' : 'POST', `/api/listings/${id}/watch`); toast(l.watching ? 'Removed from watchlist' : 'Saved to watchlist'); render(); });
+  const nf = $('#ndaform'); if (nf) onSubmit(nf, async (o) => { await api('POST', `/api/listings/${id}/nda`, o); toast('Signed. The deal room is open.'); render(); });
+  dealExtras(l);
+  if (a.owner) await ownerPanel(l); else if (a.signed) buyerPanel(l);
+}
+// Share links for a public deal, and the analyst box. Only the public title and link are shared.
+function dealExtras(l) {
+  const room = $('#room'); if (!room) return;
+  let html = '';
+  if (l.status === 'live' && !l.early) {
+    const url = `${location.origin}/deals/${l.id}`, text = `${l.title}, ${l.city}, ${l.state} (${l.deal_no})`;
+    html += `<p class="share small"><span class="muted">Share this deal</span><a href="https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(text)}&body=${encodeURIComponent(url)}">Email</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button></p>`;
+  }
+  if (S.cfg.analyst) {
+    const pro = S.me && (S.me.plan === 'pro' || S.me.role === 'admin');
+    html += `<fieldset class="analyst"><legend>Ask the analyst</legend>${pro
+      ? `<form id="askf" class="stack"><label for="askq">Your question about this deal</label><textarea id="askq" name="question" rows="2" maxlength="600" required placeholder="What is the price per unit, and what cap rate do I get at 5% under asking?"></textarea><div><button class="btn ghost" type="submit">Ask</button></div></form><div id="askout" class="answer" aria-live="polite"></div><p class="muted small">Answers are written by an AI model from the figures on this page${l.access.unlocked ? " and the seller's notes" : ''}. The address and the seller's name are never sent. Check every number before you rely on it.</p>`
+      : `<p class="muted">Ask a question about this deal's numbers and get a written answer that shows its arithmetic. Part of Pro.</p><a class="btn ghost" href="${S.me ? '/pricing' : `/login?next=${encodeURIComponent(location.pathname)}`}">${S.me ? 'See Pro' : 'Sign in'}</a>`}</fieldset>`;
+  }
+  if (!html) return;
+  room.insertAdjacentHTML('afterend', html);
+  const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
+  const f = $('#askf'); if (f) onSubmit(f, async (o) => { const out = $('#askout'); out.textContent = 'Working on it. This takes a few seconds.'; try { out.textContent = (await api('POST', `/api/listings/${l.id}/analyst`, o)).answer; } catch (e) { out.textContent = ''; throw e; } });
+}
+async function thread(el, listingId, buyerId) {
+  const qs = buyerId ? `?buyer=${buyerId}` : '', fid = `mb${listingId}_${buyerId || ''}`;
+  const load = async () => {
+    const { messages } = await api('GET', `/api/listings/${listingId}/messages${qs}`);
+    $('.thread', el).innerHTML = messages.length ? messages.map((m) => `<div class="msg"><b>${esc(m.sender_id === S.me.id ? 'You' : m.sender_name)}</b><time>${when(m.created_at)}</time><p>${esc(m.body)}</p></div>`).join('') : '<p class="muted small">No messages yet.</p>';
+    $('.thread', el).scrollTop = 1e6;
+  };
+  el.innerHTML = `<div class="thread" tabindex="0"></div><form class="stack"><label for="${fid}">Message</label><textarea id="${fid}" name="body" required maxlength="4000"></textarea><div class="hint">Up to 4,000 characters.</div><button class="btn sm" type="submit">Send message</button></form>`;
+  onSubmit($('form', el), async (o) => { await api('POST', `/api/listings/${listingId}/messages${qs}`, o); $('textarea', el).value = ''; toast('Message sent'); await load(); });
+  await load();
+}
+const offerTerms = (o) => [o.deposit ? `${money(o.deposit)} deposit` : '', o.dd_days ? `${o.dd_days} days diligence` : '', o.closing_days ? `${o.closing_days} days to close` : '', esc(o.financing || '')].filter(Boolean).join(', ');
+function buyerPanel(l) {
+  const mo = l.my_offer, open = mo && ['submitted', 'countered'].includes(mo.status);
+  $('#after').innerHTML = `
+  <fieldset><legend>Messages with the seller</legend><div id="th"></div></fieldset>
+  <fieldset id="offer"><legend>${open ? 'Your offer' : 'Submit an offer'}</legend>
+    ${mo ? `<dl class="kv"><dt>Your offer</dt><dd><b>${money(mo.price)}</b> ${offerTerms(mo) ? `<span class="muted">${offerTerms(mo)}</span>` : ''}</dd><dt>Status</dt><dd>${esc(mo.status[0].toUpperCase() + mo.status.slice(1))} <span class="muted small">${day(mo.created_at)}</span></dd>
+      ${mo.status === 'countered' ? `<dt>Seller's counter</dt><dd><b>${money(mo.counter_price)}</b>${mo.counter_note ? `<div class="pre">${esc(mo.counter_note)}</div>` : ''}</dd>` : ''}
+      ${mo.status === 'accepted' ? '<dt>Next step</dt><dd>The seller\'s contact details are now shown in the deal room. Arrange the contract directly with the seller.</dd>' : ''}</dl>
+      ${open ? `<div class="row">${mo.status === 'countered' ? `<button class="btn sm" data-offer="${mo.id}" data-to="accepted" data-say="Counter accepted">Accept the counter</button>` : ''}<button class="btn quiet sm" data-offer="${mo.id}" data-to="withdrawn" data-say="Offer withdrawn" data-ask="Withdraw your offer?">Withdraw offer</button></div><h3 class="sub">Revise your offer</h3><p class="hint">A new offer replaces the one above.</p>` : ''}` : ''}
+    ${l.status !== 'live' ? '<p class="muted">This deal is not taking offers right now.</p>' : mo && mo.status === 'accepted' ? '' : `<form id="of" class="form"><div class="grid">
+      <div><label for="op">Offer price</label><input id="op" name="price" inputmode="decimal" required placeholder="9,200,000 or 9.2M"></div>
+      <div><label for="od">Deposit</label><input id="od" name="deposit" inputmode="decimal"></div>
+      <div><label for="odd">Due diligence, days</label><input id="odd" name="dd_days" inputmode="numeric"></div>
+      <div><label for="oc">Days to close after due diligence</label><input id="oc" name="closing_days" inputmode="numeric"></div>
+      <div class="full"><label for="ofi">Financing</label><select id="ofi" name="financing">${opts(['All cash', 'Financed, no contingency', 'Financing contingency', 'Assumption of existing debt'])}</select></div>
+      <div class="full"><label for="on">Notes for the seller</label><textarea id="on" name="notes" maxlength="2000"></textarea></div>
+    </div><p class="hint">An offer here is a non-binding expression of interest. Nothing is binding until a contract is signed.</p><p><button class="btn" type="submit">${open ? 'Send revised offer' : 'Submit offer'}</button></p></form>`}
+  </fieldset>`;
+  thread($('#th'), l.id);
+  const of = $('#of'); if (of) onSubmit(of, async (o) => {
+    try { await api('POST', `/api/listings/${l.id}/offers`, o); }
+    catch (e) { if (!(e.data && e.data.confirm) || !confirm(`${e.message}\n\nSubmit it anyway?`)) throw e; await api('POST', `/api/listings/${l.id}/offers`, { ...o, confirm: true }); }
+    toast(open ? 'Revised offer sent to the seller' : 'Offer sent to the seller'); render();
+  });
+  bindOffers();
+}
+async function ownerPanel(l) {
+  const [{ ndas }, { offers }] = await Promise.all([api('GET', `/api/listings/${l.id}/ndas`), api('GET', `/api/offers?listing=${l.id}`)]);
+  const mine = offers.filter((o) => o.listing_id === l.id);
+  $('#after').innerHTML = `
+  <fieldset><legend>Buyers who signed</legend>${ndas.length ? `<div class="scroll"><table class="list"><thead><tr><th>Buyer</th><th>Contact</th><th>Signed</th><th></th></tr></thead><tbody>
+    ${ndas.map((n) => `<tr><td>${esc(n.signed_name)}${n.pof_verified ? '<span class="tag live">Funds verified</span>' : ''}${n.all_cash ? '<span class="tag quiet">Cash buyer</span>' : ''}<div class="muted small">${esc(n.company || '')} ${n.role === 'broker' ? '(broker)' : ''}</div>${n.buyer_profile ? `<div class="small pre">${esc(n.buyer_profile)}</div>` : ''}</td><td>${esc(n.email)}<div class="muted small">${esc(n.phone || '')}</div></td><td class="nowrap">${day(n.created_at)}</td><td class="acts"><button class="btn ghost sm" data-buyer="${n.user_id}">Open messages</button></td></tr>`).join('')}
+    </tbody></table></div><div id="th"></div>` : '<p class="muted">No one has signed yet.</p>'}</fieldset>
+  <fieldset><legend>Offers</legend>${offersTable(mine, true)}</fieldset>`;
+  $$('[data-buyer]').forEach((b) => { b.onclick = () => thread($('#th'), l.id, b.dataset.buyer); });
+  bindOffers();
+}
+function offersTable(offers, seller, showDeal) {
+  if (!offers.length) return '<p class="muted">No offers yet.</p>';
+  const open = (o) => ['submitted', 'countered'].includes(o.status);
+  return `<div class="scroll"><table class="list"><thead><tr>${showDeal || !seller ? '<th>Deal</th>' : ''}${seller ? '<th>Buyer</th>' : ''}<th class="right">Price</th><th>Terms</th><th>Status</th><th></th></tr></thead><tbody>${offers.map((o) => `<tr>
+    ${showDeal || !seller ? `<td><a href="/deals/${o.listing_id}">${esc(o.title)}</a></td>` : ''}
+    ${seller ? `<td>${esc(o.buyer_name)}<div class="muted small">${esc(o.buyer_company || '')} ${esc(o.buyer_email || '')}</div></td>` : ''}
+    <td class="right">${money(o.price)}</td>
+    <td class="small wide">${offerTerms(o)}${o.notes ? `<div class="muted pre">${esc(o.notes)}</div>` : ''}${o.status === 'countered' ? `<div><b>${seller ? 'Your counter' : "Seller's counter"}: ${money(o.counter_price)}</b>${o.counter_note ? `<div class="pre">${esc(o.counter_note)}</div>` : ''}</div>` : ''}</td>
+    <td>${esc(o.status[0].toUpperCase() + o.status.slice(1))}<div class="muted small nowrap">${day(o.created_at)}</div></td>
+    <td class="acts">${!open(o) ? '' : seller
+      ? `<div class="row">${o.status === 'submitted' ? `<button class="btn sm" data-offer="${o.id}" data-to="accepted" data-say="Offer accepted. The buyer has been told and can now see your contact details." data-ask="Accept this offer of ${money(o.price)}?">Accept</button>` : ''}<button class="btn ghost sm" data-counter="${o.id}">${o.status === 'countered' ? 'Change counter' : 'Counter'}</button><button class="btn quiet sm" data-offer="${o.id}" data-to="declined" data-say="Offer declined" data-ask="Decline this offer?">Decline</button></div>`
+      : `<div class="row">${o.status === 'countered' ? `<button class="btn sm" data-offer="${o.id}" data-to="accepted" data-say="Counter accepted" data-ask="Accept the seller's counter of ${money(o.counter_price)}?">Accept the counter</button>` : ''}<button class="btn quiet sm" data-offer="${o.id}" data-to="withdrawn" data-say="Offer withdrawn" data-ask="Withdraw your offer?">Withdraw offer</button></div>`}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function bindOffers() {
+  $$('[data-offer]').forEach((b) => { b.onclick = () => act(b, async () => {
+    if (b.dataset.ask && !confirm(b.dataset.ask)) return;
+    await api('PATCH', `/api/offers/${b.dataset.offer}`, { status: b.dataset.to }); toast(b.dataset.say || 'Offer updated'); render();
+  }); });
+  $$('[data-counter]').forEach((b) => { b.onclick = () => {
+    const cell = b.closest('td'), id = b.dataset.counter;
+    cell.classList.remove('acts');
+    cell.innerHTML = `<form class="stack"><div><label for="cp${id}">Counter price</label><input id="cp${id}" name="counter_price" inputmode="decimal" required placeholder="9,800,000 or 9.8M"></div><div><label for="cn${id}">Terms or note for the buyer</label><textarea id="cn${id}" name="counter_note" maxlength="1000"></textarea></div><div class="row"><button class="btn sm" type="submit">Send counter</button><button class="linkbtn" type="button">Cancel</button></div></form>`;
+    $('button[type=button]', cell).onclick = () => render();
+    onSubmit($('form', cell), async (o) => { await api('PATCH', `/api/offers/${id}`, { status: 'countered', ...o }); toast('Counter sent to the buyer'); render(); });
+    $('input', cell).focus();
+  }; });
+}
+
+// ------------------------------------------------------------ list a deal
+async function listDeal(id) {
+  if (!S.me && !id) { // explain how listing works before asking a new owner or broker to sign in
+    main.innerHTML = `<h1>List a deal</h1><p class="muted">For owners and for brokers with a listing. Listing is free. ${esc(S.cfg.siteName)} earns ${esc(String(S.cfg.feePct))}% of the price from the buyer at closing; your commission is separate and untouched.</p>
+    <ol class="steps"><li><h3>Enter the deal</h3><p class="muted">A public title, market, size and asking price, plus the address and your notes for the deal room. About five minutes. Have the name of the owner of record ready.</p></li>
+    <li><h3>We review it</h3><p class="muted">Every deal is checked before it goes live, including your authority to offer it. You get an email with the result.</p></li>
+    <li><h3>Buyers sign, then see it</h3><p class="muted">The public sees no address and no names. A buyer signs a confidentiality agreement, recorded with their name and the time, before the address, your documents and your contact details are shown. You see everyone who signed.</p></li></ol>
+    <p class="muted">Brokers: your brokerage and license number appear in the deal room, you state your commission terms and whether buyers' brokers are welcome, and messages and offers come to you, not the owner.</p>
+    <div class="row"><a class="btn" href="/signup?next=%2Flist">Create a free account</a><a class="btn ghost" href="/login?next=%2Flist">Sign in</a></div>`; return;
+  }
+  if (needLogin()) return;
+  const c = S.cfg, l = id ? (await api('GET', `/api/listings/${id}`)).listing : {}, v = (k) => esc(l[k] ?? '');
+  const ct = l.contact || { name: S.me.name, phone: S.me.phone, email: S.me.email }, live = ['live', 'under_contract'].includes(l.status);
+  main.innerHTML = `<h1>${id ? 'Edit deal' : 'List a deal'}</h1>
+  <p class="small muted">${id ? '<a href="#files-step">Skip to photos, documents and sending for review</a>' : 'Step 1 of 3: the deal. Next: photos and documents, then send for review.'}</p>
+  <p class="muted">${id ? `${l.deal_no} ${tag(l.status)}` : 'Listing a deal is free. We review every deal before it goes live. Buyers see the address, your documents and your notes only after they sign the confidentiality agreement.'}</p>
+  ${l.review_note ? `<p class="note">${esc(l.review_note)}</p>` : ''}
+  ${l.status === 'pending' ? '<p class="note info">This deal is in review. We aim to review within one business day and will email you the result.</p>' : ''}
+  ${live ? '<p class="note info">Changing the title, location, type, summary, address, notes or contact details sends a live deal back for review. Changes to the price and the numbers go live at once.</p>' : ''}
+  <form id="lf" class="form">
+    <fieldset><legend>Shown to everyone</legend><div class="grid">
+      <div class="full"><label for="t">Public title</label><input id="t" name="title" value="${v('title')}" required maxlength="120"><div class="hint">Describe the deal without the address, for example "24-unit walk-up near the train".</div></div>
+      <div><label for="dt">Offered by</label><select id="dt" name="deal_type">${opts(Object.entries(c.dealTypes), l.deal_type || (S.me.role === 'broker' ? 'broker' : 'direct'))}</select><div class="hint">Direct to owner: buyers deal with the owner or the owner's representative. Broker represented: a licensed broker is marketing it. For sale by owner: the owner is selling with no broker and no representative.</div></div>
+      <div><label for="at">Property type</label><select id="at" name="asset_type">${opts(c.assetTypes, l.asset_type)}</select></div>
+      <div><label for="ci">City or submarket</label><input id="ci" name="city" value="${v('city')}" required></div>
+      <div><label for="st">State</label><select id="st" name="state">${opts(c.states, l.state, 'Choose')}</select></div>
+      <div><label for="pr">Asking price</label><input id="pr" name="price" inputmode="decimal" value="${l.price ? l.price.toLocaleString('en-US') : ''}" required placeholder="12,500,000 or 12.5M"></div>
+      <div><label for="no">Net operating income, annual</label><input id="no" name="noi" inputmode="decimal" value="${l.noi ? l.noi.toLocaleString('en-US') : ''}"></div>
+      <div><label for="cr">Cap rate, %</label><input id="cr" name="cap_rate" inputmode="decimal" value="${v('cap_rate')}"><div class="hint">When income and price are both entered, the cap rate is calculated as net operating income divided by asking price, and anything typed here is replaced.</div></div>
+      <div><label for="un">Units or keys</label><input id="un" name="units" inputmode="numeric" value="${v('units')}"></div>
+      <div><label for="sf">Building area, SF</label><input id="sf" name="sqft" inputmode="numeric" value="${l.sqft ? l.sqft.toLocaleString('en-US') : ''}"></div>
+      <div><label for="yb">Year built</label><input id="yb" name="year_built" inputmode="numeric" value="${v('year_built')}"></div>
+      <div><label class="check"><input type="checkbox" name="is_portfolio" ${l.is_portfolio ? 'checked' : ''}><span>This is a portfolio</span></label></div>
+      <div><label for="pc">Properties in the portfolio</label><input id="pc" name="property_count" inputmode="numeric" value="${v('property_count')}"></div>
+      <div class="full"><label for="su">Public summary</label><textarea id="su" name="summary" required maxlength="1200">${v('summary')}</textarea></div>
+    </div></fieldset>
+    <fieldset><legend>Shown only after a buyer signs</legend><div class="grid">
+      <div class="full"><label for="ad">Property address</label><input id="ad" name="address" value="${v('address')}" required></div>
+      <div><label for="lc">You are</label><select id="lc" name="lister_capacity">${opts([['owner', 'The owner'], ['agent', "The owner's authorized representative"], ['broker', 'The listing broker']], l.lister_capacity || (S.me.role === 'broker' ? 'broker' : 'owner'))}</select></div>
+      <div><label for="oor">Owner of record</label><input id="oor" name="owner_of_record" value="${v('owner_of_record')}" required><div class="hint">The name on the deed. Only our reviewers see it, to confirm authority to sell.</div></div>
+      <div><label for="coop">Buyers' brokers</label><select id="coop" name="coop">${[['', 'Not stated'], ['open', "Buyers' brokers welcome"], ['principals', 'Principals only']].map(([k, t]) => `<option value="${k}"${(l.coop || '') === k ? ' selected' : ''}>${t}</option>`).join('')}</select><p class="hint">Shown on the public deal page.</p></div>
+      <div><label for="fee">Commission terms</label><input id="fee" name="fee_terms" maxlength="300" value="${v('fee_terms')}" placeholder="Seller pays the listing commission; 1% to a buyer's broker"><p class="hint">Shown in the deal room, after a buyer signs.</p></div>
+      <div class="full"><label for="de">Notes for buyers</label><textarea id="de" name="details" maxlength="8000">${v('details')}</textarea><div class="hint">Rent roll highlights, debt, reason for selling, how you want offers.</div></div>
+      <div><label for="cn">Contact name</label><input id="cn" name="contact_name" value="${esc(ct.name || '')}"></div>
+      <div><label for="cp">Contact phone</label><input id="cp" name="contact_phone" value="${esc(ct.phone || '')}"></div>
+      <div class="full"><label for="ce">Contact email</label><input id="ce" name="contact_email" type="email" value="${esc(ct.email || '')}"><div class="hint">Buyers who sign can message you through the site. Your phone and email are shown to Pro members and to a buyer whose offer you accept.</div></div>
+    </div></fieldset>
+    <p><button class="btn" type="submit">${id ? 'Save changes' : 'Save and add files'}</button></p>
+  </form>
+  ${id ? `<fieldset class="form" id="files-step"><legend>Photos</legend><p class="hint">Shown to everyone. Avoid photos that give away the address. JPG, PNG or WebP, up to 12, 25 MB each.</p><div id="ph"></div><label for="phin">Add photos</label><input type="file" id="phin" accept="image/jpeg,image/png,image/webp" multiple></fieldset>
+  <fieldset class="form"><legend>Deal room documents</legend><p class="hint">Offering memorandum, rent roll, trailing-12 statement. PDF, Excel, Word or CSV, up to 15, 25 MB each.</p><div id="dc"></div><label for="dcin">Add documents</label><input type="file" id="dcin" accept=".pdf,.xlsx,.xls,.docx,.csv" multiple></fieldset>
+  <fieldset class="form"><legend>Status</legend>
+    <p>${l.match_count ? `<b>${l.match_count}</b> ${l.match_count === 1 ? 'buyer has' : 'buyers have'} a buy box this deal fits. They are alerted first when it goes live${c.earlyHours ? `, ${c.earlyHours} hours before it opens to everyone` : ''}.` : 'When it goes live, every member can see it and any buyer whose buy box it fits is alerted.'}</p>
+    ${l.status === 'live' ? `<p class="muted" id="daysleft">Stays listed for ${plural(l.days_left, 'more day', 'more days')}. Confirm it is still available to restart the ${c.listingDays} days.</p>` : ''}
+    ${['draft', 'rejected', 'withdrawn'].includes(l.status) && !l.terms_accepted ? '<label class="check"><input type="checkbox" id="lterms"><span>I accept the <a href="/listing-terms" target="_blank" rel="noopener">listing terms</a> and confirm I am authorized to offer this property</span></label>' : ''}
+    <div class="row" id="st-actions"></div></fieldset>` : ''}`;
+  onSubmit($('#lf'), async (o) => {
+    const r = id ? await api('PATCH', `/api/listings/${id}`, o) : await api('POST', '/api/listings', o);
+    toast(!id ? 'Draft saved. Add photos and documents, then send it for review.' : r.sent_for_review ? 'Saved. Because the public details changed, the deal is back in review.' : 'Changes saved');
+    if (id) render(); else { S.toFiles = true; go(`/list/${r.listing.id}`); }
+  });
+  if (!id) return;
+  if (S.toFiles) { S.toFiles = false; const f = $('#files-step'); if (f) f.scrollIntoView(); }
+  const drawFiles = (x) => {
+    $('#ph').innerHTML = x.photos.length ? `<ul class="thumbs">${x.photos.map((f) => `<li><img src="${f.url}" alt="${esc(f.name)}"><button class="linkbtn small" data-del="${f.id}">Remove photo</button></li>`).join('')}</ul>` : '<p class="muted small">None yet.</p>';
+    $('#dc').innerHTML = (x.docs || []).length ? `<table class="list narrow"><tbody>${x.docs.map((f) => `<tr><td><a href="${f.url}" target="_blank" rel="noopener">${esc(f.name)}</a></td><td class="right muted small">${bytes(f.size)}</td><td class="right"><button class="linkbtn" data-del="${f.id}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted small">None yet.</p>';
+    $$('[data-del]').forEach((b) => { b.onclick = () => act(b, async () => { await api('DELETE', `/api/files/${b.dataset.del}`); await reloadFiles(); }); });
+  };
+  // Only the file lists are redrawn after an upload, so anything typed in the form above is kept.
+  const reloadFiles = async () => drawFiles((await api('GET', `/api/listings/${id}`)).listing);
+  drawFiles(l);
+  const up = (input, kind) => { input.onchange = async () => {
+    let failed = '';
+    for (const f of input.files) {
+      if (f.size > 25 * 1024 * 1024) { failed = `${f.name} is larger than 25 MB, so it was not uploaded.`; continue; }
+      toast(`Uploading ${f.name}`);
+      try {
+        const r = await fetch(`/api/listings/${id}/files?kind=${kind}&name=${encodeURIComponent(f.name)}`, { method: 'PUT', headers: { 'Content-Type': f.type || 'application/octet-stream' }, body: f });
+        if (!r.ok) failed = `${f.name}: ${(await r.json().catch(() => ({}))).error || 'the upload failed.'}`;
+      } catch { failed = `${f.name}: the upload was interrupted. Try again.`; }
+    }
+    input.value = ''; await reloadFiles();
+    toast(failed || 'Files added', !!failed);
+  }; };
+  up($('#phin'), 'photo'); up($('#dcin'), 'doc');
+  const acts = { draft: [['pending', 'Send for review']], rejected: [['pending', 'Send for review again']], pending: [['withdrawn', 'Withdraw']], live: [['under_contract', 'Mark under contract'], ['sold', 'Mark sold'], ['withdrawn', 'Withdraw']], under_contract: [['live', 'Back to live'], ['sold', 'Mark sold']], withdrawn: [['pending', 'Send for review']], sold: [] }[l.status];
+  const said = { pending: 'Sent for review. We will email you the result.', withdrawn: 'Deal withdrawn', under_contract: 'Marked under contract', sold: 'Marked sold', live: 'Back to live' };
+  $('#st-actions').innerHTML = (l.status === 'live' ? '<button class="btn" id="reconf">Confirm still available</button>' : '') + acts.map(([to, t]) => `<button class="btn ${to === 'pending' ? '' : to === 'withdrawn' ? 'quiet' : 'ghost'}" data-to="${to}">${t}</button>`).join('') + `<a href="/deals/${id}">Preview the deal</a>${['draft', 'rejected', 'withdrawn'].includes(l.status) ? '<button class="linkbtn" id="deldeal">Delete deal</button>' : ''}`;
+  const rc = $('#reconf'); if (rc) rc.onclick = () => act(rc, async () => { await api('POST', `/api/listings/${id}/confirm`); toast(`Confirmed. Listed for another ${c.listingDays} days.`); render(); });
+  const dd = $('#deldeal'); if (dd) dd.onclick = () => act(dd, async () => { if (!confirm('Delete this deal? This cannot be undone.')) return; await api('DELETE', `/api/listings/${id}`); toast('Deal deleted'); go('/dashboard?tab=mine'); });
+  $$('#st-actions [data-to]').forEach((b) => { b.onclick = () => act(b, async () => {
+    if (b.dataset.to === 'withdrawn' && !confirm('Withdraw this deal? It comes off the list and must be reviewed again to return.')) return;
+    if (b.dataset.to === 'pending' && $('#lterms') && !$('#lterms').checked) { toast('Tick the box to accept the listing terms first.', true); return; }
+    await api('POST', `/api/listings/${id}/status`, { status: b.dataset.to, accept_listing_terms: !!$('#lterms')?.checked }); toast(said[b.dataset.to]); render();
+  }); });
+}
+
+// ------------------------------------------------------------ dashboard
+async function dashboard() {
+  if (needLogin()) return;
+  const tab = new URLSearchParams(location.search).get('tab') || ({ seller: 'mine', broker: 'mine', lender: 'loans' }[S.me.role] || 'watch');
+  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['exchange', '1031 exchange'], ['account', 'Account']];
+  main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="/dashboard?tab=${k}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
+  const pane = $('#pane'), c = S.cfg;
+  if (tab === 'watch' || tab === 'rooms' || tab === 'mine') {
+    const d = await api('GET', '/api/dashboard');
+    if (tab === 'watch') pane.innerHTML = d.watchlist.length ? tape(d.watchlist) : '<div class="empty"><h3>Nothing saved yet</h3><p class="muted">Open a deal and choose "Save to watchlist".</p><a class="btn" href="/deals">Browse deals</a></div>';
+    if (tab === 'rooms') pane.innerHTML = d.signed.length ? tape(d.signed, 'Deal rooms you have opened', { open: true }) : '<div class="empty"><h3>No deal rooms opened yet</h3><p class="muted">Sign the confidentiality agreement on a deal to open its room.</p></div>';
+    if (tab === 'mine') pane.innerHTML = (d.mine.length ? `<div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Status</th><th class="right">Asking</th><th class="right">Views</th><th class="right">Agreements signed</th><th class="right">Offers</th><th></th></tr></thead><tbody>${d.mine.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${l.deal_no}, ${esc(l.city)}, ${l.state}</div>${l.review_note ? `<div class="small note">${esc(l.review_note)}</div>` : ''}</td><td>${tag(l.status)}</td><td class="right">${short(l.price)}</td><td class="right">${l.views}</td><td class="right">${l.nda_count}</td><td class="right">${l.offer_count}</td><td><a class="btn ghost sm" href="/list/${l.id}">Edit</a></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>You have not listed a deal</h3><p class="muted">Listing a deal is free. We review each one before it goes live.</p></div>') + '<p><a class="btn" href="/list">List a deal</a></p>';
+  } else if (tab === 'boxes') {
+    const { criteria } = await api('GET', '/api/criteria');
+    const chk = (name, arr) => arr.map((a) => { const [v, t] = Array.isArray(a) ? a : [a, a]; return `<label class="check"><input type="checkbox" data-multi="1" name="${name}" value="${esc(v)}"><span>${esc(t)}</span></label>`; }).join('');
+    const welcome = new URLSearchParams(location.search).get('welcome');
+    pane.innerHTML = `${welcome ? '<p class="note info">Welcome. Set up a buy box so we can match new deals to you the moment they are listed.</p>' : ''}${criteria.length ? `<div class="scroll"><table class="list"><thead><tr><th>Buy box</th><th>Looking for</th><th>Alerts</th><th></th></tr></thead><tbody>${criteria.map((b) => `<tr><td>${esc(b.name)}</td>
+      <td class="small">${[b.asset_types.join(', ') || 'Any type', b.states.join(', ') || 'Any state', b.deal_types.map((d) => c.dealTypes[d]).join(', '), b.price_min != null || b.price_max != null ? `${b.price_min != null ? short(b.price_min) : 'Any'} to ${b.price_max != null ? short(b.price_max) : 'any'}` : '', b.units_min ? `${b.units_min}+ units` : '', b.cap_min ? `${b.cap_min}%+ cap` : ''].filter(Boolean).map(esc).join('; ')}</td>
+      <td>${b.alerts ? 'On' : 'Off'} <button class="linkbtn small" data-togbox="${b.id}">${b.alerts ? 'Turn off' : 'Turn on'}</button></td><td class="acts"><button class="linkbtn" data-delbox="${b.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">A buy box tells us what you buy. We alert you here and by email when a matching deal goes live.</p>'}
+    <form id="bf" class="form"><fieldset><legend>New buy box</legend><div class="grid">
+      <div class="full"><label for="bn">Name</label><input id="bn" name="name" placeholder="Sunbelt multifamily, 50+ units"></div>
+      <div class="full"><label>Property types</label><div class="chips">${chk('asset_types', c.assetTypes)}</div></div>
+      <div class="full"><label>Offered by</label><div class="chips">${chk('deal_types', Object.entries(c.dealTypes))}</div></div>
+      <div class="full"><label>States</label><details><summary>Choose states (none selected means anywhere)</summary><div class="chips">${chk('states', c.states)}</div></details></div>
+      <div><label for="b1">Min price</label><input id="b1" name="price_min" inputmode="numeric"></div><div><label for="b2">Max price</label><input id="b2" name="price_max" inputmode="numeric"></div>
+      <div><label for="b3">Min units</label><input id="b3" name="units_min" inputmode="numeric"></div><div><label for="b4">Min cap rate %</label><input id="b4" name="cap_min" inputmode="decimal"></div>
+    </div><p><button class="btn" type="submit">Save buy box</button></p></fieldset></form>`;
+    onSubmit($('#bf'), async (o) => { await api('POST', '/api/criteria', o); toast('Buy box saved. Alerts are on.'); go('/dashboard?tab=boxes'); });
+    $$('[data-delbox]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this buy box?')) return; await api('DELETE', `/api/criteria/${b.dataset.delbox}`); toast('Buy box deleted'); render(); }); });
+    $$('[data-togbox]').forEach((b) => { b.onclick = () => act(b, async () => { const x = criteria.find((k) => String(k.id) === b.dataset.togbox); await api('PATCH', `/api/criteria/${x.id}`, { ...x, alerts: !x.alerts }); toast(x.alerts ? 'Alerts turned off for this buy box' : 'Alerts turned on for this buy box'); render(); }); });
+  } else if (tab === 'alerts') {
+    const { notifications } = await api('GET', '/api/notifications');
+    pane.innerHTML = notifications.length ? `<table class="list"><tbody>${notifications.map((n) => `<tr><td>${n.is_read ? '' : '<span class="tag stamp">Unread</span> '}${n.listing_id ? `<a href="/deals/${n.listing_id}">${esc(n.body)}</a>` : esc(n.body)}</td><td class="right muted small">${when(n.created_at)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty"><h3>No alerts yet</h3><p class="muted">Save a buy box to be alerted when a matching deal is listed.</p></div>';
+    if (S.unread) { await api('POST', '/api/notifications/read'); S.unread = 0; nav(); }
+  } else if (tab === 'messages') {
+    const { threads } = await api('GET', '/api/threads');
+    pane.innerHTML = threads.length ? `<div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>With</th><th class="right">Messages</th><th class="right">Last</th><th></th></tr></thead><tbody>${threads.map((t) => `<tr><td><a href="/deals/${t.listing_id}">${esc(t.title)}</a></td><td>${t.owner_id === S.me.id ? esc(t.buyer_name) + (t.buyer_company ? `, ${esc(t.buyer_company)}` : '') : 'Seller'}</td><td class="right">${t.count}</td><td class="right muted small">${when(t.last_at)}</td><td class="acts"><button class="btn ghost sm" data-l="${t.listing_id}" data-b="${t.owner_id === S.me.id ? t.buyer_id : ''}">Open messages</button></td></tr>`).join('')}</tbody></table></div><div id="th"></div>` : '<div class="empty"><h3>No conversations yet</h3><p class="muted">Messages start inside a deal room.</p></div>';
+    $$('[data-l]').forEach((b) => { b.onclick = () => thread($('#th'), b.dataset.l, b.dataset.b); });
+  } else if (tab === 'offers') {
+    const { offers } = await api('GET', '/api/offers');
+    const made = offers.filter((o) => o.buyer_id === S.me.id), got = offers.filter((o) => o.owner_id === S.me.id);
+    pane.innerHTML = `<h2>Offers you made</h2>${offersTable(made, false)}${got.length ? `<h2>Offers on your deals</h2>${offersTable(got, true, true)}` : ''}`;
+    bindOffers();
+  } else if (tab === 'loans') {
+    const d = await api('GET', '/api/loan-requests');
+    const line = (r) => `${esc(r.loan_type)}, ${esc(r.asset_type)}, ${r.city ? esc(r.city) + ', ' : ''}${r.state}${r.ltv ? `, ${r.ltv}% loan to value` : ''}`;
+    pane.innerHTML = `<h2>Your loan requests</h2>${d.mine.length ? `<div class="scroll"><table class="list"><thead><tr><th>Request</th><th class="right">Amount</th><th>Lenders interested</th><th></th></tr></thead><tbody>${d.mine.map((r) => `<tr><td>${line(r)}<div class="muted small">${day(r.created_at)}${r.status === 'closed' ? ', closed' : ''}</div>${r.notes ? `<div class="small pre">${esc(r.notes)}</div>` : ''}</td><td class="right">${money(r.amount)}</td>
+      <td>${r.responses.length ? r.responses.map((x) => `<div><b>${esc(x.name)}</b> ${esc(x.contact_name)} <a href="mailto:${esc(x.email)}">${esc(x.email)}</a> ${esc(x.phone)}${x.note ? `<div class="small pre">${esc(x.note)}</div>` : ''}</div>`).join('') : '<span class="muted">None yet</span>'}</td>
+      <td class="acts">${r.status === 'open' ? `<button class="linkbtn" data-closereq="${r.id}">Close request</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Post what you need and lenders in the directory can respond with their contact details.</p>'}
+    <form id="lr" class="form"><fieldset><legend>Post a loan request</legend><div class="grid">
+      <div><label for="l1">Loan type</label><select id="l1" name="loan_type">${opts(c.loanTypes)}</select></div><div><label for="l2">Property type</label><select id="l2" name="asset_type">${opts(c.assetTypes)}</select></div>
+      <div><label for="l3">City</label><input id="l3" name="city"></div><div><label for="l4">State</label><select id="l4" name="state">${opts(c.states, '', 'Choose')}</select></div>
+      <div><label for="l5">Loan amount</label><input id="l5" name="amount" inputmode="numeric" required></div><div><label for="l6">Loan to value %</label><input id="l6" name="ltv" inputmode="decimal"></div>
+      <div class="full"><label for="l7">Details</label><textarea id="l7" name="notes" placeholder="Business plan, timing, sponsor experience. Do not include the address."></textarea></div>
+    </div><p><button class="btn" type="submit">Post loan request</button> <a href="/lenders">Browse lenders</a></p></fieldset></form>
+    ${d.is_lender || S.me.role === 'admin' ? `<h2>Open loan requests from borrowers</h2>${d.open.length ? `<div class="scroll"><table class="list"><thead><tr><th>Request</th><th class="right">Amount</th><th></th></tr></thead><tbody>${d.open.map((r) => `<tr><td>${line(r)}<div class="muted small">${day(r.created_at)}</div>${r.notes ? `<div class="small pre">${esc(r.notes)}</div>` : ''}</td><td class="right">${money(r.amount)}</td><td>${r.responded ? '<span class="tag quiet">Sent</span>' : (d.is_lender ? `<label class="small" for="ln${r.id}">Indicative terms or a note</label><input id="ln${r.id}" maxlength="1000"><div class="row"><button class="btn sm" data-respond="${r.id}">Send my details</button></div>` : '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No open requests.</p>'}` : '<p class="muted small">Lenders: <a href="/lenders">add your profile</a> to see and answer loan requests.</p>'}`;
+    onSubmit($('#lr'), async (o) => { await api('POST', '/api/loan-requests', o); toast('Loan request posted. Matching lenders have been alerted.'); render(); });
+    $$('[data-closereq]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Close this loan request? Lenders will no longer see it.')) return; await api('POST', `/api/loan-requests/${b.dataset.closereq}/close`); toast('Loan request closed'); render(); }); });
+    $$('[data-respond]').forEach((b) => { b.onclick = () => act(b, async () => { await api('POST', `/api/loan-requests/${b.dataset.respond}/respond`, { note: $(`#ln${b.dataset.respond}`).value }); toast('Sent. The borrower now has your contact details and note.'); render(); }); });
+  } else if (tab === 'exchange') {
+    const { exchanges } = await api('GET', '/api/exchanges');
+    const add = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x; };
+    const fmt = (x) => x.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+    const left = (x) => { const n = Math.ceil((x - Date.now()) / 86400000); return n < 0 ? 'Passed' : `${n} days left`; };
+    pane.innerHTML = `<p class="muted">Enter the closing date of the property you sold. The tracker shows the two deadlines counted from that date: 45 days to identify replacement property and 180 days to close on it.</p>
+    ${exchanges.length ? `<div class="scroll"><table class="list"><thead><tr><th>Sale closed</th><th class="right">Sale price</th><th>Identify by (day 45)</th><th>Close by (day 180)</th><th>Notes</th><th></th></tr></thead><tbody>${exchanges.map((x) => { const d45 = add(x.sale_date, 45), d180 = add(x.sale_date, 180); return `<tr><td>${fmt(add(x.sale_date, 0))}</td><td class="right">${money(x.sale_price)}</td><td>${fmt(d45)}<div class="muted small">${left(d45)}</div></td><td>${fmt(d180)}<div class="muted small">${left(d180)}</div></td><td class="small">${esc(x.notes)}</td><td><button class="linkbtn" data-delx="${x.id}">Delete</button></td></tr>`; }).join('')}</tbody></table></div>` : ''}
+    <p class="hint">The closing deadline can fall earlier if your tax return for the year of sale is due first. Confirm your dates with your qualified intermediary and tax adviser.</p>
+    <form id="xf" class="form"><fieldset><legend>Track an exchange</legend><div class="grid">
+      <div><label for="x1">Sale closing date</label><input id="x1" name="sale_date" type="date" required></div><div><label for="x2">Sale price</label><input id="x2" name="sale_price" inputmode="numeric"></div>
+      <div class="full"><label for="x3">Notes</label><input id="x3" name="notes" maxlength="300"></div></div><p><button class="btn" type="submit">Add exchange</button> <a href="/deals">Browse deals</a></p></fieldset></form>`;
+    onSubmit($('#xf'), async (o) => { await api('POST', '/api/exchanges', o); toast('Exchange added'); render(); });
+    $$('[data-delx]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this exchange?')) return; await api('DELETE', `/api/exchanges/${b.dataset.delx}`); toast('Exchange deleted'); render(); }); });
+  } else if (tab === 'account') {
+    const u = S.me, link = `${location.origin}/signup?ref=${u.ref_code}`;
+    const contact = c.contactEmail ? `<a href="mailto:${esc(c.contactEmail)}">${esc(c.contactEmail)}</a>` : 'our team';
+    pane.innerHTML = `<dl class="kv"><dt>Plan</dt><dd><b>${u.plan === 'pro' ? 'Pro' : 'Free'}</b> ${u.plan === 'pro' ? (c.billingEnabled ? '<button class="linkbtn" id="portal">Manage billing</button>' : '') : '<a href="/pricing">See Pro</a>'}</dd></dl>
+    <form id="af" class="form"><div class="grid">
+      <div><label for="an">Name</label><input id="an" name="name" value="${esc(u.name)}" required><div class="hint">You sign confidentiality agreements with this name.</div></div>
+      <div><label for="ac">Company</label><input id="ac" name="company" value="${esc(u.company)}"></div>
+      <div><label for="ap">Phone</label><input id="ap" name="phone" value="${esc(u.phone)}"></div><div><label for="ae">Email</label><input id="ae" value="${esc(u.email)}" disabled>${c.requireVerified ? `<div class="hint">${u.email_verified ? 'Confirmed' : 'Not confirmed yet'}</div>` : ''}</div>
+      <div class="full"><label for="bp">About you as a buyer</label><textarea id="bp" name="buyer_profile" maxlength="1500" placeholder="What you buy, recent purchases, source of capital">${esc(u.buyer_profile)}</textarea><div class="hint">Sellers see this when you sign for their deal.${u.pof_verified ? ' Your proof of funds is verified.' : ` To be marked "Funds verified", send proof of funds to ${contact}.`}</div></div>
+      <div class="full"><label class="check"><input type="checkbox" name="all_cash" ${u.all_cash ? 'checked' : ''}><span>I can close all cash</span></label></div>
+    </div>
+    <fieldset><legend>Change password</legend><div class="grid">
+      <div><label for="a1">Current password</label><input id="a1" name="current_password" type="password" autocomplete="current-password"></div>
+      <div><label for="a2">New password</label><input id="a2" name="new_password" type="password" autocomplete="new-password"><div class="hint">At least 10 characters. Changing it signs you out everywhere else.</div></div>
+    </div></fieldset><p><button class="btn" type="submit">Save changes</button></p></form>
+    <fieldset class="form"><legend>Two-step sign-in</legend><div id="tw">${u.totp_enabled
+      ? '<p>Two-step sign-in is on. You enter a code from your authenticator app each time you sign in.</p><form id="twoff" class="form row"><div><label for="twp">Password</label><input id="twp" name="password" type="password" required></div><button class="btn ghost" type="submit">Turn off two-step sign-in</button></form>'
+      : `<p class="muted">Add a second step at sign-in using an authenticator app such as Google Authenticator, 1Password or Authy. If you lose the phone, write to ${contact} and we will turn it off after confirming who you are.</p><form id="twsetup" class="form row"><div><label for="twpw">Your password</label><input id="twpw" name="password" type="password" autocomplete="current-password" required></div><button class="btn ghost" type="submit">Set up two-step sign-in</button></form>`}</div></fieldset>
+    <fieldset class="form"><legend>Invite someone</legend><p class="muted">Share your link. ${S.referrals} ${S.referrals === 1 ? 'person has' : 'people have'} joined through it.</p><input readonly value="${esc(link)}" aria-label="Your invitation link"></fieldset>`;
+    onSubmit($('#af'), async (o) => { S.me = (await api('PATCH', '/api/me', o)).user; toast('Changes saved'); render(); });
+    const po = $('#portal'); if (po) po.onclick = async () => { try { location.href = (await api('POST', '/api/billing/portal')).url; } catch (e) { toast(e.message, true); } };
+    const on = $('#twsetup'); if (on) onSubmit(on, async (o) => {
+      const r = await api('POST', '/api/me/totp/setup', o);
+      $('#tw').innerHTML = `${r.qr ? `<p>Scan this code with your authenticator app.</p><svg class="qr" viewBox="0 0 ${r.qr.size} ${r.qr.size}" width="184" height="184" role="img" aria-label="QR code for your authenticator app"><rect width="${r.qr.size}" height="${r.qr.size}" fill="#fff"/><path d="${r.qr.d}"/></svg><p>If you cannot scan it, add an account in the app and enter this setup key:</p>` : '<p>In your authenticator app, add an account and enter this setup key:</p>'}<p><b class="key">${esc(r.secret.replace(/(.{4})/g, '$1 ').trim())}</b></p><form id="twf" class="form row"><div><label for="twc">6-digit code from the app</label><input id="twc" name="code" inputmode="numeric" autocomplete="one-time-code" required></div><button class="btn" type="submit">Turn on two-step sign-in</button></form>`;
+      onSubmit($('#twf'), async (o) => { await api('POST', '/api/me/totp/enable', o); await refreshMe(); toast('Two-step sign-in is on'); render(); });
+      $('#twc').focus();
+    });
+    const off = $('#twoff'); if (off) onSubmit(off, async (o) => { await api('POST', '/api/me/totp/disable', o); await refreshMe(); toast('Two-step sign-in is off'); render(); });
+  }
+}
+
+// ------------------------------------------------------------ admin
+// Admin: whether each outside data source answered at the last hourly check.
+function feedsBox(f) {
+  if (!f) return '';
+  const line = (l) => { const ok = l.startsWith('ok'), [name, ...rest] = l.slice(6).split(':'); return `<tr><td>${esc(name)}</td><td><span class="tag ${ok ? 'live' : 'stamp'}">${ok ? 'Answering' : 'Not answering'}</span></td><td class="small">${esc(rest.join(':').trim())}</td></tr>`; };
+  return `<fieldset><legend>Data feeds</legend>${!f.on ? '<p class="muted">New York City property records are turned off (NYC_DATA=0).</p>' : `<p class="${f.ok === false ? 'note' : 'muted'}">${f.ok === null ? 'Not checked yet since the server started.' : f.ok ? 'Every New York City data source answered at the last check.' : 'One or more sources did not answer. Property reports show the last saved copy until it returns.'} ${f.checked_at ? `Checked ${when(f.checked_at.slice(0, 19).replace('T', ' '))}.` : ''} The server checks every hour.</p>
+    ${f.lines.length ? `<div class="scroll"><table class="list narrow"><thead><tr><th>Source</th><th>Status</th><th>Detail</th></tr></thead><tbody>${f.lines.map(line).join('')}</tbody></table></div>` : ''}
+    <p class="small muted">City app token: ${f.app_token ? 'set' : 'not set (requests may be slowed at busy times; add NYC_APP_TOKEN)'}. Analyst: ${f.analyst ? `on (${esc(f.analyst_model)})` : 'off (add ANTHROPIC_API_KEY to turn it on)'}.</p>
+    <button class="btn ghost sm" type="button" id="feedcheck">Check now</button>`}</fieldset>`;
+}
+document.addEventListener('submit', (e) => { if (e.target.id !== 'afind') return; e.preventDefault(); const v = e.target.q.value.trim(); go(v ? `/admin?q=${encodeURIComponent(v)}` : '/admin'); });
+document.addEventListener('click', (e) => { const b = e.target.closest('#feedcheck'); if (b) act(b, async () => { $('#feeds').innerHTML = feedsBox(await api('POST', '/api/admin/feeds/check')); toast('Feeds checked'); }); });
+async function admin() {
+  if (needLogin()) return;
+  const find = new URLSearchParams(location.search).get('q') || '', d = await api('GET', `/api/admin/overview${find ? `?q=${encodeURIComponent(find)}` : ''}`), s = d.stats, feeds = await api('GET', '/api/admin/feeds').catch(() => null);
+  const pending = d.listings.filter((l) => l.status === 'pending'), cap = { owner: 'the owner', agent: 'an authorized representative', broker: 'the listing broker' };
+  main.innerHTML = `<h1>Admin</h1><div id="feeds">${feedsBox(feeds)}</div>
+  <div class="stats"><div><b>${s.pending}</b>In review</div><div><b>${s.live}</b>Live deals</div><div><b>${s.users}</b>Accounts</div><div><b>${s.pro}</b>Pro members</div><div><b>${s.ndas}</b>Agreements signed</div><div><b>${s.offers}</b>Offers</div></div>
+  <p class="muted small">Last 7 days: ${plural(s.week_deals, 'deal', 'deals')} went live, ${plural(s.week_users, 'account', 'accounts')} created, ${plural(s.week_ndas, 'agreement', 'agreements')} signed, ${plural(s.week_offers, 'offer', 'offers')}. ${plural(s.boxes, 'buy box', 'buy boxes')} saved. ${s.signed_14d} of ${plural(s.live, 'live deal', 'live deals')} had an agreement signed within 14 days. ${s.users ? Math.round(s.pro / s.users * 100) : 0}% of accounts are Pro. <a href="/news">Post a news item</a></p>
+  <h2>Waiting for review</h2>
+  ${pending.length ? `<div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Seller</th><th class="right">Asking</th><th>Decision</th></tr></thead><tbody>${pending.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${esc(l.address)}</div><div class="small">Owner of record: ${esc(l.owner_of_record || 'not given')}. Listed by ${cap[l.lister_capacity] || 'unknown'}${l.lister_capacity === 'broker' ? ` (${esc(l.owner_company || 'no brokerage given')}, license ${esc(l.owner_license || 'not given')})` : ''}.</div><div class="small muted">Income ${money(l.noi)}, cap rate ${pct(l.cap_rate)}, ${size(l)}. ${plural(l.photo_count, 'photo', 'photos')}, ${plural(l.doc_count, 'document', 'documents')}. ${plural(l.match_count, 'matching buy box', 'matching buy boxes')}.</div></td>
+    <td>${esc(l.owner_name)}<div class="muted small">${esc(l.owner_email)}</div></td><td class="right">${money(l.price)}</td>
+    <td><label class="check small"><input type="checkbox" id="sv${l.id}"><span>Authority to sell verified</span></label><div class="row"><button class="btn sm" data-rev="${l.id}" data-act="approve">Approve</button></div>
+      <label class="small" for="rn${l.id}">What must change</label><input id="rn${l.id}" maxlength="600"><div class="row"><button class="btn ghost sm" data-rev="${l.id}" data-act="reject">Request changes</button></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing is waiting.</p>'}
+  ${d.lenders.length ? `<h2>Lender profiles</h2><div class="scroll"><table class="list"><thead><tr><th>Lender</th><th>Program</th><th>Submitted by</th><th>Status</th><th></th></tr></thead><tbody>${d.lenders.map((l) => `<tr><td>${esc(l.name)}<div class="muted small">${esc(l.contact_name)} ${esc(l.email)} ${esc(l.phone)}</div>${l.website ? `<div class="small"><a href="${esc(l.website)}" target="_blank" rel="noopener nofollow">Website</a></div>` : ''}</td><td class="small wide">${esc(l.loan_types.join(', '))}. ${esc(l.asset_types.join(', ') || 'All property types')}. ${esc(l.states.join(', ') || 'Nationwide')}. ${l.min_loan != null || l.max_loan != null ? `${l.min_loan != null ? short(l.min_loan) : 'Any'} to ${l.max_loan != null ? short(l.max_loan) : 'any'}.` : ''}${l.notes ? `<div class="muted pre">${esc(l.notes)}</div>` : ''}</td><td class="small">${esc(l.owner_email)}</td><td>${l.status === 'live' ? '<span class="tag live">Live</span>' : l.status === 'pending' ? '<span class="tag hold">In review</span>' : '<span class="tag quiet">Not listed</span>'}</td><td class="acts"><div class="row">${l.status !== 'live' ? `<button class="btn sm" data-lender="${l.id}" data-st="live" data-say="Lender approved">Approve</button>` : ''}${l.status !== 'rejected' ? `<button class="btn quiet sm" data-lender="${l.id}" data-st="rejected" data-say="${l.status === 'live' ? 'Lender taken down' : 'Lender declined'}">${l.status === 'live' ? 'Take down' : 'Decline'}</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>` : ''}
+  <form id="afind" class="form row" role="search"><div><label for="afq">Find a deal or an account</label><input id="afq" name="q" value="${esc(find)}" placeholder="Title, city, address, name or email"></div><button class="btn ghost" type="submit">Search</button>${find ? '<a href="/admin">Clear</a>' : ''}</form>
+  <p class="muted small">${find ? `Showing matches for "${esc(find)}".` : `Showing the newest ${Math.min(200, d.total_listings)} of ${d.total_listings} deals and ${Math.min(200, d.total_users)} of ${d.total_users} accounts. Search to reach older ones.`}</p>
+  <h2>All deals</h2><div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Status</th><th>Seller</th><th class="right">Views</th><th></th></tr></thead><tbody>${d.listings.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${l.deal_no}, ${esc(l.city)}, ${l.state}</div></td><td>${tag(l.status)}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.seller_verified ? '<span class="tag live">Verified</span>' : ''}</td><td class="small">${esc(l.owner_email)}</td><td class="right">${l.views}</td>
+    <td class="acts"><div class="row">${l.status === 'live' ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="feature" data-on="${l.featured ? 0 : 1}">${l.featured ? 'Unfeature' : 'Feature'}</button><button class="btn quiet sm" data-rev="${l.id}" data-act="unpublish">Withdraw deal</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>
+  <h2>Accounts</h2><div class="scroll"><table class="list"><thead><tr><th>Person</th><th>Role</th><th>Plan</th><th>Joined</th><th></th></tr></thead><tbody>${d.users.map((u) => { const me = u.id === S.me.id; return `<tr><td>${esc(u.name)} ${u.disabled ? '<span class="tag stamp">Disabled</span>' : ''}${me ? '<span class="tag quiet">You</span>' : ''}<div class="muted small">${esc(u.email)} ${esc(u.company || '')} ${u.license_no ? `Lic. ${esc(u.license_no)}` : ''}</div></td>
+    <td>${me ? esc(u.role) : `<select data-user="${u.id}" data-field="role" aria-label="Role for ${esc(u.name)}">${opts(['buyer', 'seller', 'broker', 'lender', 'admin'], u.role)}</select>`}</td>
+    <td><select data-user="${u.id}" data-field="plan" aria-label="Plan for ${esc(u.name)}">${opts(['free', 'pro'], u.plan)}</select></td>
+    <td class="small nowrap">${day(u.created_at)}${u.referrals ? `<div class="muted">${u.referrals} referred</div>` : ''}${u.email_verified ? '' : '<div class="muted">Email not confirmed</div>'}</td><td class="acts"><div class="row"><button class="btn ghost sm" data-user="${u.id}" data-pof="${u.pof_verified ? 0 : 1}">${u.pof_verified ? 'Remove funds verified' : 'Mark funds verified'}</button>${u.totp_enabled && !me ? `<button class="btn ghost sm" data-user="${u.id}" data-totp="1">Reset two-step</button>` : ''}${me ? '' : `<button class="btn quiet sm" data-user="${u.id}" data-disable="${u.disabled ? 0 : 1}">${u.disabled ? 'Enable' : 'Disable'}</button>`}</div></td></tr>`; }).join('')}</tbody></table></div>`;
+  const run = (el, fn, said) => act(el, async () => { await fn(); toast(said); render(); });
+  $$('[data-rev]').forEach((b) => { b.onclick = () => {
+    const body = { action: b.dataset.act }, id = b.dataset.rev; let said = 'Saved';
+    if (body.action === 'reject') { body.note = $(`#rn${id}`).value.trim(); if (body.note.length < 5) { toast('Write what the seller needs to change.', true); $(`#rn${id}`).focus(); return; } said = 'Sent back to the seller with your note'; }
+    if (body.action === 'feature') { body.featured = b.dataset.on === '1'; said = body.featured ? 'Deal featured' : 'Deal no longer featured'; }
+    if (body.action === 'approve') { body.seller_verified = !!$(`#sv${id}`)?.checked; if (!body.seller_verified && !confirm('Approve without confirming authority to sell?')) return; said = 'Deal approved and live'; }
+    if (body.action === 'unpublish') { body.note = prompt('Reason shown to the seller:', 'Taken down by the site.'); if (body.note === null) return; said = 'Deal withdrawn'; }
+    run(b, () => api('POST', `/api/admin/listings/${id}/review`, body), said);
+  }; });
+  $$('[data-lender]').forEach((b) => { b.onclick = () => run(b, () => api('POST', `/api/admin/lenders/${b.dataset.lender}`, { status: b.dataset.st }), b.dataset.say); });
+  $$('select[data-user]').forEach((el) => { el.onchange = () => run(el, () => api('PATCH', `/api/admin/users/${el.dataset.user}`, { [el.dataset.field]: el.value }), `${el.dataset.field === 'plan' ? 'Plan' : 'Role'} changed to ${el.value}`); });
+  $$('button[data-user]').forEach((b) => { b.onclick = () => {
+    if (b.dataset.pof !== undefined) return run(b, () => api('PATCH', `/api/admin/users/${b.dataset.user}`, { pof_verified: b.dataset.pof === '1' }), b.dataset.pof === '1' ? 'Marked funds verified' : 'Funds verified removed');
+    if (b.dataset.totp) { if (!confirm('Turn off two-step sign-in for this account? Do this only after confirming who is asking.')) return; return run(b, () => api('PATCH', `/api/admin/users/${b.dataset.user}`, { reset_totp: true }), 'Two-step sign-in turned off for that account'); }
+    const off = b.dataset.disable === '1';
+    if (off && !confirm('Disable this account? The person is signed out, cannot sign in, and their live deals and lender profile are taken down.')) return;
+    run(b, () => api('PATCH', `/api/admin/users/${b.dataset.user}`, { disabled: off }), off ? 'Account disabled and its deals taken down' : 'Account enabled');
+  }; });
+}
+
+// ------------------------------------------------------------ account pages
+function authPage(mode) {
+  const next = new URLSearchParams(location.search).get('next') || '/dashboard', signup = mode === 'signup';
+  main.innerHTML = `<h1>${signup ? 'Create account' : 'Sign in'}</h1>${new URLSearchParams(location.search).has('next') ? '<p class="muted">Sign in or create a free account to continue.</p>' : ''}
+  <form id="af" class="form stack">
+    ${signup ? `<div><label for="n">Full name</label><input id="n" name="name" autocomplete="name" required></div>
+    <div><label for="co">Company</label><input id="co" name="company" autocomplete="organization"></div>
+    <div><label for="ro">I am mainly</label><select id="ro" name="role">${opts([['buyer', 'A buyer or investor'], ['seller', 'An owner selling property'], ['broker', 'A licensed broker'], ['lender', 'A lender']], new URLSearchParams(location.search).get('role') || 'buyer')}</select></div>
+    <div id="lic" hidden><label for="li">Broker license number and state</label><input id="li" name="license_no"></div>
+    <div><label for="ph">Phone</label><input id="ph" name="phone" autocomplete="tel"></div>` : ''}
+    <div><label for="e">Email</label><input id="e" name="email" type="email" autocomplete="email" required></div>
+    <div><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" required minlength="${signup ? 10 : 1}">${signup ? '<div class="hint">At least 10 characters.</div>' : '<div class="hint"><a href="/forgot">Forgot your password?</a></div>'}</div>
+    ${signup ? '' : '<div id="codewrap" hidden><label for="c">6-digit code from your authenticator app</label><input id="c" name="code" inputmode="numeric" autocomplete="one-time-code"></div>'}
+    ${signup ? '<label class="check"><input type="checkbox" name="accept_terms" required><span>I accept the <a href="/terms" target="_blank" rel="noopener">terms</a> and <a href="/privacy" target="_blank" rel="noopener">privacy policy</a></span></label>' : ''}
+    <div class="row"><button class="btn" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
+    <a href="${signup ? '/login' : '/signup'}?next=${encodeURIComponent(next)}">${signup ? 'I already have an account' : 'Create account'}</a></div>
+  </form>`;
+  const ro = $('#ro'); if (ro) { ro.onchange = () => { $('#lic').hidden = ro.value !== 'broker'; const cl = $('label[for=co]'); if (cl) cl.textContent = ro.value === 'broker' ? 'Brokerage' : 'Company'; }; ro.onchange(); }
+  const explicit = new URLSearchParams(location.search).has('next');
+  onSubmit($('#af'), async (o) => {
+    if (signup) o.ref = store.get('ref') || '';
+    try { S.me = (await api('POST', `/api/auth/${signup ? 'signup' : 'login'}`, o)).user; }
+    catch (e) { if (e.data && e.data.need_code) { $('#codewrap').hidden = false; $('#c').focus(); } throw e; }
+    await refreshMe();
+    if (signup && !explicit && S.me.role === 'buyer') return go('/dashboard?tab=boxes&welcome=1');
+    if (signup && !explicit && S.me.role === 'lender') return go('/lenders');
+    if (!explicit && S.me.role === 'admin') return go('/admin');
+    go(/^\/[^/\\]/.test(next) ? next : '/dashboard');
+  });
+}
+function forgot() {
+  main.innerHTML = `<h1>Reset your password</h1><form id="ff" class="form stack"><div><label for="e">Email</label><input id="e" name="email" type="email" autocomplete="email" required></div><div class="row"><button class="btn" type="submit">Email me a reset link</button><a href="/login">Back to sign in</a></div></form>`;
+  onSubmit($('#ff'), async (o) => { await api('POST', '/api/auth/forgot', o); main.innerHTML = '<h1>Check your email</h1><p>If an account exists for that address, a reset link is on its way. The link works for one hour.</p><p><a href="/login">Back to sign in</a></p>'; });
+}
+async function reset() {
+  const token = new URLSearchParams(location.search).get('token') || '';
+  const { valid } = await api('GET', '/api/auth/reset-check?token=' + encodeURIComponent(token));
+  if (!valid) { main.innerHTML = '<h1>That link no longer works</h1><p class="muted">Reset links work once and for one hour.</p><p><a class="btn" href="/forgot">Send a new link</a></p>'; return; }
+  main.innerHTML = `<h1>Choose a new password</h1><form id="rf" class="form stack"><div><label for="p">New password</label><input id="p" name="password" type="password" autocomplete="new-password" required minlength="10"><div class="hint">At least 10 characters.</div></div><button class="btn" type="submit">Save new password</button></form>`;
+  onSubmit($('#rf'), async (o) => { await api('POST', '/api/auth/reset', { ...o, token }); toast('Password saved. Sign in with it.'); go('/login'); });
+}
+async function verify() {
+  try { await api('POST', '/api/auth/verify', { token: new URLSearchParams(location.search).get('token') || '' }); await refreshMe(); main.innerHTML = '<h1>Email confirmed</h1><p><a class="btn" href="/deals">Browse deals</a></p>'; }
+  catch (e) { main.innerHTML = `<h1>That link did not work</h1><p class="muted">${esc(e.message)}</p>`; }
+}
+const STATE_NAMES = { AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware', DC: 'Washington, D.C.', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming' };
+async function markets(code) {
+  if (code) {
+    const st = code.toUpperCase(), name = STATE_NAMES[st];
+    if (!name) { main.innerHTML = '<div class="empty"><h1>Market not found</h1><p><a href="/markets">See all markets</a></p></div>'; return; }
+    const { listings, total } = await api('GET', `/api/listings?per=50&state=${st}`);
+    main.innerHTML = `<p class="muted small"><a href="/markets">Markets</a> / ${esc(name)}</p><h1>Off-market deals in ${esc(name)}</h1><p class="muted">${plural(total, 'deal', 'deals')} listed. Save a buy box to hear about new ${esc(name)} deals first.</p>${tape(listings)}<p class="pager"><a href="/deals?state=${st}">Filter these deals</a><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a></p>`;
+    return;
+  }
+  const { markets: m } = await api('GET', '/api/markets');
+  main.innerHTML = `<h1>Markets</h1>${m.length ? `${stateMap(m)}<table class="list narrow"><thead><tr><th>State</th><th class="right">Deals</th><th class="right">Asking prices</th></tr></thead><tbody>${m.map((x) => `<tr><td><a href="/markets/${x.state}">${esc(STATE_NAMES[x.state] || x.state)}</a></td><td class="right">${x.deals}</td><td class="right">${short(x.min_price)}${x.max_price !== x.min_price ? ` to ${short(x.max_price)}` : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty"><h3>No live deals yet</h3></div>'}`;
+}
+// The country as a grid of squares, one per state, so markets with deals can be seen at a glance. Addresses stay hidden, so deals are never pinned to a street map.
+const STATE_GRID = { AK: [0, 0], ME: [10, 0], VT: [9, 1], NH: [10, 1], WA: [0, 2], ID: [1, 2], MT: [2, 2], ND: [3, 2], MN: [4, 2], IL: [5, 2], WI: [6, 2], MI: [7, 2], NY: [8, 2], RI: [9, 2], MA: [10, 2],
+  OR: [0, 3], NV: [1, 3], WY: [2, 3], SD: [3, 3], IA: [4, 3], IN: [5, 3], OH: [6, 3], PA: [7, 3], NJ: [8, 3], CT: [9, 3], CA: [0, 4], UT: [1, 4], CO: [2, 4], NE: [3, 4], MO: [4, 4], KY: [5, 4], WV: [6, 4], VA: [7, 4], MD: [8, 4], DE: [9, 4],
+  AZ: [1, 5], NM: [2, 5], KS: [3, 5], AR: [4, 5], TN: [5, 5], NC: [6, 5], SC: [7, 5], DC: [8, 5], OK: [3, 6], LA: [4, 6], MS: [5, 6], AL: [6, 6], GA: [7, 6], HI: [0, 7], TX: [3, 7], FL: [8, 7] };
+function stateMap(m) {
+  const by = Object.fromEntries(m.map((x) => [x.state, x.deals]));
+  return `<div class="statemap" role="list" aria-label="Deals by state">${Object.entries(STATE_GRID).map(([st, [c, r]]) => { const n = by[st] || 0, name = STATE_NAMES[st] || st;
+    return n ? `<a role="listitem" class="st on c${c} r${r}" href="/markets/${st}" title="${esc(name)}: ${plural(n, 'deal', 'deals')}"><b>${st}</b><span>${n}</span></a>` : `<span role="listitem" class="st c${c} r${r}" title="${esc(name)}: no deals yet"><b>${st}</b></span>`; }).join('')}</div>`;
+}
+function pricing() {
+  const c = S.cfg, pro = S.me && S.me.plan === 'pro';
+  main.innerHTML = `<h1>Pricing</h1><p class="muted">Listing a deal is always free.</p>
+  <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li><li>Underwriting tool and 1031 exchange tracker</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
+  <div><h2>Pro</h2><p class="p">${esc(c.proPriceLabel)}</p><ul><li>Everything in Free</li><li>The seller's direct phone and email in every deal room you open</li>${c.earlyHours ? `<li>Every new deal ${c.earlyHours} hours before it opens to all members</li>` : ''}<li>Up to 20 buy boxes</li>${c.nycData ? '<li>Unlimited New York City property reports and the air rights screen</li>' : ''}</ul>
+  ${pro ? '<p><b>You are on Pro.</b></p>' : c.billingEnabled ? '<button class="btn" id="up">Upgrade to Pro</button>' : c.contactEmail ? `<a class="btn" href="mailto:${esc(c.contactEmail)}?subject=${encodeURIComponent('Pro membership')}">Request Pro by email</a>` : '<p class="muted">Online sign-up for Pro opens soon.</p>'}</div></div>`;
+  const up = $('#up'); if (up) up.onclick = async () => { if (needLogin()) return; try { location.href = (await api('POST', '/api/billing/checkout')).url; } catch (e) { toast(e.message, true); } };
+}
+const DRAFT = () => (S.me && S.me.role === 'admin' ? '<p class="note">Admin note, not shown to members: this text is a starting draft. Have your attorney review and replace it before launch.</p>' : '');
+const legal = {
+  terms: () => { const site = esc(S.cfg.siteName), fee = esc(String(S.cfg.feePct)); return `<div class="prose"><h1>Terms of use</h1>${DRAFT()}
+    <h2>What this site is</h2><p>${site} is a marketplace where owners and their brokers present real estate that is not publicly listed to prospective buyers. ${site} is not the buyer or the seller in any transaction, does not hold deposits, and does not verify listings beyond the review described on the site.</p>
+    <h2>Your account</h2><p>You must be at least 18 and give accurate information. You are responsible for activity on your account and for the accuracy of what you post. Brokers must hold the licenses required where they operate and give their license number. We may suspend or close an account that breaks these terms.</p>
+    <h2>Fees</h2><p>Listing a property is free. A Pro membership is billed monthly at the price shown on the pricing page until cancelled. In addition, ${site} earns a fee of ${fee}% of the gross purchase price on the closing of any property bought by a member who opened its deal room, payable by the buyer at closing, as set out in the confidentiality, non-circumvention and fee agreement the buyer signs for that deal. That fee is separate from any broker's commission.</p>
+    <h2>Non-circumvention</h2><p>Members will not use the site to identify a property, an owner or a buyer and then deal outside it to avoid the fee or a broker's commission. The agreement signed for each deal and the listing terms govern.</p>
+    <h2>Listings and offers</h2><p>Listings are not offers to sell. Offers and counters submitted through the site are non-binding expressions of interest until the parties sign a contract.</p>
+    <h2>Confidentiality</h2><p>Deal room materials are governed by the agreement you sign for each deal. Do not post or share them elsewhere.</p>
+    <h2>Property records and analysis</h2><p>Property records shown on the site come from public agencies and are reproduced as published; they can be incomplete or out of date. Figures, signals, rankings and answers from the analyst, which is an automated AI tool, are for information only. Nothing on the site is investment, legal, tax or appraisal advice. Do your own diligence.</p>
+    <h2>Acceptable use</h2><p>Do not post property you are not authorised to offer, misstate facts, harvest other members' details, copy the site's data in bulk, or use the site to contact people for purposes unrelated to a transaction.</p>
+    <h2>Liability</h2><p>The site is provided as is. To the extent the law allows, ${site} is not liable for indirect or consequential loss, and its total liability to a member is limited to the fees that member paid to ${site} in the prior 12 months.</p>
+    <h2>General</h2><p>New York law governs these terms and disputes will be heard in the courts in New York County. We may change these terms; we will post the new version and, for a material change, tell members by email. Questions: ${esc(S.cfg.contactEmail || 'the contact address on this page')}.</p></div>`; },
+  privacy: () => { const site = esc(S.cfg.siteName); return `<div class="prose"><h1>Privacy policy</h1>${DRAFT()}
+    <h2>What we collect</h2><p>What you give us: your name, company, role, license number, email and phone; the deals you list and the documents you upload; your buy boxes; and the messages and offers you send. What we record: the deals you view, save and sign for, and, when you sign an agreement, the name you typed, the date and time, and your network address.</p>
+    <h2>How we use it</h2><p>To run the marketplace: showing a deal's lister who signed for it, matching deals to buy boxes, sending alerts you asked for, reviewing listings, collecting fees, and preventing misuse. We do not sell your information.</p>
+    <h2>What other members see</h2><p>When you sign for a deal, its lister sees your name, company, email, phone and buyer profile. When your deal is live, buyers who sign see the address, your documents and the contact details you entered. Forum posts show your name, company and role.</p>
+    <h2>Companies that help us run the site</h2><p>Our hosting provider stores the site's data. Our payment processor handles card payments; we never see or store card numbers. Our email provider sends messages on our behalf. When a member uses the analyst, the deal's figures and the question are sent to an AI model provider to produce the answer; the property address and people's names are not sent.</p>
+    <h2>Public records</h2><p>Property records, including owner names and business addresses, are taken from public government sources and shown as published. To report an error in a record, contact the agency that publishes it; to raise a concern with us, write to the address below.</p>
+    <h2>Cookies</h2><p>We use one cookie, to keep you signed in. We do not use advertising or tracking cookies.</p>
+    <h2>Keeping and deleting</h2><p>We keep account and transaction records while your account is open and for as long afterwards as we need them for legal, tax and fee purposes, including records of signed agreements. You can ask for a copy of your information, or ask us to correct or delete it, by writing to ${esc(S.cfg.contactEmail || 'the contact address on this page')}.</p>
+    <h2>Changes</h2><p>We will post changes here and, for a material change, tell members by email.</p></div>`; },
+  listing: () => { const site = esc(S.cfg.siteName), fee = esc(String(S.cfg.feePct)); return `<div class="prose"><h1>Listing terms</h1>${DRAFT()}<p class="muted">Version ${esc(S.cfg.listingTermsVersion)}. You accept these when you send a deal for review.</p>
+    <h2>Authority</h2><p>You are the owner of the property, or you are authorised in writing by the owner to offer it, or you are the owner's licensed listing broker. You will give us evidence of that if we ask.</p>
+    <h2>Accuracy</h2><p>The information and documents you post are accurate to the best of your knowledge, you have the right to share them, and you will correct them if they change.</p>
+    <h2>Availability</h2><p>You will confirm when asked that the property is still available, and mark it under contract, sold or withdrawn promptly.</p>
+    <h2>Buyers</h2><p>Buyers who sign the confidentiality, non-circumvention and fee agreement receive the address, your documents and your contact details. You can see everyone who signed.</p>
+    <h2>${site} fee</h2><p>Listing is free and ${site} charges the lister nothing. ${site} earns a fee of ${fee}% of the gross purchase price, paid by the buyer at closing, on a sale of the property to any buyer who signed for it through the site, if the closing is within 24 months of that signature. You agree that the fee may be shown on the closing statement, and you will tell us when the property goes under contract with such a buyer, and the price and date when it closes.</p>
+    <h2>Non-circumvention</h2><p>For 24 months after a buyer signs for your deal, you will not arrange or complete a sale of the property to that buyer, or to anyone acting with it, in a way intended to avoid the ${site} fee. Your own commission and your agreement with the owner are not affected by these terms.</p>
+    <h2>General</h2><p>We may decline or remove a listing. New York law governs these terms.</p></div>`; },
+  nda: () => `<div class="prose"><h1>Confidentiality agreement</h1>${DRAFT()}<p class="muted">Version ${esc(S.cfg.ndaVersion)}. You sign this once for each deal.</p>${ndaText()}</div>`,
+};
+
+// ------------------------------------------------------------ New York City property records
+const DOC_NAMES = { DEED: 'Deed', DEEDO: 'Deed, other', MTGE: 'Mortgage', SAT: 'Satisfaction of mortgage', ASST: 'Assignment of mortgage', AGMT: 'Agreement', 'M&CON': 'Mortgage and consolidation', SPRD: 'Mortgage spreader', CORRM: 'Correction mortgage', 'AL&R': 'Assignment of leases and rents', UCC1: 'UCC financing statement', UCC3: 'UCC amendment', LEAS: 'Lease', MLIEN: 'Mechanic\'s lien', LPNS: 'Lis pendens', TLS: 'Tax lien sale certificate', RPTT: 'Transfer tax return', EASE: 'Easement', DECL: 'Declaration' };
+const sf = (x) => (x == null ? '—' : Number(x).toLocaleString('en-US') + ' SF');
+async function propertySearch() {
+  if (needLogin()) return;
+  const text = new URLSearchParams(location.search).get('q') || '';
+  main.innerHTML = `<h1>New York City property records</h1><p class="muted">${S.me.plan === 'pro' || S.me.role === 'admin' ? '' : `The free plan includes ${plural(S.cfg.nycFreeReports, 'report', 'reports')} a day. `}Ownership, sales, mortgages, development potential, violations and permits for any building in the five boroughs, read from the city's public records.</p>
+  <form id="ps" class="filters"><div class="wide"><label for="pq">Street address</label><input id="pq" name="q" value="${esc(text)}" placeholder="350 Fifth Avenue, Manhattan" required></div><div><button class="btn" type="submit">Find the building</button></div></form>
+  <div id="pr"></div><p class="small"><a href="/rankings">Most active lenders, buyers and sellers</a> <span class="muted">·</span> <a href="/air-rights">Air rights screen</a> <span class="muted">(Pro)</span></p><div id="savedprops"></div>`;
+  savedProps();
+  $('#ps').addEventListener('submit', (e) => { e.preventDefault(); go('/property?q=' + encodeURIComponent($('#pq').value.trim())); });
+  if (text) {
+    const { results } = await api('GET', '/api/nyc/search?q=' + encodeURIComponent(text));
+    $('#pr').innerHTML = results.length ? `<div class="scroll"><table class="list narrow"><thead><tr><th>Address</th><th>Borough</th><th>Borough-block-lot</th></tr></thead><tbody>${results.map((r) => { const href = `/property/${esc(r.bbl)}${r.bin ? `?bin=${esc(r.bin)}` : ''}`; return `<tr data-href="${href}"><td><a href="${href}">${esc(r.label)}</a></td><td>${esc(r.borough)}</td><td>${esc(r.bbl)}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="empty"><h3>No building found at that address</h3><p class="muted">Add the borough, or check the street number.</p></div>';
+  }
+}
+// The member's saved buildings, under the records search, with a download as a spreadsheet file.
+async function savedProps() {
+  const box = $('#savedprops'); if (!box) return;
+  const { saved } = await api('GET', '/api/saved-properties'); if (!saved.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<h2>Your saved properties</h2><div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Borough</th><th>Owner of record</th><th>Saved</th><th></th></tr></thead><tbody>${saved.map((p) => `<tr><td><a href="/property/${esc(p.bbl)}${p.bin ? `?bin=${esc(p.bin)}` : ''}">${esc(p.address || p.bbl)}</a></td><td>${esc(p.borough)}</td><td class="small">${esc(p.owner) || '—'}</td><td class="nowrap small">${day(p.created_at)}</td><td class="acts"><button class="btn quiet sm" data-unsave="${esc(p.bbl)}">Remove</button></td></tr>`).join('')}</tbody></table></div><p><button class="btn ghost sm" id="propcsv" type="button">Download as a spreadsheet file</button></p>`;
+  $$('[data-unsave]', box).forEach((b) => { b.onclick = () => act(b, async () => { await api('DELETE', `/api/saved-properties/${b.dataset.unsave}`); toast('Removed from your list'); savedProps(); }); });
+  $('#propcsv').onclick = () => {
+    const cell = (v) => { let t = String(v ?? ''); if (/^[=+\-@]/.test(t)) t = `'${t}`; return `"${t.replace(/"/g, '""')}"`; }; // a leading quote stops a spreadsheet from running a cell as a formula
+    const csv = [['Address', 'Borough', 'Borough-block-lot', 'Owner of record', 'Saved'], ...saved.map((p) => [p.address, p.borough, p.bbl, p.owner, p.created_at.slice(0, 10)])].map((r) => r.map(cell).join(',')).join('\r\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'saved-properties.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+}
+async function propertyReport(bbl) {
+  if (needLogin()) return;
+  let data;
+  try { data = await api('GET', `/api/nyc/property/${bbl}${location.search}`); }
+  catch (e) { if (e.status !== 402) throw e; main.innerHTML = `<div class="empty"><h1>Daily limit reached</h1><p class="muted">${esc(e.message)}</p><a class="btn" href="/pricing">See Pro</a></div>`; return; }
+  const dt = (x) => (/^\d{4}-\d{2}-\d{2}/.test(x || '') ? new Date(x.slice(0, 10) + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : esc(x || ''));
+  const r = data.report, L = r.lot, docRow = (d, a, b) => `<tr><td class="nowrap">${dt(d.date)}</td><td>${esc(DOC_NAMES[d.type] || d.type)}</td><td class="right">${d.amount ? money(d.amount) : '—'}</td><td class="small">${esc(d.party1.join('; ')) || '—'}</td><td class="small">${esc(d.party2.join('; ')) || '—'}</td><td><a href="${esc(d.url)}" target="_blank" rel="noopener">Document</a><span class="printonly small">${esc(d.id || '')}</span></td></tr>`;
+  const docs = (rows, h1, h2) => (rows.length ? `<div class="scroll"><table class="list"><thead><tr><th>Date</th><th>Document</th><th class="right">Amount</th><th>${h1}</th><th>${h2}</th><th>Record</th></tr></thead><tbody>${rows.map(docRow).join('')}</tbody></table></div>` : '<p class="muted">None on record.</p>');
+  const failed = Object.entries(r.sources).filter(([, ok]) => !ok).map(([k]) => ({ lot: 'the tax lot record', documents: 'deeds and mortgages', dob: 'Buildings Department violations', ecb: 'Environmental Control Board violations', permits: 'permits' }[k]));
+  const na = '<p class="note">Not available: the city did not answer for this section. <a href="" data-reload="1">Try again</a></p>';
+  const years = r.last_deed && r.last_deed.date ? Math.floor((Date.now() - new Date(r.last_deed.date)) / 31557600000) : null;
+  main.innerHTML = `<p class="muted small"><a href="/property">Property records</a> / ${esc(r.borough_name)}, block ${esc(r.block)}, lot ${esc(r.bbl.slice(6).replace(/^0+/, ''))}</p>
+  <h1>${esc(L ? L.address : `Lot ${r.bbl}`)}</h1><p class="muted">${esc(r.borough_name)}${L && L.zip ? ` ${esc(L.zip)}` : ''} &nbsp;|&nbsp; Borough-block-lot ${r.bbl}</p>${data.live_deal ? `<p class="note info">This building is listed as a deal you have access to. <a href="/deals/${Number(data.live_deal)}">Open the deal</a></p>` : ''}${data.remaining != null ? `<p class="muted small">${plural(data.remaining, 'free report', 'free reports')} left today.</p>` : ''}
+  ${failed.length ? `<p class="note">The city did not return ${esc(failed.join(', '))} for this request. Those sections are marked not available.</p>` : ''}
+  ${L ? `<dl class="facts"><div><dt>Owner of record</dt><dd>${esc(L.owner) || '—'}</dd></div><div><dt>Last sale</dt><dd>${r.last_sale ? `${money(r.last_sale.amount)}` : '—'}${r.last_sale ? `<div class="small muted">${dt(r.last_sale.date)}</div>` : ''}</dd></div><div><dt>Held</dt><dd>${years != null ? `${years} ${years === 1 ? 'year' : 'years'}` : '—'}</dd></div><div><dt>Assessed value</dt><dd>${money(L.assess_total)}</dd></div>
+    <div><dt>Building class</dt><dd>${esc(L.bldgclass) || '—'}</dd></div><div><dt>Units</dt><dd>${L.units_total ?? '—'}${L.units_res != null ? ` (${L.units_res} residential)` : ''}</dd></div><div><dt>Building area</dt><dd>${sf(L.bldgarea)}</dd></div><div><dt>Built</dt><dd>${L.yearbuilt || '—'}${L.yearalter ? `, altered ${L.yearalter}` : ''}</dd></div></dl>
+  ${L ? `<p class="row"><button class="btn ghost sm" type="button" id="saveprop">Save to my list</button><a class="small" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${L.address}, ${L.borough}, NY ${L.zip}`)}">Open in Google Maps</a></p>` : ''}
+  ${r.signals ? `<fieldset><legend>Signals</legend>${r.signals.length ? `<p class="muted small">Public-record facts that often go with an owner who may sell. Each is a fact from this report, not a judgment about the owner.</p><dl class="kv">${r.signals.map((x) => `<dt>${esc(x.label)}</dt><dd class="small">${esc(x.detail)}</dd>`).join('')}</dl>` : '<p class="muted">None of the signals we check for appear on this lot: no tax lien sale listing, no open class C housing violations, no unpaid Environmental Control Board penalties, fewer than three active Buildings Department violations, and an owner of under 20 years.</p>'}</fieldset>` : ''}
+  ${L && L.community_district !== undefined ? `<fieldset><legend>Location</legend><dl class="kv"><dt>Community district</dt><dd>${esc(L.community_district) || '—'}</dd><dt>City Council district</dt><dd>${esc(L.council) || '—'}</dd><dt>School district</dt><dd>${esc(L.school_district) || '—'}</dd><dt>Police precinct</dt><dd>${esc(L.precinct) || '—'}</dd><dt>Flood zone</dt><dd>${L.flood_2007 || L.flood_2015 ? `In the 1% annual chance floodplain on the ${[L.flood_2007 && '2007 flood insurance map', L.flood_2015 && '2015 preliminary map'].filter(Boolean).join(' and the ')}` : 'Not flagged on the 2007 flood insurance map or the 2015 preliminary map'} <span class="muted small">(city tax-lot file; confirm with a flood determination)</span></dd></dl></fieldset>` : ''}
+  <fieldset><legend>Development</legend><dl class="kv"><dt>Zoning</dt><dd>${esc(L.zoning) || '—'}${L.overlay ? `, overlay ${esc(L.overlay)}` : ''}</dd><dt>Lot area</dt><dd>${sf(L.lotarea)}</dd><dt>Floors</dt><dd>${L.floors ?? '—'}</dd>
+    <dt>Built floor area ratio</dt><dd>${L.builtfar ?? '—'}</dd><dt>Permitted floor area ratio</dt><dd>Residential ${L.residfar ?? '—'}, commercial ${L.commfar ?? '—'}, community facility ${L.facilfar ?? '—'}</dd>
+    <dt>Unused floor area, estimate</dt><dd>${L.unused_sf != null ? sf(L.unused_sf) : '—'}<div class="hint">Highest permitted ratio times lot area, less existing building area. An estimate from the tax-lot file, not a zoning analysis.</div></dd>
+    <dt>Historic district</dt><dd>${esc(L.histdist) || 'None'}</dd><dt>Landmark</dt><dd>${esc(L.landmark) || 'None'}</dd></dl></fieldset>` : '<p class="note">No tax-lot record was returned for this number.</p>'}
+  <fieldset><legend>Deeds</legend>${r.sources.documents ? docs(r.deeds, 'From', 'To') : na}</fieldset>
+  <fieldset><legend>Mortgages and related documents</legend><p class="hint">Recorded documents, not a statement of the balance outstanding. A mortgage with no later satisfaction may still have been repaid or assigned.</p>${r.sources.documents ? docs(r.mortgages, 'Borrower or assignor', 'Lender or assignee') : na}</fieldset>
+  ${r.other_docs.length ? `<fieldset><legend>Other recorded documents</legend>${docs(r.other_docs, 'Party 1', 'Party 2')}</fieldset>` : ''}
+  <fieldset><legend>Buildings Department violations</legend>${!r.has_bin ? '<p class="muted">Open this building from an address search to load violations and permits.</p>' : !r.sources.dob ? na : r.dob.length ? `<div class="scroll"><table class="list"><thead><tr><th>Issued</th><th>Number</th><th>Type</th><th>Status</th></tr></thead><tbody>${r.dob.map((v) => `<tr><td class="nowrap">${dt(v.date)}</td><td>${esc(v.number)}</td><td class="small">${esc(v.type)}${v.description ? `<div class="muted">${esc(v.description)}</div>` : ''}</td><td class="small">${esc(v.category)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None on record.</p>'}</fieldset>
+  ${r.has_bin ? `<fieldset><legend>Environmental Control Board violations</legend>${!r.sources.ecb ? na : r.ecb.length ? `<div class="scroll"><table class="list"><thead><tr><th>Issued</th><th>Number</th><th>Description</th><th>Status</th><th class="right">Penalty</th><th class="right">Balance due</th></tr></thead><tbody>${r.ecb.map((v) => `<tr><td class="nowrap">${dt(v.date)}</td><td>${esc(v.number)}</td><td class="small">${esc(v.description)}<div class="muted">${esc(v.respondent)}</div></td><td class="small">${esc(v.status)} ${esc(v.severity)}</td><td class="right">${money(v.penalty)}</td><td class="right">${money(v.balance)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None on record.</p>'}</fieldset>
+  <fieldset><legend>Permits</legend>${!r.sources.permits ? na : r.permits.length ? `<div class="scroll"><table class="list"><thead><tr><th>Issued</th><th>Job</th><th>Type</th><th>Status</th><th>Contractor</th></tr></thead><tbody>${r.permits.map((v) => `<tr><td class="nowrap">${dt(v.issued)}</td><td>${esc(v.job)}</td><td>${esc(v.type)} ${esc(v.work)}</td><td>${esc(v.status)}</td><td class="small">${esc(v.permittee)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None on record.</p>'}</fieldset>` : ''}
+  <fieldset><legend>Owner registration</legend>${!r.registration || r.sources.owners === false ? na : r.registration.contacts.length ? `<p class="muted small">Filed with Housing Preservation and Development${r.registration.registered ? `, last registered ${dt(r.registration.registered)}` : ''}${r.registration.expires ? `, valid to ${dt(r.registration.expires)}` : ''}. Names and business addresses are shown as filed.</p><div class="scroll"><table class="list"><thead><tr><th>Role</th><th>Name</th><th>Business address</th></tr></thead><tbody>${r.registration.contacts.map((c) => `<tr><td class="nowrap">${esc(c.role)}</td><td>${esc(c.name)}${c.title ? `<div class="muted small">${esc(c.title)}</div>` : ''}</td><td class="small">${esc([c.address, c.city].filter(Boolean).join(', ')) || '—'}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No registration on file. The city requires one for residential buildings with three or more units.</p>'}</fieldset>
+  ${r.owner_is_company ? `<fieldset><legend>Owner company record</legend>${r.sources.company === false ? na : r.owner_company ? `<dl class="kv"><dt>Company</dt><dd>${esc(r.owner_company.name)} <span class="muted small">(${esc(r.owner_company.type.toLowerCase())}, state ID ${esc(r.owner_company.dos_id)})</span></dd><dt>Formed</dt><dd>${dt(r.owner_company.formed)}${r.owner_company.jurisdiction ? `, ${esc(r.owner_company.jurisdiction)}` : ''}</dd><dt>Address for legal papers</dt><dd>${esc([r.owner_company.process_name, r.owner_company.process_address].filter(Boolean).join(', ')) || '—'}</dd>${r.owner_company.officer ? `<dt>Chief executive on file</dt><dd>${esc([r.owner_company.officer, r.owner_company.officer_address].filter(Boolean).join(', '))}</dd>` : ''}${r.owner_company.agent ? `<dt>Registered agent</dt><dd>${esc([r.owner_company.agent, r.owner_company.agent_address].filter(Boolean).join(', '))}</dd>` : ''}</dl><p class="muted small">Source: New York Department of State. The state does not publish the members of a limited liability company or any phone number. The people named in the owner registration above, and the signers on the recorded deed and mortgage, are the usual way to the person behind the company.</p>` : '<p class="muted">No New York Department of State record matches this owner name exactly. The company may be registered under a slightly different name or in another state.</p>'}</fieldset>` : ''}
+  ${r.litigation ? `<fieldset><legend>Housing court cases and evictions</legend>${r.sources.litigation === false || r.sources.evictions === false ? na : `<p>${r.litigation.length ? `<b>${r.litigation.length}</b> ${r.litigation.length === 1 ? 'case' : 'cases'} brought by the city against the owner` : 'No cases brought by the city against the owner'}; ${r.evictions.length ? `<b>${r.evictions.length}</b> marshal ${r.evictions.length === 1 ? 'eviction' : 'evictions'} on record${r.evictions.length ? `, the latest ${dt(r.evictions[0].date)}` : ''}` : 'no marshal evictions on record'}.</p>${r.litigation.length ? `<div class="scroll"><table class="list"><thead><tr><th>Opened</th><th>Case type</th><th>Status</th><th>Judgement</th><th>Respondent</th></tr></thead><tbody>${r.litigation.slice(0, 20).map((c) => `<tr><td class="nowrap">${dt(c.opened)}</td><td>${esc(c.type)}</td><td>${esc(c.status)}</td><td>${c.judgement ? 'Yes' : 'No'}</td><td class="small">${esc(c.respondent)}</td></tr>`).join('')}</tbody></table></div>` : ''}`}</fieldset>` : ''}
+  <fieldset><legend>Housing violations</legend>${!r.hpd || r.sources.hpd === false ? na : r.hpd_total ? `<p>Open now: <b>${r.hpd_open.C || 0}</b> class C (immediately hazardous), <b>${r.hpd_open.B || 0}</b> class B (hazardous), <b>${r.hpd_open.A || 0}</b> class A (non-hazardous). <span class="muted">${r.hpd_total >= 300 ? 'More than 300' : r.hpd_total} on record${r.hpd_total > r.hpd.length ? `; the latest ${r.hpd.length} are listed` : ''}.</span></p><div class="scroll"><table class="list"><thead><tr><th>Inspected</th><th>Class</th><th>Status</th><th>Apt</th><th>Description</th></tr></thead><tbody>${r.hpd.slice(0, 40).map((v) => `<tr><td class="nowrap">${dt(v.date)}</td><td>${esc(v.cls)}</td><td>${v.open ? '<span class="tag stamp">Open</span>' : '<span class="tag quiet">Closed</span>'}</td><td>${esc(v.apartment) || '—'}</td><td class="small">${esc(v.description)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No housing violations on record for this lot.</p>'}</fieldset>
+  <fieldset><legend>Recent building sales nearby</legend>${!r.comps || r.sources.comps === false ? na : r.comps.length ? (() => { const v = r.comps.map((c) => c.ppsf).filter(Boolean).sort((a, b) => a - b), med = v.length ? (v.length % 2 ? v[(v.length - 1) / 2] : Math.round((v[v.length / 2 - 1] + v[v.length / 2]) / 2)) : null;
+    return `<p>${med ? `Median price per square foot: <b>$${med.toLocaleString('en-US')}</b>. ` : ''}<span class="muted">Whole-building sales of the same building class in ZIP code ${esc(L ? L.zip : '')}, most recent first. Price per square foot is the recorded sale price divided by the gross building area; the median is the middle value across these ${r.comps.length} sales. Sales of single co-op and condo units are left out.</span></p><div class="scroll"><table class="list"><thead><tr><th>Sold</th><th>Address</th><th>Class</th><th class="right">Price</th><th class="right">Building SF</th><th class="right">Per SF</th><th class="right">Units</th><th class="right">Per unit</th></tr></thead><tbody>${r.comps.map((c) => `<tr><td class="nowrap">${dt(c.date)}</td><td>${esc(c.address)}</td><td>${esc(c.cls)}</td><td class="right">${money(c.price)}</td><td class="right">${c.sf ? c.sf.toLocaleString('en-US') : '—'}</td><td class="right">${c.ppsf ? `$${c.ppsf.toLocaleString('en-US')}` : '—'}</td><td class="right">${c.units || '—'}</td><td class="right">${c.ppu ? money(c.ppu) : '—'}</td></tr>`).join('')}</tbody></table></div>`; })() : '<p class="muted">No whole-building sales of this class recorded in this ZIP code in the last year.</p>'}</fieldset>
+  ${r.stale ? '<p class="note">The city data service is not answering right now. This is the last copy we saved.</p>' : ''}
+  <p class="muted small">Source: NYC Open Data (Department of Finance, Department of City Planning, Department of Buildings, Housing Preservation and Development). Retrieved ${when(r.fetched_at.slice(0, 19).replace('T', ' '))}. Public records can be late or wrong; verify before relying on them. <button class="linkbtn" id="print">Print this report</button></p>`;
+  $('#print').onclick = () => window.print();
+  const sp = $('#saveprop'); if (sp) sp.onclick = () => act(sp, async () => { await api('POST', `/api/saved-properties/${r.bbl}`, { bin: r.bin, address: L.address, borough: L.borough, owner: L.owner }); toast('Saved. Your list is on the NYC records page.'); });
+  $$('[data-reload]').forEach((x) => { x.onclick = (e) => { e.preventDefault(); render(); }; });
+}
+async function rankingsPage() {
+  if (needLogin()) return;
+  const r = await api('GET', '/api/nyc/rankings');
+  if (r.building) { main.innerHTML = '<h1>Most active lenders, buyers and sellers</h1><div class="empty"><h3>The lists are being built</h3><p class="muted">The first build reads a year of recorded mortgages and deeds and takes a minute or two. Reload this page shortly.</p></div>'; return; }
+  const tab = (id, title, rows, what) => `<h2 id="${id}">${title}</h2><div class="scroll"><table class="list"><thead><tr><th>#</th><th>Name on the record</th><th class="right">${what}</th><th class="right">Total recorded</th><th>Latest</th></tr></thead><tbody>${rows.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.name)}</td><td class="right">${x.count}</td><td class="right">${money(x.volume)}</td><td class="nowrap small">${day(x.last + ' 00:00:00')}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing recorded in this period.</td></tr>'}</tbody></table></div>`;
+  main.innerHTML = `<p class="muted small"><a href="/property">NYC records</a> / Rankings</p><h1>Most active lenders, buyers and sellers</h1>
+  <p class="muted">New York City, from the ${r.mtge_docs.toLocaleString('en-US')} most recent mortgages and ${r.deed_docs.toLocaleString('en-US')} most recent deeds of ${money(r.min)} or more recorded in the city register since ${day((r.mtge_from < r.deed_from ? r.mtge_from : r.deed_from) + ' 00:00:00')}. "Total recorded" is the sum of the document amounts each name appears on; a document with two names counts in full for both. Names are shown as recorded, so one firm can appear under several spellings or lending entities. Rebuilt daily; last built ${when(r.built_at.slice(0, 19).replace('T', ' '))}.</p>
+  <p class="small"><a href="#rk-l">Lenders</a> <span class="muted">·</span> <a href="#rk-b">Buyers</a> <span class="muted">·</span> <a href="#rk-s">Sellers</a></p>
+  ${tab('rk-l', 'Lenders', r.lenders, 'Mortgages')}${tab('rk-b', 'Buyers', r.buyers, 'Purchases')}${tab('rk-s', 'Sellers', r.sellers, 'Sales')}
+  ${r.full ? '' : '<p class="note">The free plan shows the top 10 of each list. <a href="/pricing">Pro shows the top 50.</a></p>'}`;
+}
+async function airRights() {
+  if (needLogin()) return;
+  const p = new URLSearchParams(location.search), g = (k, d = '') => p.get(k) || d;
+  const pro = S.me.plan === 'pro' || S.me.role === 'admin';
+  if (!pro) { main.innerHTML = '<h1>Air rights screen</h1><p class="muted">New York City lots built below their permitted residential floor area, largest unused area first.</p><div class="empty"><h3>The air rights screen is part of Pro</h3><a class="btn" href="/pricing">See Pro</a></div>'; return; }
+  const BORO = { MN: 'Manhattan', BX: 'Bronx', BK: 'Brooklyn', QN: 'Queens', SI: 'Staten Island' };
+  main.innerHTML = `<h1>Air rights screen</h1><p class="muted">New York City lots built below their permitted residential floor area, largest unused area first. Estimates from the tax-lot file, not a zoning analysis.</p>
+  <form id="ar" class="filters"><div><label for="ab">Borough</label><select id="ab" name="borough">${opts([['1', 'Manhattan'], ['2', 'Bronx'], ['3', 'Brooklyn'], ['4', 'Queens'], ['5', 'Staten Island']], g('borough'), 'All')}</select></div>
+  <div><label for="au">Min unused SF</label><input id="au" name="min_unused" inputmode="numeric" value="${esc(g('min_unused', '10000'))}"></div><div><label for="al">Min lot SF</label><input id="al" name="min_lot" inputmode="numeric" value="${esc(g('min_lot', '2500'))}"></div><div><button class="btn" type="submit">Run screen</button></div></form><div id="arr"></div>`;
+  $('#ar').addEventListener('submit', (e) => { e.preventDefault(); const o = formData(e.target); go('/air-rights?' + new URLSearchParams({ borough: o.borough, min_unused: String(o.min_unused).replace(/\D/g, ''), min_lot: String(o.min_lot).replace(/\D/g, ''), run: '1' })); });
+  if (!g('run')) return;
+  try {
+    const { results } = await api('GET', '/api/nyc/air-rights?' + p);
+    $('#arr').innerHTML = results.length ? `<div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Owner of record</th><th>Zoning</th><th class="right">Lot SF</th><th class="right">Built ratio</th><th class="right">Permitted ratio</th><th class="right">Unused SF, estimate</th></tr></thead><tbody>${results.map((r) => `<tr data-href="/property/${esc(r.bbl)}"><td><a href="/property/${esc(r.bbl)}">${esc(r.address)}</a><div class="muted small">${esc(BORO[r.borough] || r.borough)}</div></td><td class="small">${esc(r.owner)}</td><td>${esc(r.zoning)}</td><td class="right">${(r.lotarea ?? 0).toLocaleString()}</td><td class="right">${r.builtfar ?? '—'}</td><td class="right">${r.residfar ?? '—'}</td><td class="right">${r.unused_sf.toLocaleString()}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>No lots match</h3><p class="muted">Lower the minimum unused area or choose all boroughs.</p></div>';
+  } catch (e) { $('#arr').innerHTML = `<div class="empty"><h3>${e.status === 402 ? 'The air rights screen is part of Pro' : 'The screen could not run'}</h3><p class="muted">${esc(e.message)}</p>${e.status === 402 ? '<a class="btn" href="/pricing">See Pro</a>' : ''}</div>`; }
+}
+
+// ------------------------------------------------------------ underwriting
+function irr(flows) {
+  const npv = (r) => flows.reduce((a, f, t) => a + f / (1 + r) ** t, 0);
+  let lo = -0.95, hi = 5; if (npv(lo) * npv(hi) > 0) return null;
+  for (let i = 0; i < 200; i++) { const mid = (lo + hi) / 2; if (npv(lo) * npv(mid) <= 0) hi = mid; else lo = mid; }
+  return (lo + hi) / 2;
+}
+function underwriteCalc(i) {
+  const price = i.price, loan = price * i.ltv / 100, cost = price * (1 + i.closing / 100), equity = cost - loan, rm = i.rate / 100 / 12, N = i.amort * 12;
+  const pmt = !loan ? 0 : (i.amort > 0 && rm > 0 ? loan * rm / (1 - (1 + rm) ** -N) : i.amort > 0 ? loan / N : loan * rm);
+  const ds = pmt * 12, k = i.hold * 12;
+  const balance = !loan ? 0 : (i.amort > 0 ? (rm > 0 ? loan * (1 + rm) ** k - pmt * (((1 + rm) ** k - 1) / rm) : loan - pmt * k) : loan);
+  const years = []; for (let t = 1; t <= i.hold; t++) { const noi = i.noi * (1 + i.growth / 100) ** (t - 1); years.push({ t, noi, ds, cf: noi - ds }); }
+  const exitNoi = i.noi * (1 + i.growth / 100) ** i.hold, salePrice = exitNoi / (i.exitcap / 100), saleNet = salePrice * (1 - i.selling / 100), proceeds = saleNet - Math.max(0, balance);
+  const unlev = [-cost, ...years.map((y, x) => y.noi + (x === i.hold - 1 ? saleNet : 0))], lev = [-equity, ...years.map((y, x) => y.cf + (x === i.hold - 1 ? proceeds : 0))];
+  return { loan, cost, equity, ds, balance: Math.max(0, balance), years, exitNoi, salePrice, saleNet, proceeds, cap: i.noi / price, dscr: ds ? i.noi / ds : null, coc: equity > 0 ? years[0].cf / equity : null,
+    irrU: irr(unlev), irrL: equity > 0 ? irr(lev) : null, multiple: equity > 0 ? lev.slice(1).reduce((a, b) => a + b, 0) / equity : null };
+}
+async function underwrite() {
+  const p = new URLSearchParams(location.search), dealId = p.get('deal'); let d = null;
+  if (dealId) { try { d = (await api('GET', `/api/listings/${dealId}?quiet=1`)).listing; } catch { d = null; } }
+  const def = { price: d?.price || 10000000, noi: d?.noi || 600000, growth: 3, hold: 5, exitcap: d?.cap_rate ? Math.round((d.cap_rate + 0.5) * 100) / 100 : 6.5, closing: 2, selling: 2, ltv: 60, rate: 6.5, amort: 30 };
+  const F = [['price', 'Purchase price, $'], ['noi', 'Year 1 net operating income, $'], ['growth', 'Income growth a year, %'], ['hold', 'Years held'], ['exitcap', 'Cap rate at sale, %'], ['closing', 'Closing costs, % of price'], ['selling', 'Selling costs, % of sale price'], ['ltv', 'Loan to value, %'], ['rate', 'Interest rate, %'], ['amort', 'Amortization, years (0 for interest only)']];
+  main.innerHTML = `<h1>Underwriting</h1><p class="muted">${d ? `Starting from <a href="/deals/${d.id}">${esc(d.title)}</a>. ` : ''}A quick return check from ten inputs. Change any figure and the results update.</p>
+  <div class="deal"><form id="uw" class="form"><div class="grid">${F.map(([k, label]) => `<div><label for="u_${k}">${label}</label><input id="u_${k}" name="${k}" inputmode="decimal" value="${['price', 'noi'].includes(k) ? def[k].toLocaleString('en-US') : def[k]}"></div>`).join('')}</div></form>
+  <aside class="side"><div id="uwr" aria-live="polite"></div></aside></div>
+  <div id="uwy"></div>
+  <fieldset><legend>How each figure is calculated</legend><dl class="kv">
+    <dt>Going-in cap rate</dt><dd>Year 1 net operating income divided by purchase price.</dd>
+    <dt>Loan</dt><dd>Purchase price times loan to value.</dd>
+    <dt>Equity</dt><dd>Purchase price plus closing costs (purchase price times the closing cost percentage), less the loan.</dd>
+    <dt>Annual debt service</dt><dd>Twelve monthly payments. The monthly payment is the level payment that repays the loan over the amortization period at the interest rate divided by twelve; with amortization of 0 it is interest only, the loan times the interest rate.</dd>
+    <dt>Debt service coverage</dt><dd>Year 1 net operating income divided by annual debt service.</dd>
+    <dt>Net operating income each year</dt><dd>Year 1 net operating income, increased by the income growth rate each year after the first.</dd>
+    <dt>Cash flow after debt</dt><dd>That year's net operating income less annual debt service.</dd>
+    <dt>Cash-on-cash return</dt><dd>Year 1 cash flow after debt divided by equity.</dd>
+    <dt>Sale price</dt><dd>Net operating income for the year after the last year held, divided by the cap rate at sale.</dd>
+    <dt>Net sale proceeds</dt><dd>Sale price less selling costs (sale price times the selling cost percentage), less the loan balance still owed after the years held.</dd>
+    <dt>Unlevered return (IRR)</dt><dd>The annual rate that sets to zero the present value of: purchase price plus closing costs paid at the start, each year's net operating income, and the sale price less selling costs in the last year.</dd>
+    <dt>Levered return (IRR)</dt><dd>The annual rate that sets to zero the present value of: equity paid at the start, each year's cash flow after debt, and net sale proceeds in the last year.</dd>
+    <dt>Equity multiple</dt><dd>All cash flow after debt plus net sale proceeds, divided by equity.</dd></dl>
+    <p class="hint">Before tax, capital expenditures, reserves and financing fees. A screening tool, not a full model.</p></fieldset>`;
+  const pc = (x) => (x == null || !Number.isFinite(x) ? '—' : (x * 100).toFixed(1) + '%'), m0 = (x) => money(Math.round(x));
+  const run = () => {
+    const i = {}; for (const [k] of F) { const f = parseFigure($(`#u_${k}`).value); i[k] = f === null ? NaN : f; }
+    i.hold = Math.round(i.hold);
+    if (!(i.price > 0) || !(i.noi > 0) || !(i.hold >= 1 && i.hold <= 30) || !(i.exitcap > 0) || !(i.ltv >= 0 && i.ltv < 100) || !(i.rate >= 0) || !(i.amort >= 0) || !Object.values(i).every(Number.isFinite)) { $('#uwr').innerHTML = '<p class="note">Enter a purchase price, income, a hold of 1 to 30 years, a sale cap rate above zero and a loan to value below 100.</p>'; $('#uwy').innerHTML = ''; return; }
+    const r = underwriteCalc(i);
+    $('#uwr').innerHTML = `<dl class="kv figures"><dt>Levered return (IRR)</dt><dd><b>${pc(r.irrL)}</b></dd><dt>Equity multiple</dt><dd><b>${r.multiple == null ? '—' : r.multiple.toFixed(2) + 'x'}</b></dd><dt>Unlevered return (IRR)</dt><dd>${pc(r.irrU)}</dd><dt>Cash-on-cash, year 1</dt><dd>${pc(r.coc)}</dd><dt>Going-in cap rate</dt><dd>${pc(r.cap)}</dd><dt>Debt service coverage</dt><dd>${r.dscr == null ? '—' : r.dscr.toFixed(2) + 'x'}</dd><dt>Equity</dt><dd>${m0(r.equity)}</dd><dt>Loan</dt><dd>${m0(r.loan)}</dd><dt>Annual debt service</dt><dd>${m0(r.ds)}</dd><dt>Sale price</dt><dd>${m0(r.salePrice)}</dd><dt>Loan balance at sale</dt><dd>${m0(r.balance)}</dd><dt>Net sale proceeds</dt><dd>${m0(r.proceeds)}</dd></dl>${r.dscr != null && r.dscr < 1.2 ? '<p class="note small">Debt service coverage is below 1.20x, under what most lenders require.</p>' : ''}<p><button class="linkbtn" id="uwp">Print this page</button></p>`;
+    $('#uwy').innerHTML = `<div class="scroll"><table class="list narrow"><thead><tr><th>Year</th><th class="right">Net operating income</th><th class="right">Debt service</th><th class="right">Cash flow after debt</th><th class="right">Return on equity</th></tr></thead><tbody>${r.years.map((y) => `<tr><td>${y.t}</td><td class="right">${m0(y.noi)}</td><td class="right">${m0(y.ds)}</td><td class="right">${m0(y.cf)}</td><td class="right">${pc(r.equity > 0 ? y.cf / r.equity : null)}</td></tr>`).join('')}</tbody></table></div>`;
+    $('#uwp').onclick = () => window.print();
+  };
+  $('#uw').addEventListener('input', run); $('#uw').addEventListener('submit', (e) => e.preventDefault()); run();
+}
+
+// ------------------------------------------------------------ forum and news
+const byline = (x) => `${esc(x.author)}${x.author_company ? `, ${esc(x.author_company)}` : ''}${x.author_role === 'admin' ? ' <span class="tag quiet">Staff</span>' : x.author_role === 'broker' ? ' <span class="tag quiet">Broker</span>' : ''}`;
+async function forum() {
+  const page = Number(new URLSearchParams(location.search).get('page')) || 1, d = await api('GET', `/api/forum?page=${page}`), pages = Math.max(1, Math.ceil(d.total / d.per));
+  main.innerHTML = `<h1>Forum</h1><p class="muted">Questions and discussion among members. Do not post addresses or anything covered by a confidentiality agreement.</p>
+  ${d.topics.length ? `<div class="scroll"><table class="list"><thead><tr><th>Topic</th><th class="right">Replies</th><th class="right">Last activity</th></tr></thead><tbody>${d.topics.map((t) => `<tr data-href="/forum/${t.id}"><td>${t.pinned ? '<span class="tag quiet">Pinned</span> ' : ''}<a href="/forum/${t.id}">${esc(t.title)}</a><div class="muted small">${byline(t)}</div></td><td class="right">${t.reply_count}</td><td class="right muted small">${when(t.last_at)}</td></tr>`).join('')}</tbody></table></div>
+  <div class="pager"><span class="muted small">Page ${d.page} of ${pages}</span><span class="row">${d.page > 1 ? `<a class="btn ghost sm" href="/forum?page=${d.page - 1}">Previous</a>` : ''}${d.page < pages ? `<a class="btn ghost sm" href="/forum?page=${d.page + 1}">Next</a>` : ''}</span></div>` : '<div class="empty"><h3>No topics yet</h3><p class="muted">Start the first one.</p></div>'}
+  ${S.me ? `<form id="tf" class="form"><fieldset><legend>Start a topic</legend><div class="stack"><div><label for="tt">Title</label><input id="tt" name="title" maxlength="140" required></div><div><label for="tb">Your post</label><textarea id="tb" name="body" required></textarea></div><p><button class="btn" type="submit">Post topic</button></p></div></fieldset></form>` : '<p><a class="btn" href="/login?next=/forum">Sign in to post</a></p>'}`;
+  const tf = $('#tf'); if (tf) onSubmit(tf, async (o) => { const r = await api('POST', '/api/forum', o); go(`/forum/${r.id}`); });
+}
+async function forumTopic(id) {
+  let t, posts;
+  try { ({ topic: t, posts } = await api('GET', `/api/forum/${id}`)); }
+  catch (e) { if (e.status !== 404) throw e; main.innerHTML = '<div class="empty"><h1>That topic is gone</h1><p class="muted">It may have been deleted.</p><a class="btn" href="/forum">Back to the forum</a></div>'; return; }
+  main.innerHTML = `<p class="muted small"><a href="/forum">Forum</a></p><h1>${esc(t.title)}</h1>
+  <div class="msg"><b>${byline(t)}</b><time>${when(t.created_at)}</time>${t.can_delete ? ` <button class="linkbtn small" id="deltopic">Delete topic</button>` : ''}${S.me?.role === 'admin' ? ` <button class="linkbtn small" id="pin">${t.pinned ? 'Unpin' : 'Pin'}</button>` : ''}<p>${esc(t.body)}</p></div>
+  <fieldset><legend>${posts.length} ${posts.length === 1 ? 'reply' : 'replies'}</legend>${posts.map((p) => `<div class="msg"><b>${byline(p)}</b><time>${when(p.created_at)}</time>${p.can_delete ? ` <button class="linkbtn small" data-delpost="${p.id}">Delete</button>` : ''}<p>${esc(p.body)}</p></div>`).join('')}
+  ${S.me ? `<form id="rf" class="form stack"><div><label for="rb">Reply</label><textarea id="rb" name="body" required></textarea></div><p><button class="btn" type="submit">Post reply</button></p></form>` : `<p><a class="btn" href="/login?next=/forum/${id}">Sign in to reply</a></p>`}</fieldset>`;
+  const rf = $('#rf'); if (rf) onSubmit(rf, async (o) => { await api('POST', `/api/forum/${id}/posts`, o); render(); });
+  const dt = $('#deltopic'); if (dt) dt.onclick = async () => { if (!confirm('Delete this topic and all its replies?')) return; await api('DELETE', `/api/forum/${id}`); go('/forum'); };
+  const pin = $('#pin'); if (pin) pin.onclick = async () => { await api('POST', `/api/admin/forum/${id}/pin`, { pinned: !t.pinned }); render(); };
+  $$('[data-delpost]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this reply?')) return; await api('DELETE', `/api/forum/posts/${b.dataset.delpost}`); toast('Reply deleted'); render(); }); });
+}
+async function newsPage() {
+  const { news } = await api('GET', '/api/news'), admin = S.me?.role === 'admin';
+  main.innerHTML = `<h1>News</h1>${news.length ? news.map((n) => `<article class="msg"><h2>${esc(n.title)}</h2><time>${day(n.created_at)}</time>${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(n.body)}</p>${n.url ? `<p><a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">Read the source</a></p>` : ''}</article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Market notes from our team will appear here.</p><a href="/deals">Browse deals</a></div>'}
+  ${admin ? `<form id="nf" class="form"><fieldset><legend>Post a news item</legend><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required></div><div><label for="n2">Text</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to the source</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Post news item</button></p></div></fieldset></form>` : ''}`;
+  const nf = $('#nf'); if (nf) onSubmit(nf, async (o) => { await api('POST', '/api/admin/news', o); toast('Posted'); render(); });
+  $$('[data-delnews]').forEach((b) => { b.onclick = async () => { await api('DELETE', `/api/admin/news/${b.dataset.delnews}`); render(); }; });
+}
+
+// ------------------------------------------------------------ lenders
+async function lendersPage() {
+  const c = S.cfg, p = new URLSearchParams(location.search), g = (k) => p.get(k) || '';
+  const [{ lenders }, mine] = await Promise.all([api('GET', '/api/lenders?' + p), S.me ? api('GET', '/api/lenders/mine') : { lender: null }]);
+  const m = mine.lender, range = (l) => (l.min_loan == null && l.max_loan == null ? 'Any size' : `${l.min_loan != null ? short(l.min_loan) : 'Any'} to ${l.max_loan != null ? short(l.max_loan) : 'any'}`);
+  const chk = (name, arr, on = []) => arr.map((a) => `<label class="check"><input type="checkbox" data-multi="1" name="${name}" value="${esc(a)}" ${on.includes(a) ? 'checked' : ''}><span>${esc(a)}</span></label>`).join('');
+  main.innerHTML = `<h1>Lenders</h1><p class="muted">Lenders active in commercial and multifamily real estate. Need a loan? <a href="/dashboard?tab=loans">Post a loan request</a> and lenders can come to you.</p>
+  ${!S.me ? '<p class="note info">Lenders: <a href="/signup?role=lender&next=/lenders">create an account</a> to list your lending program here and answer borrowers\' loan requests. It is free.</p>' : m && m.status === 'live' ? '<p class="note info">Your program is live. <a href="/dashboard?tab=loans">See open loan requests from borrowers</a></p>' : !m ? '<p class="note info">Lenders: <a href="#lp">add your lending program</a> at the bottom of this page.</p>' : ''}
+  <form id="lf" class="filters"><div><label for="f1">Loan type</label><select id="f1" name="loan_type">${opts(c.loanTypes, g('loan_type'), 'Any')}</select></div><div><label for="f2">Property type</label><select id="f2" name="asset_type">${opts(c.assetTypes, g('asset_type'), 'Any')}</select></div>
+  <div><label for="f3">State</label><select id="f3" name="state">${opts(c.states, g('state'), 'Any')}</select></div><div><label for="f4">Loan amount</label><input id="f4" name="amount" inputmode="numeric" value="${esc(g('amount'))}"></div><div class="row"><button class="btn" type="submit">Apply filters</button><a href="/lenders">Clear</a></div></form>
+  ${lenders.length ? `<div class="scroll"><table class="list"><thead><tr><th>Lender</th><th>Loans</th><th>Property types</th><th>Where</th><th>Loan size</th><th>Contact</th></tr></thead><tbody>${lenders.map((l) => `<tr><td><b>${esc(l.name)}</b>${l.website ? `<div class="small"><a href="${esc(l.website)}" target="_blank" rel="noopener nofollow">Website</a></div>` : ''}${l.notes ? `<div class="small muted pre">${esc(l.notes)}</div>` : ''}</td><td class="small">${esc(l.loan_types.join(', '))}</td><td class="small">${esc(l.asset_types.join(', ') || 'All')}</td><td class="small">${esc(l.states.join(', ') || 'Nationwide')}</td><td>${range(l)}</td>
+    <td class="small">${S.me ? `${esc(l.contact_name)}<div><a href="mailto:${esc(l.email)}">${esc(l.email)}</a></div>${esc(l.phone)}` : '<a href="/login?next=/lenders">Sign in to see contacts</a>'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>No lenders match yet</h3><p class="muted">Widen the filters, or post a loan request.</p></div>'}
+  ${S.me ? `<form id="lp" class="form"><fieldset><legend>${m ? 'Your lender profile' : 'Add your lending program'}</legend>${m ? `<p class="muted">Status: ${m.status === 'live' ? 'Live in the directory' : m.status === 'pending' ? 'In review' : 'Not listed'}. Saving changes sends it back for review.</p>` : '<p class="muted">Profiles are reviewed before they appear. Approved lenders can see and answer loan requests.</p>'}<div class="grid">
+    <div><label for="p1">Lender name</label><input id="p1" name="name" value="${esc(m?.name || '')}" required></div><div><label for="p2">Contact name</label><input id="p2" name="contact_name" value="${esc(m?.contact_name || S.me.name)}"></div>
+    <div><label for="p3">Contact email</label><input id="p3" name="email" type="email" value="${esc(m?.email || S.me.email)}" required></div><div><label for="p4">Phone</label><input id="p4" name="phone" value="${esc(m?.phone || '')}"></div>
+    <div class="full"><label for="p5">Website</label><input id="p5" name="website" value="${esc(m?.website || '')}" placeholder="yourfirm.com"></div>
+    <div class="full"><label>Loan types</label><div class="chips">${chk('loan_types', c.loanTypes, m?.loan_types)}</div></div>
+    <div class="full"><label>Property types (none selected means all)</label><div class="chips">${chk('asset_types', c.assetTypes, m?.asset_types)}</div></div>
+    <div class="full"><label>States</label><details><summary>Choose states (none selected means nationwide)</summary><div class="chips">${chk('states', c.states, m?.states)}</div></details></div>
+    <div><label for="p6">Min loan</label><input id="p6" name="min_loan" inputmode="numeric" value="${esc(m?.min_loan ?? '')}"></div><div><label for="p7">Max loan</label><input id="p7" name="max_loan" inputmode="numeric" value="${esc(m?.max_loan ?? '')}"></div>
+    <div class="full"><label for="p8">Programs and terms</label><textarea id="p8" name="notes">${esc(m?.notes || '')}</textarea></div></div><p><button class="btn" type="submit">${m ? 'Save profile' : 'Submit profile for review'}</button></p></fieldset></form>` : ''}`;
+  $('#lf').addEventListener('submit', (e) => { e.preventDefault(); const o = formData(e.target), n = new URLSearchParams(); for (const [k, v] of Object.entries(o)) { if (!v) continue; if (k === 'amount') { const f = parseFigure(v); if (Number.isNaN(f)) { toast(`We could not read "${v}". Enter a number such as 5,000,000 or 5M.`, true); return; } n.set(k, String(f)); } else n.set(k, v); } go('/lenders' + (n.toString() ? '?' + n : '')); });
+  const lp = $('#lp'); if (lp) onSubmit(lp, async (o) => { await api('POST', '/api/lenders', o); toast('Profile sent for review. We will alert you when it is live.'); render(); });
+}
+
+// ------------------------------------------------------------ router
+const routes = [
+  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
+  [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
+  [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
+  [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/underwrite$/, underwrite], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage],
+  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/verify$/, verify], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
+];
+async function refreshMe() { const m = await api('GET', '/api/me'); S.me = m.user; S.unread = m.unread; S.referrals = m.referrals; }
+async function render() {
+  nav();
+  const hit = routes.map(([re, fn]) => [location.pathname.match(re), fn]).find(([m]) => m);
+  try {
+    if (!hit) main.innerHTML = '<div class="empty"><h1>Page not found</h1><p class="muted">The address may be mistyped, or the deal may have come off the list.</p><a class="btn" href="/deals">Browse deals</a></div>';
+    else await hit[1](...hit[0].slice(1));
+  } catch (e) {
+    if (e.status === 401) return go('/login?next=' + encodeURIComponent(location.pathname));
+    main.innerHTML = `<div class="empty"><h1>${e.status === 404 ? 'That page is not available' : e.status === 403 ? 'You do not have access to this page' : 'Something went wrong'}</h1><p class="muted">${esc(e.message)}</p><a class="btn" href="/deals">Browse deals</a></div>`;
+  }
+  if (S.me && S.cfg.requireVerified && !S.me.email_verified && location.pathname !== '/verify') {
+    main.insertAdjacentHTML('afterbegin', '<p class="note info">Confirm your email to sign agreements, message sellers and list deals. <button class="linkbtn" id="resend">Send the link again</button></p>');
+    $('#resend').onclick = async () => { try { await api('POST', '/api/auth/resend-verification'); toast('Sent. Check your email.'); } catch (e) { toast(e.message, true); } };
+  }
+  document.title = ($('h1', main)?.textContent || '') + ' | ' + S.cfg.siteName;
+  let target = null; try { target = location.hash ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { target = null; }
+  if (target) target.scrollIntoView(); else window.scrollTo(0, 0);
+}
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a'); if (!a || e.defaultPrevented || e.metaKey || e.ctrlKey || a.target || a.origin !== location.origin) return;
+  if (a.pathname.startsWith('/files/') || a.pathname.startsWith('/api/')) return;
+  if (a.pathname === location.pathname && a.hash) { const el = document.getElementById(a.hash.slice(1)); if (el) { e.preventDefault(); el.scrollIntoView(); } return; }
+  e.preventDefault(); go(a.pathname + a.search + a.hash);
+});
+window.addEventListener('popstate', render);
+(async () => {
+  S.cfg = await api('GET', '/api/config'); await refreshMe();
+  const ref = new URLSearchParams(location.search).get('ref'); if (ref) store.set('ref', ref);
+  if (new URLSearchParams(location.search).get('upgraded')) toast(S.me && S.me.plan === 'pro' ? 'Welcome to Pro.' : 'Thank you. Your plan will show as Pro within a minute.');
+  render();
+})();
