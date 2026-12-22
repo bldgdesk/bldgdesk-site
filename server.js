@@ -1228,7 +1228,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|underwrite|forum|forum\/\d+|news)$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news)$/;
 function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
