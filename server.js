@@ -1,0 +1,1343 @@
+'use strict';
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+// ---------------------------------------------------------------- config
+(function loadEnv() {
+  const p = path.join(__dirname, '.env');
+  if (!fs.existsSync(p)) return;
+  for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+})();
+const env = (k, d = '') => (process.env[k] === undefined || process.env[k] === '' ? d : process.env[k]);
+const CFG = {
+  siteName: env('SITE_NAME', 'BLDGDESK'),
+  tagline: env('SITE_TAGLINE', 'Off-market buildings, on one desk'),
+  baseUrl: env('BASE_URL', 'http://localhost:3000').replace(/\/$/, ''),
+  port: Number(env('PORT', '3000')),
+  prod: env('NODE_ENV') === 'production',
+  dataDir: path.resolve(__dirname, env('DATA_DIR', './data')),
+  trustProxy: env('TRUST_PROXY', '0') === '1',
+  contactRequiresPro: env('CONTACT_REQUIRES_PRO', '1') === '1',
+  proPriceLabel: env('PRO_PRICE_LABEL', '$29.99 / month'), contactEmail: env('CONTACT_EMAIL'),
+  stripeKey: env('STRIPE_SECRET_KEY'), stripePrice: env('STRIPE_PRICE_ID'),
+  stripeWebhookSecret: env('STRIPE_WEBHOOK_SECRET'), stripeTrialDays: Number(env('STRIPE_TRIAL_DAYS', '0')),
+  resendKey: env('RESEND_API_KEY'), emailFrom: env('EMAIL_FROM', 'BLDGDESK <deals@bldgdesk.com>'),
+  earlyHours: Number(env('EARLY_ACCESS_HOURS', '24')), listingDays: Number(env('LISTING_DAYS', '45')),
+  freeBoxes: Number(env('FREE_BUY_BOXES', '3')),
+  nycData: env('NYC_DATA', '1') === '1', nycFreeReports: Number(env('NYC_FREE_REPORTS', '5')), nycCacheHours: Number(env('NYC_CACHE_HOURS', '24')),
+};
+// Email confirmation is enforced once an email provider is configured (override with REQUIRE_VERIFIED_EMAIL=0 or 1).
+CFG.proxyHops = Math.max(1, Number(env('TRUSTED_PROXY_HOPS', '1')));
+CFG.secureCookie = CFG.prod || CFG.baseUrl.startsWith('https:');
+CFG.requireVerified = env('REQUIRE_VERIFIED_EMAIL', CFG.resendKey ? '1' : '0') === '1';
+const LISTING_TERMS_VERSION = '2026-12.2';
+const NDA_VERSION = '2026-12.2';
+const ASSET_TYPES = ['Multifamily', 'Mixed-use', 'Retail', 'Office', 'Industrial', 'Hospitality', 'Self-storage', 'Land / development', 'Single-family portfolio', 'Other'];
+const DEAL_TYPES = { direct: 'Direct to owner', broker: 'Broker represented', fsbo: 'For sale by owner' };
+const STATES = 'AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY'.split(' ');
+const STATE_NAMES = { alabama: 'AL', alaska: 'AK', arizona: 'AZ', arkansas: 'AR', california: 'CA', colorado: 'CO', connecticut: 'CT', delaware: 'DE', 'district of columbia': 'DC', 'washington dc': 'DC', florida: 'FL', georgia: 'GA', hawaii: 'HI', idaho: 'ID', illinois: 'IL', indiana: 'IN', iowa: 'IA', kansas: 'KS', kentucky: 'KY', louisiana: 'LA', maine: 'ME', maryland: 'MD', massachusetts: 'MA', michigan: 'MI', minnesota: 'MN', mississippi: 'MS', missouri: 'MO', montana: 'MT', nebraska: 'NE', nevada: 'NV', 'new hampshire': 'NH', 'new jersey': 'NJ', 'new mexico': 'NM', 'new york': 'NY', 'north carolina': 'NC', 'north dakota': 'ND', ohio: 'OH', oklahoma: 'OK', oregon: 'OR', pennsylvania: 'PA', 'rhode island': 'RI', 'south carolina': 'SC', 'south dakota': 'SD', tennessee: 'TN', texas: 'TX', utah: 'UT', vermont: 'VT', virginia: 'VA', washington: 'WA', 'west virginia': 'WV', wisconsin: 'WI', wyoming: 'WY' };
+const PHOTO_MIME = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const DOC_MIME = {
+  'application/pdf': 'pdf', 'text/csv': 'csv',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx', 'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+};
+const MAX_FILE = 25 * 1024 * 1024, MAX_PHOTOS = 12, MAX_DOCS = 15, MAX_OWNER_BYTES = 750 * 1024 * 1024, MAX_OPEN_DEALS = 40;
+
+const db = require('./db').open(CFG.dataDir);
+const nyc = require('./nyc');
+const qr = require('./qr.js');
+const analyst = require('./analyst.js');
+const LOAN_TYPES = ['Acquisition', 'Refinance', 'Bridge', 'Construction', 'Mezzanine or preferred equity'];
+const stmts = new Map();
+const q = (sql) => stmts.get(sql) || (stmts.set(sql, db.prepare(sql)), stmts.get(sql));
+
+// ---------------------------------------------------------------- helpers
+class HttpError extends Error { constructor(status, msg, extra) { super(msg); this.status = status; this.extra = extra; } }
+const bad = (msg, status = 400, extra) => { throw new HttpError(status, msg, extra); };
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  return `scrypt$${salt.toString('hex')}$${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
+}
+function checkPassword(pw, stored) {
+  const [, salt, hash] = String(stored).split('$');
+  if (!salt || !hash) return false;
+  const a = crypto.scryptSync(pw, Buffer.from(salt, 'hex'), 64), b = Buffer.from(hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const scrypt = require('node:util').promisify(crypto.scrypt);
+async function hashPasswordAsync(pw) {
+  const salt = crypto.randomBytes(16);
+  return `scrypt$${salt.toString('hex')}$${(await scrypt(pw, salt, 64)).toString('hex')}`;
+}
+const DUMMY_HASH = hashPassword(crypto.randomBytes(8).toString('hex'));
+async function checkPasswordAsync(pw, stored) {
+  const [, salt, hash] = String(stored || DUMMY_HASH).split('$');
+  if (!salt || !hash) return false;
+  const a = await scrypt(pw, Buffer.from(salt, 'hex'), 64), b = Buffer.from(hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+// Behind a proxy the right-most forwarded address is the one the proxy saw; anything to its left is supplied by the client.
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((v) => v.trim()).filter(Boolean);
+  if (CFG.trustProxy && xff.length) return xff[Math.max(0, xff.length - CFG.proxyHops)];
+  return req.socket.remoteAddress || '';
+}
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new HttpError(413, 'That upload is too large.')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+async function readJson(req) {
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) bad('Expected JSON.', 415);
+  const buf = await readBody(req, 1024 * 1024);
+  let v; try { v = buf.length ? JSON.parse(buf.toString('utf8')) : {}; } catch { bad('That request was not valid JSON.'); }
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) bad('That request was not valid JSON.');
+  return v;
+}
+const str = (v, max = 200) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max);
+const line = (v, max = 200) => str(v, max).replace(/\s+/g, ' ');
+const int = (v, d, lo, hi) => Math.min(hi, Math.max(lo, Math.trunc(Number(v)) || d));
+// Reads figures the way people type them: "$12,500,000", "9.2M", "750k", "5 million", "18 units", "14,200 SF", "5.5%".
+function parseFigure(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  let t = String(v ?? '').trim().toLowerCase().replace(/[$,\s]/g, '');
+  if (!t) return null;
+  t = t.replace(/(units?|keys?|sf|sqft|squarefeet|%|percent|days?|years?|yrs?|x)$/, '');
+  const m = t.match(/^(-?\d*\.?\d+)(k|thousand|m|mm|mil|mn|million|b|bn|billion)?$/);
+  if (!m) return NaN;
+  const mult = { k: 1e3, thousand: 1e3, m: 1e6, mm: 1e6, mil: 1e6, mn: 1e6, million: 1e6, b: 1e9, bn: 1e9, billion: 1e9 }[m[2]] || 1;
+  return Number(m[1]) * mult;
+}
+function num(v, { min = 0, max = 1e12, int = true, label = 'One of the numbers', field } = {}) {
+  const n = parseFigure(v);
+  if (n === null) return null;
+  if (Number.isNaN(n)) bad(`${label}: we could not read "${line(v, 30)}". Enter a number such as 12,500,000 or 12.5M.`, 400, { field });
+  if (n < min || n > max) bad(`${label} is outside the range we accept.`, 400, { field });
+  return int ? Math.round(n) : n;
+}
+const list = (v, allowed) => (Array.isArray(v) ? v : []).map(String).filter((x) => allowed.includes(x));
+const isEmail = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
+
+const hits = new Map();
+function rateLimit(key, max, windowMs) {
+  const now = Date.now(), h = hits.get(key);
+  if (!h || h.reset < now) { hits.set(key, { n: 1, reset: now + windowMs }); return; }
+  if (++h.n > max) bad('Too many attempts. Wait a few minutes and try again.', 429);
+}
+setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (h.reset < now) hits.delete(k); }, 60000).unref();
+
+// Emails go through a small queue: a few at a time, with retries, so a deal that matches many buyers does not flood the provider.
+const outbox = []; let sending = 0;
+function sendEmail(to, subject, text) {
+  subject = line(subject, 200);
+  if (!CFG.resendKey) { console.log(`[email not sent - no RESEND_API_KEY] to=${line(to)} subject=${subject}\n${text}`); return; }
+  if (outbox.length > 20000) { console.error('[email dropped - queue full]', to); return; }
+  outbox.push({ to, subject, text, tries: 0 }); drainOutbox();
+}
+async function drainOutbox() {
+  if (sending >= 2 || !outbox.length) return;
+  sending++; const m = outbox.shift();
+  try {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST', headers: { Authorization: `Bearer ${CFG.resendKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: CFG.emailFrom, to: m.to, subject: m.subject, text: m.text }), signal: AbortSignal.timeout(15000),
+    });
+    if ((r.status === 429 || r.status >= 500) && ++m.tries < 4) setTimeout(() => { outbox.push(m); drainOutbox(); }, 2000 * 2 ** m.tries).unref();
+    else if (!r.ok) console.error('[email failed]', r.status, await r.text());
+  } catch (e) { if (++m.tries < 4) setTimeout(() => { outbox.push(m); drainOutbox(); }, 2000 * 2 ** m.tries).unref(); else console.error('[email failed]', e.message); }
+  sending--; setTimeout(drainOutbox, 350).unref();
+}
+const canEmail = (u) => !!u && !u.disabled && (!CFG.requireVerified || !!u.email_verified);
+function notify(userId, listingId, kind, body, email) {
+  body = line(body, 400);
+  q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,?,?,?)').run(userId, listingId, kind, body);
+  if (email) {
+    const u = q('SELECT email, disabled, email_verified FROM users WHERE id=?').get(userId);
+    if (canEmail(u)) sendEmail(u.email, `${CFG.siteName}: ${body}`, `${body}\n\n${CFG.baseUrl}${listingId ? `/deals/${listingId}` : '/dashboard'}\n\nManage your alerts: ${CFG.baseUrl}/dashboard?tab=boxes`);
+  }
+}
+
+// ---------------------------------------------------------------- one-time links and two-step codes
+function makeToken(userId, kind, hours) {
+  const raw = crypto.randomBytes(32).toString('hex');
+  q('DELETE FROM tokens WHERE user_id=? AND kind=?').run(userId, kind);
+  q("INSERT INTO tokens (token_hash, user_id, kind, expires_at) VALUES (?,?,?,datetime('now', ?))").run(sha(raw), userId, kind, `+${hours} hours`);
+  return raw;
+}
+function useToken(raw, kind) {
+  const t = q("SELECT user_id FROM tokens WHERE token_hash=? AND kind=? AND expires_at > datetime('now')").get(sha(String(raw || '')), kind);
+  if (!t) return null;
+  q('DELETE FROM tokens WHERE token_hash=?').run(sha(String(raw)));
+  return t.user_id;
+}
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function b32encode(buf) { let bits = '', out = ''; for (const b of buf) bits += b.toString(2).padStart(8, '0'); for (let i = 0; i < bits.length; i += 5) out += B32[parseInt(bits.slice(i, i + 5).padEnd(5, '0'), 2)]; return out; }
+function b32decode(s) { let bits = ''; for (const ch of String(s).toUpperCase().replace(/[^A-Z2-7]/g, '')) bits += B32.indexOf(ch).toString(2).padStart(5, '0'); const out = []; for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2)); return Buffer.from(out); }
+function totp(secret, step) {
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', b32decode(secret)).update(msg).digest(), o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+// Returns the time step the code belongs to, or 0. Callers record the step so a code cannot be used twice.
+function totpStep(secret, code, now = Date.now()) {
+  const step = Math.floor(now / 30000), c = String(code || '').replace(/\D/g, '');
+  if (c.length !== 6) return 0;
+  for (const d of [0, -1, 1]) if (totp(secret, step + d) === c) return step + d;
+  return 0;
+}
+const totpCheck = (secret, code, now) => totpStep(secret, code, now) > 0;
+function useTotp(u, code) {
+  const step = totpStep(u.totp_secret, code);
+  if (!step || step <= (u.totp_last_step || 0)) return false;
+  q('UPDATE users SET totp_last_step=? WHERE id=?').run(step, u.id); return true;
+}
+const dropOtherSessions = (ctx, userId) => q('DELETE FROM sessions WHERE user_id=? AND token_hash != ?').run(userId, sha(cookies(ctx.req).sid || ''));
+function sendVerification(u) {
+  sendEmail(u.email, `${CFG.siteName}: confirm your email`, `Confirm your email to finish setting up your account:\n\n${CFG.baseUrl}/verify?token=${makeToken(u.id, 'verify', 72)}`);
+}
+
+// ---------------------------------------------------------------- sessions
+function cookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('='); if (i < 1) continue;
+    let val = part.slice(i + 1).trim(); try { val = decodeURIComponent(val); } catch { /* keep the raw value */ }
+    out[part.slice(0, i).trim()] = val;
+  }
+  return out;
+}
+function startSession(res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  q("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,datetime('now','+30 days'))").run(sha(token), userId);
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${CFG.secureCookie ? '; Secure' : ''}`);
+}
+function currentUser(req) {
+  const token = cookies(req).sid; if (!token) return null;
+  const u = q("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at > datetime('now') AND u.disabled=0").get(sha(token));
+  return u || null;
+}
+const publicUser = (u) => u && {
+  id: u.id, email: u.email, name: u.name, company: u.company, phone: u.phone, role: u.role, license_no: u.license_no, plan: u.plan,
+  email_verified: !!u.email_verified, totp_enabled: !!u.totp_enabled, all_cash: !!u.all_cash, buyer_profile: u.buyer_profile || '',
+  pof_verified: !!u.pof_verified, ref_code: u.ref_code,
+};
+const needUser = (ctx) => ctx.user || bad('Sign in to continue.', 401);
+// In production an admin account only has admin powers once two-step sign-in is on.
+const isAdmin = (u) => !!u && u.role === 'admin' && (!CFG.prod || !!u.totp_enabled);
+const needAdmin = (ctx) => {
+  if (needUser(ctx).role !== 'admin') bad('Admins only.', 403);
+  if (!isAdmin(ctx.user)) bad('Turn on two-step sign-in under Dashboard, Account before using the admin page.', 403);
+  return ctx.user;
+};
+const needVerified = (ctx) => {
+  const u = needUser(ctx);
+  if (CFG.requireVerified && !u.email_verified) bad('Confirm your email first. We sent you a link; you can send it again from Dashboard, Account.', 403);
+  return u;
+};
+
+// ---------------------------------------------------------------- listings
+const dealNo = (id) => `BD-${String(1000 + id)}`;
+const nowSql = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
+const isEarly = (l) => !!l.public_at && l.public_at > nowSql();
+function canSeeEarly(l, user) {
+  if (!isEarly(l)) return true;
+  return !!user && (user.plan === 'pro' || isAdmin(user) || !!q('SELECT 1 FROM early_access WHERE listing_id=? AND user_id=?').get(l.id, user.id)
+    || !!q('SELECT 1 FROM ndas WHERE listing_id=? AND user_id=?').get(l.id, user.id));
+}
+function matchedUsers(l) {
+  const seen = new Map();
+  for (const c of q('SELECT * FROM criteria WHERE alerts=1 AND user_id != ?').all(l.owner_id)) if (!seen.has(c.user_id) && matches(c, l)) seen.set(c.user_id, c);
+  return seen;
+}
+const daysLeft = (l) => Math.max(0, CFG.listingDays - Math.floor((Date.now() - new Date((l.confirmed_at || l.published_at || nowSql()).replace(' ', 'T') + 'Z')) / 86400000));
+function access(l, user) {
+  const owner = !!user && (user.id === l.owner_id || isAdmin(user));
+  const signed = !!user && !!q('SELECT 1 FROM ndas WHERE listing_id=? AND user_id=?').get(l.id, user.id);
+  const unlocked = owner || signed;
+  const contact = owner || (signed && (!CFG.contactRequiresPro || user.plan === 'pro'
+    || !!q("SELECT 1 FROM offers WHERE listing_id=? AND buyer_id=? AND status='accepted'").get(l.id, user.id)));
+  return { owner, signed, unlocked, contact };
+}
+function teaser(l) {
+  const cover = q("SELECT id FROM files WHERE listing_id=? AND kind='photo' ORDER BY created_at LIMIT 1").get(l.id);
+  return {
+    id: l.id, deal_no: dealNo(l.id), status: l.status, deal_type: l.deal_type, deal_type_label: DEAL_TYPES[l.deal_type],
+    asset_type: l.asset_type, title: l.title, city: l.city, state: l.state, price: l.price, units: l.units, sqft: l.sqft,
+    cap_rate: l.cap_rate, noi: l.noi, year_built: l.year_built, summary: l.summary, is_portfolio: !!l.is_portfolio,
+    property_count: l.property_count, featured: !!l.featured, is_sample: !!l.is_sample, published_at: l.published_at,
+    created_at: l.created_at, cover: cover ? `/files/${cover.id}` : null, early: l.status === 'live' && isEarly(l),
+  };
+}
+function fullView(l, user) {
+  const a = access(l, user), t = teaser(l);
+  const files = q('SELECT id, kind, name, size FROM files WHERE listing_id=? ORDER BY created_at').all(l.id);
+  t.photos = files.filter((f) => f.kind === 'photo').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name }));
+  t.doc_count = files.filter((f) => f.kind === 'doc').length;
+  t.access = a;
+  t.watching = !!user && !!q('SELECT 1 FROM watchlist WHERE user_id=? AND listing_id=?').get(user.id, l.id);
+  if (a.unlocked) {
+    t.address = l.address; t.details = l.details; t.fee_terms = l.fee_terms || '';
+    t.docs = files.filter((f) => f.kind === 'doc').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name, size: f.size }));
+  }
+  if (a.contact) { const o = l.deal_type === 'broker' ? q('SELECT company, license_no FROM users WHERE id=?').get(l.owner_id) : null; t.contact = { name: l.contact_name, phone: l.contact_phone, email: l.contact_email, company: o ? o.company : '', license: o ? o.license_no : '' }; }
+  t.coop = l.coop || '';
+  if (a.signed && !a.owner) t.my_offer = q('SELECT id, price, deposit, dd_days, closing_days, financing, status, counter_price, counter_note, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id DESC LIMIT 1').get(l.id, user.id) || null;
+  t.viewer_is_admin = a.owner && !!user && user.id !== l.owner_id;
+  if (l.status === 'live' && isEarly(l)) t.public_at = l.public_at;
+  if (a.owner) {
+    t.review_note = l.review_note; t.views = l.views; t.nda_count = q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c;
+    t.lister_capacity = l.lister_capacity; t.owner_of_record = l.owner_of_record; t.seller_verified = !!l.seller_verified;
+    t.match_count = matchedUsers(l).size; t.days_left = l.status === 'live' ? daysLeft(l) : null;
+    t.terms_accepted = l.agreement_version === LISTING_TERMS_VERSION;
+  }
+  return t;
+}
+function listingInput(b) {
+  const o = {
+    deal_type: str(b.deal_type, 20), asset_type: str(b.asset_type, 40), title: line(b.title, 120),
+    city: line(b.city, 80), state: str(b.state, 2).toUpperCase(), address: str(b.address, 200),
+    price: num(b.price, { label: 'Asking price', field: 'price' }), units: num(b.units, { max: 100000, label: 'Units or keys', field: 'units' }), sqft: num(b.sqft, { max: 1e9, label: 'Building area', field: 'sqft' }),
+    cap_rate: num(b.cap_rate, { max: 40, int: false, label: 'Cap rate', field: 'cap_rate' }), noi: num(b.noi, { min: -1e10, label: 'Net operating income', field: 'noi' }),
+    year_built: num(b.year_built, { min: 1700, max: 2100, label: 'Year built', field: 'year_built' }), summary: str(b.summary, 1200), details: str(b.details, 8000),
+    is_portfolio: b.is_portfolio ? 1 : 0, property_count: num(b.property_count, { max: 10000, label: 'Properties in the portfolio', field: 'property_count' }),
+    contact_name: str(b.contact_name, 120), contact_phone: str(b.contact_phone, 40), contact_email: str(b.contact_email, 160),
+    fee_terms: str(b.fee_terms, 300), coop: ['open', 'principals'].includes(b.coop) ? b.coop : '',
+    lister_capacity: ['owner', 'agent', 'broker'].includes(b.lister_capacity) ? b.lister_capacity : '', owner_of_record: str(b.owner_of_record, 160),
+  };
+  if (!o.lister_capacity) bad('Say whether you are the owner, the owner\'s authorized representative, or the listing broker.');
+  if (!o.owner_of_record) bad('Enter the owner of record. Only our reviewers see it.');
+  if (!DEAL_TYPES[o.deal_type]) bad('Choose how the deal is being offered.', 400, { field: 'deal_type' });
+  if (!ASSET_TYPES.includes(o.asset_type)) bad('Choose a property type.');
+  if (!STATES.includes(o.state)) bad('Choose a state.', 400, { field: 'state' });
+  if (o.title.length < 4) bad('Give the deal a short public title (it should not reveal the address).');
+  if (!o.city) bad('Enter the city or submarket.');
+  if (!o.address) bad('Enter the property address. Buyers see it only after they sign the confidentiality agreement.');
+  if (!o.price) bad('Enter the asking price.', 400, { field: 'price' });
+  if (o.summary.length < 20) bad('Write a public summary of at least a sentence.');
+  if (o.contact_email && !isEmail(o.contact_email)) bad('The contact email does not look right.', 400, { field: 'contact_email' });
+  // The cap rate always agrees with the income and price shown beside it.
+  if (o.noi != null && o.noi > 0 && o.price) o.cap_rate = Math.round(o.noi / o.price * 10000) / 100;
+  if (o.cap_rate != null && o.cap_rate > 40) bad('Net operating income is too high for that asking price. Check both figures.', 400, { field: 'noi' });
+  // The public text must not give the address away.
+  const am = o.address.match(/^\s*(\d+[\w-]*)\s+(?:(?:n|s|e|w|north|south|east|west)\.?\s+)?([a-z0-9]+)/i);
+  if (am) {
+    const re = new RegExp(`\\b${am[1].replace(/[^\w-]/g, '')}\\s+(?:(?:n|s|e|w|north|south|east|west)\\.?\\s+)?${am[2].replace(/[^\w]/g, '')}`, 'i');
+    if (re.test(o.title)) bad('The public title includes the street address. Describe the deal without it, for example "24-unit walk-up near the train".', 400, { field: 'title' });
+    if (re.test(o.summary)) bad('The public summary includes the street address. Remove it; buyers see the address after they sign.', 400, { field: 'summary' });
+  }
+  return o;
+}
+function matches(c, l) {
+  const arr = (s) => { try { return JSON.parse(s); } catch { return []; } };
+  const at = arr(c.asset_types), st = arr(c.states), dt = arr(c.deal_types);
+  if (at.length && !at.includes(l.asset_type)) return false;
+  if (st.length && !st.includes(l.state)) return false;
+  if (dt.length && !dt.includes(l.deal_type)) return false;
+  if (c.price_min != null && (l.price ?? 0) < c.price_min) return false;
+  if (c.price_max != null && (l.price ?? Infinity) > c.price_max) return false;
+  if (c.units_min != null && (l.units ?? 0) < c.units_min) return false;
+  if (c.cap_min != null && (l.cap_rate ?? 0) < c.cap_min) return false;
+  return true;
+}
+function publish(l) {
+  // Matched buyers and Pro members see the deal first; everyone else after the early-access window.
+  // A deal that comes back from a second review keeps its first public date and only alerts buyers who were not alerted before.
+  q("UPDATE listings SET status='live', published_at=COALESCE(published_at, datetime('now')), confirmed_at=datetime('now'), expiry_warned=0, warned_at=NULL, review_note='', public_at=COALESCE(public_at, datetime('now', ?)) WHERE id=?").run(`+${CFG.earlyHours} hours`, l.id);
+  const matched = matchedUsers(l), early = isEarly(getListing(l.id));
+  notify(l.owner_id, l.id, 'approved', `Your deal "${l.title}" is live. ${matched.size} matched ${matched.size === 1 ? 'buyer' : 'buyers'} ${l.published_at ? 'can see it' : (matched.size === 1 ? 'was alerted first' : 'were alerted first')}${early ? `; it opens to every member in ${CFG.earlyHours} hours` : ''}.`, true);
+  for (const [uid, c] of matched) {
+    if (!q('INSERT OR IGNORE INTO early_access (listing_id, user_id) VALUES (?,?)').run(l.id, uid).changes) continue;
+    notify(uid, l.id, 'alert', `New deal matching "${c.name}": ${l.title} in ${l.city}, ${l.state}${early ? `. You see it ${CFG.earlyHours} hours before the open tape.` : ''}`, true);
+  }
+}
+function expireListings() {
+  for (const l of q("SELECT * FROM listings WHERE status='live' AND expiry_warned=0 AND COALESCE(confirmed_at, published_at) < datetime('now', ?)").all(`-${Math.max(1, CFG.listingDays - 7)} days`)) {
+    q("UPDATE listings SET expiry_warned=1, warned_at=datetime('now') WHERE id=?").run(l.id);
+    notify(l.owner_id, l.id, 'expiring', `Is "${l.title}" still available? Confirm within 7 days or it comes off the tape.`, true);
+  }
+  for (const l of q("SELECT * FROM listings WHERE status='live' AND expiry_warned=1 AND warned_at < datetime('now','-7 days') AND COALESCE(confirmed_at, published_at) < datetime('now', ?)").all(`-${CFG.listingDays} days`)) {
+    q("UPDATE listings SET status='withdrawn', review_note='This deal came off the tape because it was not confirmed as still available. Send it for review to relist.' WHERE id=?").run(l.id);
+    notify(l.owner_id, l.id, 'expired', `"${l.title}" came off the tape because it was not confirmed as still available.`, true);
+  }
+}
+async function sendDigests() {
+  let sent = 0;
+  for (const u of q("SELECT * FROM users WHERE disabled=0 AND (? = 0 OR email_verified=1) AND (last_digest_at IS NULL OR last_digest_at < datetime('now','-7 days')) AND id IN (SELECT user_id FROM criteria WHERE alerts=1)").all(CFG.requireVerified ? 1 : 0)) {
+    const boxes = q('SELECT * FROM criteria WHERE user_id=? AND alerts=1').all(u.id);
+    const fresh = q("SELECT * FROM listings WHERE status='live' AND published_at > datetime('now','-7 days') AND owner_id != ?").all(u.id)
+      .filter((l) => canSeeEarly(l, u) && boxes.some((c) => matches(c, l)));
+    q("UPDATE users SET last_digest_at=datetime('now') WHERE id=?").run(u.id);
+    if (!fresh.length) continue;
+    sent++;
+    sendEmail(u.email, `${CFG.siteName}: ${fresh.length} new ${fresh.length === 1 ? 'deal matches' : 'deals match'} your buy boxes`,
+      fresh.map((l) => `${l.title}\n${l.city}, ${l.state} | ${l.asset_type} | $${(l.price || 0).toLocaleString('en-US')}${l.cap_rate ? ` | ${l.cap_rate}% cap` : ''}\n${CFG.baseUrl}/deals/${l.id}`).join('\n\n') + `\n\nManage your alerts: ${CFG.baseUrl}/dashboard?tab=boxes`);
+  }
+  return sent;
+}
+const getListing = (id) => q('SELECT * FROM listings WHERE id=? AND deleted_at IS NULL').get(Number(id)) || bad('That deal was not found.', 404);
+function visibleOrThrow(l, user) {
+  const a = access(l, user);
+  if (!a.owner && !['live', 'under_contract', 'sold'].includes(l.status)) bad('That deal was not found.', 404);
+  if (!a.owner && l.status === 'live' && !canSeeEarly(l, user)) bad('This deal is in early access for matched buyers and Pro members. It opens to everyone within a day.', 403, { early: true });
+  return a;
+}
+
+// ---------------------------------------------------------------- routes
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern}$`), handler });
+
+route('GET', '/api/config', () => ({
+  siteName: CFG.siteName, tagline: CFG.tagline, assetTypes: ASSET_TYPES, dealTypes: DEAL_TYPES, states: STATES,
+  contactRequiresPro: CFG.contactRequiresPro, proPriceLabel: CFG.proPriceLabel,
+  billingEnabled: !!(CFG.stripeKey && CFG.stripePrice), ndaVersion: NDA_VERSION, requireVerified: CFG.requireVerified,
+  earlyHours: CFG.earlyHours, listingDays: CFG.listingDays, freeBoxes: CFG.freeBoxes, listingTermsVersion: LISTING_TERMS_VERSION,
+  feePct: Number(env('FEE_PERCENT', '1')), analyst: analyst.enabled(), nycData: CFG.nycData, nycFreeReports: CFG.nycFreeReports, loanTypes: LOAN_TYPES, contactEmail: CFG.contactEmail,
+}));
+
+// --- auth
+route('POST', '/api/auth/signup', async (ctx) => {
+  rateLimit(`signup:${ctx.ip}`, 10, 600000);
+  const b = await readJson(ctx.req);
+  const email = line(b.email, 160).toLowerCase(), name = line(b.name, 120), pw = String(b.password || '');
+  const role = ['buyer', 'seller', 'broker', 'lender'].includes(b.role) ? b.role : 'buyer';
+  if (!isEmail(email)) bad('Enter a valid email address.');
+  if (name.length < 2) bad('Enter your name.');
+  if (pw.length < 10) bad('Use a password of at least 10 characters.');
+  if (role === 'broker' && !str(b.license_no, 60)) bad('Brokers need to enter a license number.');
+  if (!b.accept_terms) bad('Accept the terms to create an account.');
+  if (q('SELECT 1 FROM users WHERE email=?').get(email)) bad('An account with that email already exists. Sign in instead.', 409);
+  const ref = str(b.ref, 16) ? q('SELECT id FROM users WHERE ref_code=?').get(str(b.ref, 16)) : null;
+  const r = q('INSERT INTO users (email, pass_hash, name, company, phone, role, license_no, email_verified, ref_code, referred_by) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(email, await hashPasswordAsync(pw), name, line(b.company, 120), line(b.phone, 40), role, str(b.license_no, 60), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), ref ? ref.id : null);
+  const u = q('SELECT * FROM users WHERE id=?').get(Number(r.lastInsertRowid));
+  if (CFG.requireVerified) sendVerification(u);
+  startSession(ctx.res, u.id);
+  return { user: publicUser(u) };
+});
+route('POST', '/api/auth/login', async (ctx) => {
+  rateLimit(`login:${ctx.ip}`, 10, 600000);
+  const b = await readJson(ctx.req);
+  const email = line(b.email, 160).toLowerCase(); rateLimit(`login-acct:${email}`, 12, 900000);
+  const u = q('SELECT * FROM users WHERE email=?').get(email);
+  const okPw = await checkPasswordAsync(String(b.password || ''), u && u.pass_hash);
+  if (!u || !okPw) bad('That email and password do not match.', 401);
+  if (u.disabled) bad(`This account has been disabled.${CFG.contactEmail ? ` Contact ${CFG.contactEmail}.` : ''}`, 403);
+  if (u.totp_enabled) {
+    if (!str(b.code, 12)) bad('Enter the 6-digit code from your authenticator app.', 401, { need_code: true });
+    if (!useTotp(u, b.code)) bad('That code is not right or was already used. Wait for the next code and enter it.', 401, { need_code: true });
+  }
+  startSession(ctx.res, u.id);
+  return { user: publicUser(u) };
+});
+route('POST', '/api/auth/logout', (ctx) => {
+  const token = cookies(ctx.req).sid;
+  if (token) q('DELETE FROM sessions WHERE token_hash=?').run(sha(token));
+  ctx.res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  return { ok: true };
+});
+route('POST', '/api/auth/verify', async (ctx) => {
+  const uid = useToken((await readJson(ctx.req)).token, 'verify');
+  if (!uid) bad('That link has expired or was already used. Send a new one from Dashboard, Account.');
+  q('UPDATE users SET email_verified=1 WHERE id=?').run(uid);
+  return { ok: true };
+});
+route('POST', '/api/auth/resend-verification', (ctx) => {
+  const u = needUser(ctx); rateLimit(`verify:${u.id}`, 5, 3600000);
+  if (!u.email_verified) sendVerification(u);
+  return { ok: true };
+});
+route('POST', '/api/auth/forgot', async (ctx) => {
+  rateLimit(`forgot:${ctx.ip}`, 5, 3600000);
+  const femail = line((await readJson(ctx.req)).email, 160).toLowerCase(); rateLimit(`forgot-acct:${femail}`, 3, 3600000);
+  const u = q('SELECT * FROM users WHERE email=? AND disabled=0').get(femail);
+  if (u) sendEmail(u.email, `${CFG.siteName}: reset your password`, `Use this link within one hour to choose a new password:\n\n${CFG.baseUrl}/reset?token=${makeToken(u.id, 'reset', 1)}\n\nIf you did not ask for this, ignore this email.`);
+  return { ok: true }; // same answer whether or not the account exists
+});
+route('GET', '/api/auth/reset-check', (ctx) => ({ valid: !!q("SELECT 1 FROM tokens WHERE token_hash=? AND kind='reset' AND expires_at > datetime('now')").get(sha(String(ctx.url.searchParams.get('token') || ''))) }));
+route('POST', '/api/auth/reset', async (ctx) => {
+  rateLimit(`reset:${ctx.ip}`, 10, 3600000);
+  const b = await readJson(ctx.req), pw = String(b.password || '');
+  if (pw.length < 10) bad('Use a password of at least 10 characters.');
+  const uid = useToken(b.token, 'reset');
+  if (!uid) bad('That link has expired or was already used. Ask for a new one.');
+  q('UPDATE users SET pass_hash=?, email_verified=1 WHERE id=?').run(await hashPasswordAsync(pw), uid);
+  q('DELETE FROM sessions WHERE user_id=?').run(uid);
+  return { ok: true };
+});
+route('POST', '/api/me/totp/setup', async (ctx) => {
+  const u = needUser(ctx), b = await readJson(ctx.req);
+  if (u.totp_enabled) bad('Two-step sign-in is already on.');
+  rateLimit(`pw:${u.id}`, 10, 900000);
+  if (!(await checkPasswordAsync(String(b.password || ''), u.pass_hash))) bad('Enter your password to set up two-step sign-in.');
+  const secret = b32encode(crypto.randomBytes(20));
+  q('UPDATE users SET totp_secret=? WHERE id=?').run(secret, u.id);
+  const qrUri = `otpauth://totp/${encodeURIComponent(CFG.siteName)}:${encodeURIComponent(u.email)}?secret=${secret}&issuer=${encodeURIComponent(CFG.siteName)}`;
+  let code = null; try { code = qr.path(qrUri); } catch { /* the setup key still works without the picture */ }
+  return { secret, qr: code, uri: `otpauth://totp/${encodeURIComponent(CFG.siteName)}:${encodeURIComponent(u.email)}?secret=${secret}&issuer=${encodeURIComponent(CFG.siteName)}` };
+});
+route('POST', '/api/me/totp/enable', async (ctx) => {
+  const u = needUser(ctx), b = await readJson(ctx.req);
+  rateLimit(`pw:${u.id}`, 10, 900000);
+  if (!u.totp_secret || !useTotp(u, b.code)) bad('That code is not right. Enter the current 6-digit code from the app.');
+  q('UPDATE users SET totp_enabled=1 WHERE id=?').run(u.id); dropOtherSessions(ctx, u.id);
+  return { ok: true };
+});
+route('POST', '/api/me/totp/disable', async (ctx) => {
+  const u = needUser(ctx), b = await readJson(ctx.req);
+  rateLimit(`pw:${u.id}`, 10, 900000);
+  if (!(await checkPasswordAsync(String(b.password || ''), u.pass_hash))) bad('Your password is not right.');
+  q("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_step=0 WHERE id=?").run(u.id);
+  return { ok: true };
+});
+route('GET', '/api/me', (ctx) => ({
+  referrals: ctx.user ? q('SELECT COUNT(*) c FROM users WHERE referred_by=?').get(ctx.user.id).c : 0,
+  user: publicUser(ctx.user),
+  unread: ctx.user ? q('SELECT COUNT(*) c FROM notifications WHERE user_id=? AND is_read=0').get(ctx.user.id).c : 0,
+}));
+route('PATCH', '/api/me', async (ctx) => {
+  const u = needUser(ctx), b = await readJson(ctx.req);
+  const name = line(b.name, 120); if (name.length < 2) bad('Enter your name.');
+  if (b.new_password) {
+    rateLimit(`pw:${u.id}`, 10, 900000);
+    if (!(await checkPasswordAsync(String(b.current_password || ''), u.pass_hash))) bad('Your current password is not right. Nothing was changed.');
+    if (String(b.new_password).length < 10) bad('Use a password of at least 10 characters.');
+  }
+  q('UPDATE users SET name=?, company=?, phone=?, all_cash=?, buyer_profile=? WHERE id=?').run(name, line(b.company, 120), line(b.phone, 40), b.all_cash ? 1 : 0, str(b.buyer_profile, 1500), u.id);
+  if (b.new_password) {
+    q('UPDATE users SET pass_hash=? WHERE id=?').run(await hashPasswordAsync(String(b.new_password)), u.id);
+    dropOtherSessions(ctx, u.id); // anyone else signed in to this account is signed out
+  }
+  return { user: publicUser(q('SELECT * FROM users WHERE id=?').get(u.id)) };
+});
+
+// --- browse
+route('GET', '/api/listings', (ctx) => {
+  const p = ctx.url.searchParams, u = ctx.user;
+  const where = ["status IN ('live','under_contract')", "(public_at IS NULL OR public_at <= datetime('now') OR ?=1 OR EXISTS (SELECT 1 FROM early_access e WHERE e.listing_id=listings.id AND e.user_id=?))"];
+  const args = [u && (u.plan === 'pro' || isAdmin(u)) ? 1 : 0, u ? u.id : 0];
+  const multi = (key, col, allowed) => {
+    const vals = (p.get(key) || '').split(',').filter((v) => allowed.includes(v));
+    if (vals.length) { where.push(`${col} IN (${vals.map(() => '?').join(',')})`); args.push(...vals); }
+  };
+  multi('state', 'state', STATES); multi('asset_type', 'asset_type', ASSET_TYPES); multi('deal_type', 'deal_type', Object.keys(DEAL_TYPES));
+  const range = (key, col, op) => { const v = Number(p.get(key)); if (p.get(key) && Number.isFinite(v)) { where.push(`${col} ${op} ?`); args.push(v); } };
+  range('price_min', 'price', '>='); range('price_max', 'price', '<='); range('units_min', 'units', '>='); range('cap_min', 'cap_rate', '>=');
+  if (p.get('portfolio') === '1') where.push('is_portfolio=1');
+  const text = str(p.get('q'), 80);
+  if (text) {
+    const like = `%${text.replace(/[%_]/g, '')}%`, st = STATE_NAMES[text.toLowerCase()] || (STATES.includes(text.toUpperCase()) ? text.toUpperCase() : '');
+    where.push('(title LIKE ? OR summary LIKE ? OR city LIKE ? OR state = ?)'); args.push(like, like, like, st);
+  }
+  const sort = { newest: 'featured DESC, published_at DESC', price_asc: 'price ASC', price_desc: 'price DESC', cap_desc: 'cap_rate DESC', units_desc: 'units DESC' }[p.get('sort')] || 'featured DESC, published_at DESC';
+  const per = int(p.get('per'), 25, 1, 50), page = int(p.get('page'), 1, 1, 100000);
+  const w = where.join(' AND ');
+  const total = q(`SELECT COUNT(*) c FROM listings WHERE ${w}`).get(...args).c;
+  const rows = q(`SELECT * FROM listings WHERE ${w} ORDER BY ${sort}, id DESC LIMIT ? OFFSET ?`).all(...args, per, (page - 1) * per);
+  return { total, page, per, listings: rows.map(teaser) };
+});
+route('GET', '/api/markets', () => ({
+  markets: q("SELECT state, COUNT(*) deals, MIN(price) min_price, MAX(price) max_price FROM listings WHERE status='live' AND (public_at IS NULL OR public_at <= datetime('now')) GROUP BY state ORDER BY deals DESC, state").all(),
+}));
+route('GET', '/api/listings/(\\d+)', (ctx, id) => {
+  const l = getListing(id), a = visibleOrThrow(l, ctx.user);
+  if (!a.owner && !ctx.url.searchParams.has('quiet')) q('UPDATE listings SET views=views+1 WHERE id=?').run(l.id);
+  return { listing: fullView(l, ctx.user) };
+});
+
+// --- list a deal
+route('POST', '/api/listings', async (ctx) => {
+  const u = needVerified(ctx), o = listingInput(await readJson(ctx.req));
+  if (q("SELECT COUNT(*) c FROM listings WHERE owner_id=? AND deleted_at IS NULL AND status NOT IN ('sold','withdrawn')").get(u.id).c >= MAX_OPEN_DEALS && !isAdmin(u)) bad(`You can have up to ${MAX_OPEN_DEALS} open deals. Withdraw or delete one first.`);
+  if (u.role === 'buyer') q("UPDATE users SET role='seller' WHERE id=?").run(u.id);
+  const cols = Object.keys(o);
+  const r = q(`INSERT INTO listings (owner_id, status, ${cols.join(',')}) VALUES (?, 'draft', ${cols.map(() => '?').join(',')})`).run(u.id, ...cols.map((c) => o[c]));
+  return { listing: fullView(getListing(r.lastInsertRowid), u) };
+});
+route('PATCH', '/api/listings/(\\d+)', async (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id);
+  if (!access(l, u).owner) bad('You can only edit your own deals.', 403);
+  const o = listingInput(await readJson(ctx.req)), cols = Object.keys(o);
+  if (l.status === 'sold') bad('A sold deal cannot be changed.');
+  // What a reviewer approved cannot be changed on a live deal without another review. Price and the numbers can.
+  const REVIEWED = ['title', 'city', 'state', 'asset_type', 'deal_type', 'address', 'summary', 'details', 'contact_name', 'contact_phone', 'contact_email', 'owner_of_record', 'lister_capacity', 'is_portfolio'];
+  const changed = REVIEWED.filter((c) => String(o[c] ?? '') !== String(l[c] ?? ''));
+  const recheck = ['live', 'under_contract'].includes(l.status) && changed.length > 0 && !isAdmin(u);
+  q(`UPDATE listings SET ${cols.map((c) => `${c}=?`).join(',')} WHERE id=?`).run(...cols.map((c) => o[c]), l.id);
+  if (recheck) {
+    q("UPDATE listings SET status='pending', seller_verified=0 WHERE id=?").run(l.id);
+    for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, l.id, 'review', `A live deal was edited and is waiting for review again: ${o.title}`, true);
+  }
+  return { listing: fullView(getListing(id), u), sent_for_review: recheck };
+});
+route('POST', '/api/listings/(\\d+)/status', async (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id), b = await readJson(ctx.req), to = str(b.status, 20);
+  if (!access(l, u).owner) bad('You can only change your own deals.', 403);
+  const allowed = {
+    draft: ['pending', 'withdrawn'], rejected: ['pending', 'withdrawn'], pending: ['withdrawn'],
+    live: ['under_contract', 'sold', 'withdrawn'], under_contract: ['live', 'sold', 'withdrawn'], withdrawn: ['pending'], sold: [],
+  }[l.status] || [];
+  if (!allowed.includes(to)) bad('That change is not available for this deal.');
+  if (to === 'pending') rateLimit(`review:${u.id}`, 15, 86400000);
+  if (to === 'pending' && l.agreement_version !== LISTING_TERMS_VERSION) {
+    if (!b.accept_listing_terms) bad('Accept the listing terms to send this deal for review.');
+    q("UPDATE listings SET agreement_at=datetime('now'), agreement_version=? WHERE id=?").run(LISTING_TERMS_VERSION, l.id);
+  }
+  q('UPDATE listings SET status=? WHERE id=?').run(to, l.id);
+  if (to !== 'live') q('UPDATE listings SET featured=0 WHERE id=?').run(l.id);
+  if (to === 'live') q("UPDATE listings SET confirmed_at=datetime('now'), expiry_warned=0, warned_at=NULL WHERE id=?").run(l.id); // back from under contract: restart the clock
+  if (to === 'pending') for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, l.id, 'review', `Deal waiting for review: ${l.title}`, true);
+  return { listing: fullView(getListing(id), u) };
+});
+route('POST', '/api/listings/(\\d+)/confirm', (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id);
+  if (!access(l, u).owner) bad('You can only confirm your own deals.', 403);
+  if (l.status !== 'live') bad('Only live deals need confirming.');
+  q("UPDATE listings SET confirmed_at=datetime('now'), expiry_warned=0, warned_at=NULL WHERE id=?").run(l.id);
+  return { listing: fullView(getListing(id), u) };
+});
+route('DELETE', '/api/listings/(\\d+)', (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id);
+  if (!access(l, u).owner) bad('You can only delete your own deals.', 403);
+  if (!['draft', 'rejected', 'withdrawn'].includes(l.status) && !isAdmin(u)) bad('Withdraw the deal before deleting it.');
+  // Once anyone has signed, offered or written, the record is kept: the deal is hidden, not erased.
+  const has = (t) => q(`SELECT 1 FROM ${t} WHERE listing_id=? LIMIT 1`).get(l.id);
+  if (has('ndas') || has('offers') || has('messages')) { q("UPDATE listings SET status='withdrawn', deleted_at=datetime('now') WHERE id=?").run(l.id); return { ok: true, kept_records: true }; }
+  for (const f of q('SELECT id FROM files WHERE listing_id=?').all(l.id)) fs.rm(path.join(CFG.dataDir, 'uploads', f.id), { force: true }, () => {});
+  q('DELETE FROM listings WHERE id=?').run(l.id);
+  return { ok: true };
+});
+
+// --- files
+route('PUT', '/api/listings/(\\d+)/files', async (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id);
+  if (!access(l, u).owner) bad('You can only add files to your own deals.', 403);
+  const kind = ctx.url.searchParams.get('kind') === 'photo' ? 'photo' : 'doc';
+  const mime = String(ctx.req.headers['content-type'] || '').split(';')[0].trim();
+  if (!(kind === 'photo' ? PHOTO_MIME : DOC_MIME)[mime]) bad(kind === 'photo' ? 'Photos must be JPG, PNG or WebP.' : 'Documents must be PDF, Excel, Word or CSV.');
+  const count = q('SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind=?').get(l.id, kind).c;
+  if (count >= (kind === 'photo' ? MAX_PHOTOS : MAX_DOCS)) bad(`This deal already has the maximum number of ${kind === 'photo' ? 'photos' : 'documents'}.`);
+  if (l.status === 'sold') bad('A sold deal cannot be changed.');
+  if (q('SELECT COALESCE(SUM(f.size),0) c FROM files f JOIN listings x ON x.id=f.listing_id WHERE x.owner_id=?').get(l.owner_id).c > MAX_OWNER_BYTES) bad('This account has reached its storage limit. Remove some files first.');
+  const name = line(ctx.url.searchParams.get('name'), 120).replace(/[^\w .()\-]/g, '_') || 'file';
+  const fid = crypto.randomBytes(16).toString('hex'), dest = path.join(CFG.dataDir, 'uploads', fid), tmp = `${dest}.part`;
+  let size = 0, head = Buffer.alloc(0);
+  const meter = new Transform({ transform(c, _e, cb) { size += c.length; if (head.length < 12) head = Buffer.concat([head, c]).subarray(0, 12); cb(size > MAX_FILE ? new HttpError(413, 'That file is larger than 25 MB.') : null, c); } });
+  try { await pipeline(ctx.req, meter, fs.createWriteStream(tmp)); }
+  catch (e) { fs.rm(tmp, { force: true }, () => {}); if (e instanceof HttpError) throw e; bad('The upload was interrupted. Try again.'); }
+  const fail = (msg) => { fs.rm(tmp, { force: true }, () => {}); bad(msg); };
+  if (!size) fail('That file was empty.');
+  const hex = head.toString('hex'), sig = { 'image/jpeg': /^ffd8ff/, 'image/png': /^89504e47/, 'image/webp': /^52494646.{8}57454250/, 'application/pdf': /^25504446/,
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': /^504b0304/, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': /^504b0304/, 'application/vnd.ms-excel': /^d0cf11e0/ }[mime];
+  if (sig && !sig.test(hex)) fail('That file does not look like the type its name says. Save it again and retry.');
+  if (q('SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind=?').get(l.id, kind).c >= (kind === 'photo' ? MAX_PHOTOS : MAX_DOCS)) fail(`This deal already has the maximum number of ${kind === 'photo' ? 'photos' : 'documents'}.`);
+  fs.renameSync(tmp, dest);
+  q('INSERT INTO files (id, listing_id, kind, name, mime, size) VALUES (?,?,?,?,?,?)').run(fid, l.id, kind, name, mime, size);
+  if (['live', 'under_contract'].includes(l.status) && !isAdmin(u)) for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, l.id, 'review', `A ${kind === 'photo' ? 'photo' : 'document'} was added to a live deal: ${l.title}`, false);
+  return { file: { id: fid, kind, name, size, url: `/files/${fid}` } };
+});
+route('DELETE', '/api/files/([a-f0-9]{32})', (ctx, fid) => {
+  const u = needUser(ctx), f = q('SELECT * FROM files WHERE id=?').get(fid) || bad('File not found.', 404);
+  if (!access(getListing(f.listing_id), u).owner) bad('You can only remove files from your own deals.', 403);
+  fs.rm(path.join(CFG.dataDir, 'uploads', fid), { force: true }, () => {});
+  q('DELETE FROM files WHERE id=?').run(fid);
+  return { ok: true };
+});
+route('GET', '/files/([a-f0-9]{32})', (ctx, fid) => {
+  const f = q('SELECT * FROM files WHERE id=?').get(fid) || bad('File not found.', 404);
+  const l = getListing(f.listing_id), a = visibleOrThrow(l, ctx.user);
+  if (f.kind === 'doc' && !a.unlocked) bad('Sign the confidentiality agreement to open this document.', 403);
+  const p = path.join(CFG.dataDir, 'uploads', fid);
+  if (!fs.existsSync(p)) bad('File not found.', 404);
+  ctx.res.writeHead(200, {
+    ...SECURITY, 'Content-Type': f.mime, 'Content-Length': f.size,
+    'Cache-Control': f.kind === 'photo' ? 'private, max-age=3600' : 'private, no-store',
+    'Content-Disposition': `${f.kind === 'photo' ? 'inline' : 'attachment'}; filename="${f.name.replace(/"/g, '')}"`,
+  });
+  fs.createReadStream(p).on('error', () => ctx.res.destroy()).pipe(ctx.res);
+  return undefined;
+});
+
+// --- NDA, watchlist
+route('POST', '/api/listings/(\\d+)/nda', async (ctx, id) => {
+  const u = needVerified(ctx), l = getListing(id), b = await readJson(ctx.req);
+  visibleOrThrow(l, u);
+  if (u.id === l.owner_id) bad('This is your own deal. You already have full access.');
+  const signed = str(b.signed_name, 120);
+  if (signed.toLowerCase() !== u.name.toLowerCase()) bad(`Type your full name exactly as on your account (${u.name}) to sign.`);
+  if (!b.agree) bad('Tick the box to agree to the confidentiality agreement.');
+  const r = q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, signed, ctx.ip, NDA_VERSION);
+  if (r.changes) notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
+  return { listing: fullView(l, u) };
+});
+route('GET', '/api/listings/(\\d+)/ndas', (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id);
+  if (!access(l, u).owner) bad('Only the seller can see who signed.', 403);
+  return { ndas: q('SELECT n.signed_name, n.created_at, u.id user_id, u.company, u.email, u.phone, u.role, u.all_cash, u.buyer_profile, u.pof_verified FROM ndas n JOIN users u ON u.id=n.user_id WHERE n.listing_id=? ORDER BY n.id DESC').all(l.id) };
+});
+route('POST', '/api/listings/(\\d+)/watch', (ctx, id) => {
+  const u = needUser(ctx), l = getListing(id); visibleOrThrow(l, u);
+  q('INSERT OR IGNORE INTO watchlist (user_id, listing_id) VALUES (?,?)').run(u.id, l.id);
+  return { watching: true };
+});
+route('DELETE', '/api/listings/(\\d+)/watch', (ctx, id) => {
+  q('DELETE FROM watchlist WHERE user_id=? AND listing_id=?').run(needUser(ctx).id, Number(id));
+  return { watching: false };
+});
+
+// --- buy boxes and alerts
+function criteriaInput(b) {
+  const o = {
+    name: line(b.name, 80) || 'My buy box', asset_types: JSON.stringify(list(b.asset_types, ASSET_TYPES)),
+    states: JSON.stringify(list(b.states, STATES)), deal_types: JSON.stringify(list(b.deal_types, Object.keys(DEAL_TYPES))),
+    price_min: num(b.price_min), price_max: num(b.price_max), units_min: num(b.units_min, { max: 100000 }),
+    cap_min: num(b.cap_min, { max: 40, int: false }), alerts: b.alerts === false ? 0 : 1,
+  };
+  if (o.price_min != null && o.price_max != null && o.price_min > o.price_max) bad('The minimum price is above the maximum.');
+  if (o.asset_types === '[]' && o.states === '[]' && o.price_min == null && o.price_max == null) bad('Choose at least a property type, a state or a price range, so we know what to match.');
+  return o;
+}
+const criteriaOut = (c) => ({ ...c, asset_types: JSON.parse(c.asset_types), states: JSON.parse(c.states), deal_types: JSON.parse(c.deal_types), alerts: !!c.alerts });
+route('GET', '/api/criteria', (ctx) => ({ criteria: q('SELECT * FROM criteria WHERE user_id=? ORDER BY id DESC').all(needUser(ctx).id).map(criteriaOut) }));
+route('POST', '/api/criteria', async (ctx) => {
+  const u = needUser(ctx), o = criteriaInput(await readJson(ctx.req)), cols = Object.keys(o);
+  const cap = u.plan === 'pro' || isAdmin(u) ? 20 : CFG.freeBoxes;
+  if (q('SELECT COUNT(*) c FROM criteria WHERE user_id=?').get(u.id).c >= cap) bad(cap === 20 ? 'You can keep up to 20 buy boxes.' : `The free plan includes ${cap} buy boxes. Upgrade to Pro for up to 20.`);
+  q(`INSERT INTO criteria (user_id, ${cols.join(',')}) VALUES (?, ${cols.map(() => '?').join(',')})`).run(u.id, ...cols.map((c) => o[c]));
+  return { ok: true };
+});
+route('PATCH', '/api/criteria/(\\d+)', async (ctx, id) => {
+  const u = needUser(ctx), o = criteriaInput(await readJson(ctx.req)), cols = Object.keys(o);
+  q(`UPDATE criteria SET ${cols.map((c) => `${c}=?`).join(',')} WHERE id=? AND user_id=?`).run(...cols.map((c) => o[c]), Number(id), u.id);
+  return { ok: true };
+});
+route('DELETE', '/api/criteria/(\\d+)', (ctx, id) => { q('DELETE FROM criteria WHERE id=? AND user_id=?').run(Number(id), needUser(ctx).id); return { ok: true }; });
+route('GET', '/api/notifications', (ctx) => ({ notifications: q('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100').all(needUser(ctx).id) }));
+route('POST', '/api/notifications/read', (ctx) => { q('UPDATE notifications SET is_read=1 WHERE user_id=?').run(needUser(ctx).id); return { ok: true }; });
+
+// --- messages (one thread per buyer per deal)
+function threadParties(ctx, id) {
+  const u = needUser(ctx), l = getListing(id), a = access(l, u);
+  if (!a.unlocked) bad('Sign the confidentiality agreement before messaging the seller.', 403);
+  const buyerId = a.owner ? Number(ctx.url.searchParams.get('buyer')) : u.id;
+  if (!buyerId || (a.owner && !q('SELECT 1 FROM ndas WHERE listing_id=? AND user_id=?').get(l.id, buyerId))) bad('That conversation was not found.', 404);
+  return { u, l, a, buyerId };
+}
+route('GET', '/api/listings/(\\d+)/messages', (ctx, id) => {
+  const { l, buyerId } = threadParties(ctx, id);
+  return { messages: q('SELECT m.id, m.body, m.created_at, m.sender_id, u.name sender_name FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.listing_id=? AND m.buyer_id=? ORDER BY m.id').all(l.id, buyerId) };
+});
+route('POST', '/api/listings/(\\d+)/messages', async (ctx, id) => {
+  const { u, l, a, buyerId } = threadParties(ctx, id), raw = String((await readJson(ctx.req)).body ?? ''), body = str(raw, 4000);
+  if (!body) bad('Write a message first.');
+  if (raw.trim().length > 4000) bad('Messages can be up to 4,000 characters. Shorten it or send it in two parts.');
+  rateLimit(`msg:${u.id}`, 60, 3600000);
+  q('INSERT INTO messages (listing_id, buyer_id, sender_id, body) VALUES (?,?,?,?)').run(l.id, buyerId, u.id, body);
+  notify(a.owner ? buyerId : l.owner_id, l.id, 'message', `New message from ${u.name} about "${l.title}".`, true);
+  return { ok: true };
+});
+route('GET', '/api/threads', (ctx) => {
+  const u = needUser(ctx);
+  return { threads: q(`SELECT m.listing_id, m.buyer_id, l.title, l.owner_id, b.name buyer_name, b.company buyer_company, COUNT(*) count, MAX(m.created_at) last_at
+    FROM messages m JOIN listings l ON l.id=m.listing_id JOIN users b ON b.id=m.buyer_id
+    WHERE l.deleted_at IS NULL AND (m.buyer_id=? OR l.owner_id=?) GROUP BY m.listing_id, m.buyer_id ORDER BY last_at DESC`).all(u.id, u.id) };
+});
+
+// --- offers
+route('POST', '/api/listings/(\\d+)/offers', async (ctx, id) => {
+  const u = needVerified(ctx), l = getListing(id), a = access(l, u), b = await readJson(ctx.req);
+  if (u.id === l.owner_id) bad('You cannot make an offer on your own deal.');
+  if (!a.signed) bad('Sign the confidentiality agreement before submitting an offer.', 403);
+  if (l.status !== 'live') bad('This deal is not taking offers right now.');
+  rateLimit(`offer:${u.id}`, 20, 3600000);
+  const price = num(b.price, { label: 'Offer price', field: 'price' }); if (!price) bad('Enter your offer price.', 400, { field: 'price' });
+  const deposit = num(b.deposit, { label: 'Deposit', field: 'deposit' });
+  if (deposit != null && deposit > price) bad('The deposit is larger than the offer price. Check both figures.', 400, { field: 'deposit' });
+  if (l.price && (price < l.price * 0.25 || price > l.price * 2) && !b.confirm) bad(`That offer is far from the asking price of $${l.price.toLocaleString('en-US')}. Confirm it is what you mean.`, 409, { confirm: true });
+  // A new offer replaces the buyer's open one, so a deal never carries several live offers from the same buyer.
+  const replaced = q("UPDATE offers SET status='withdrawn' WHERE listing_id=? AND buyer_id=? AND status IN ('submitted','countered')").run(l.id, u.id).changes;
+  q('INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes) VALUES (?,?,?,?,?,?,?,?)')
+    .run(l.id, u.id, price, deposit, num(b.dd_days, { max: 365, label: 'Due diligence days', field: 'dd_days' }), num(b.closing_days, { max: 730, label: 'Days to close', field: 'closing_days' }), line(b.financing, 60), str(b.notes, 2000));
+  notify(l.owner_id, l.id, 'offer', `${u.name} ${replaced ? 'revised their offer to' : 'submitted an offer of'} $${price.toLocaleString('en-US')} on "${l.title}".`, true);
+  return { ok: true, replaced: !!replaced };
+});
+route('GET', '/api/offers', (ctx) => {
+  const u = needUser(ctx);
+  const forDeal = Number(ctx.url.searchParams.get('listing')) || 0, all = isAdmin(u) && forDeal ? 1 : 0; // an admin reviewing one deal sees its offers
+  return { offers: q(`SELECT o.*, l.title, l.owner_id, b.name buyer_name, b.company buyer_company, b.email buyer_email, b.phone buyer_phone
+    FROM offers o JOIN listings l ON l.id=o.listing_id JOIN users b ON b.id=o.buyer_id
+    WHERE l.deleted_at IS NULL AND (o.buyer_id=? OR l.owner_id=? OR (?=1 AND o.listing_id=?)) ORDER BY o.id DESC`).all(u.id, u.id, all, forDeal).map((o) => (o.owner_id === u.id || all ? o : { ...o, buyer_email: undefined, buyer_phone: undefined })) };
+});
+route('PATCH', '/api/offers/(\\d+)', async (ctx, id) => {
+  const u = needUser(ctx), o = q('SELECT * FROM offers WHERE id=?').get(Number(id)) || bad('Offer not found.', 404);
+  const l = getListing(o.listing_id), b = await readJson(ctx.req), to = str(b.status, 20);
+  const seller = l.owner_id === u.id || isAdmin(u), buyer = o.buyer_id === u.id;
+  if (!seller && !buyer) bad('Offer not found.', 404);
+  if (!['submitted', 'countered'].includes(o.status)) bad('That offer is no longer open.');
+  const oneAccepted = () => { if (q("SELECT 1 FROM offers WHERE listing_id=? AND status='accepted'").get(l.id)) bad('Another offer on this deal is already accepted.'); };
+  let said;
+  if (seller && to === 'accepted' && o.status === 'submitted') {
+    if (l.status !== 'live') bad('Only offers on a live deal can be accepted.'); oneAccepted();
+    q("UPDATE offers SET status='accepted' WHERE id=?").run(o.id); said = `Your offer of $${o.price.toLocaleString('en-US')} on "${l.title}" was accepted. The seller's contact details are now in the deal room.`;
+  } else if (seller && to === 'countered') {
+    if (!['live', 'under_contract'].includes(l.status)) bad('This deal is no longer active.');
+    const cp = num(b.counter_price, { label: 'Counter price', field: 'counter_price' }); if (!cp) bad('Enter the price you are countering at.', 400, { field: 'counter_price' });
+    q("UPDATE offers SET status='countered', counter_price=?, counter_note=? WHERE id=?").run(cp, str(b.counter_note, 1000), o.id); said = `The seller countered your offer on "${l.title}" at $${cp.toLocaleString('en-US')}. Accept, revise or withdraw under Dashboard, Offers.`;
+  } else if (seller && to === 'declined') {
+    q("UPDATE offers SET status='declined' WHERE id=?").run(o.id); said = `Your offer on "${l.title}" was declined.`;
+  } else if (buyer && to === 'withdrawn') {
+    q("UPDATE offers SET status='withdrawn' WHERE id=?").run(o.id); said = `${u.name} withdrew their offer on "${l.title}".`;
+  } else if (buyer && to === 'accepted' && o.status === 'countered') {
+    if (l.status !== 'live') bad('This deal is not taking offers right now.'); oneAccepted();
+    q("UPDATE offers SET status='accepted', price=counter_price WHERE id=?").run(o.id); said = `${u.name} accepted your counter of $${o.counter_price.toLocaleString('en-US')} on "${l.title}".`;
+  } else bad('That change is not available for this offer.');
+  notify(seller && !buyer ? o.buyer_id : l.owner_id, l.id, 'offer', said, true);
+  if (to === 'accepted') notify(l.owner_id, l.id, 'offer', `An offer on "${l.title}" is accepted. Mark the deal under contract when the contract is signed.`, false);
+  return { ok: true };
+});
+
+// --- dashboard
+route('GET', '/api/dashboard', (ctx) => {
+  const u = needUser(ctx);
+  return {
+    watchlist: q('SELECT l.* FROM watchlist w JOIN listings l ON l.id=w.listing_id WHERE w.user_id=? AND l.deleted_at IS NULL ORDER BY w.created_at DESC').all(u.id).map(teaser),
+    signed: q('SELECT l.*, n.created_at signed_at FROM ndas n JOIN listings l ON l.id=n.listing_id WHERE n.user_id=? AND l.deleted_at IS NULL ORDER BY n.id DESC').all(u.id).map((l) => ({ ...teaser(l), signed_at: l.signed_at })),
+    mine: q('SELECT * FROM listings WHERE owner_id=? AND deleted_at IS NULL ORDER BY id DESC').all(u.id).map((l) => ({
+      ...teaser(l), views: l.views, review_note: l.review_note,
+      nda_count: q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c,
+      offer_count: q('SELECT COUNT(*) c FROM offers WHERE listing_id=?').get(l.id).c,
+    })),
+  };
+});
+
+// --- admin
+route('GET', '/api/admin/overview', (ctx) => {
+  const find = str(ctx.url.searchParams.get('q'), 80), like = `%${find.replace(/[%_]/g, '')}%`; // the lists show the newest 200; search reaches the rest
+  needAdmin(ctx);
+  const c = (sql) => q(sql).get().c;
+  return {
+    stats: {
+      users: c('SELECT COUNT(*) c FROM users'), pro: c("SELECT COUNT(*) c FROM users WHERE plan='pro'"),
+      live: c("SELECT COUNT(*) c FROM listings WHERE status='live'"), pending: c("SELECT COUNT(*) c FROM listings WHERE status='pending'"),
+      ndas: c('SELECT COUNT(*) c FROM ndas'), offers: c('SELECT COUNT(*) c FROM offers'),
+      week_users: c("SELECT COUNT(*) c FROM users WHERE created_at > datetime('now','-7 days')"),
+      week_deals: c("SELECT COUNT(*) c FROM listings WHERE published_at > datetime('now','-7 days')"),
+      week_ndas: c("SELECT COUNT(*) c FROM ndas WHERE created_at > datetime('now','-7 days')"),
+      week_offers: c("SELECT COUNT(*) c FROM offers WHERE created_at > datetime('now','-7 days')"),
+      boxes: c('SELECT COUNT(*) c FROM criteria'),
+      signed_14d: c("SELECT COUNT(*) c FROM listings l WHERE status='live' AND EXISTS (SELECT 1 FROM ndas n WHERE n.listing_id=l.id AND n.created_at < datetime(l.published_at,'+14 days'))"),
+    },
+    listings: q('SELECT l.*, u.name owner_name, u.email owner_email, u.license_no owner_license, u.company owner_company FROM listings l JOIN users u ON u.id=l.owner_id WHERE l.deleted_at IS NULL AND (?=\'\' OR l.status=\'pending\' OR l.title LIKE ? OR l.city LIKE ? OR l.address LIKE ? OR u.email LIKE ? OR u.name LIKE ?) ORDER BY (l.status=\'pending\') DESC, l.id DESC LIMIT 200').all(find, like, like, like, like, like)
+      .map((l) => ({ ...teaser(l), address: l.address, owner_name: l.owner_name, owner_email: l.owner_email, views: l.views,
+        owner_license: l.owner_license || '', owner_company: l.owner_company || '', lister_capacity: l.lister_capacity, owner_of_record: l.owner_of_record, seller_verified: !!l.seller_verified,
+        photo_count: q("SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind='photo'").get(l.id).c, doc_count: q("SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind='doc'").get(l.id).c, match_count: l.status === 'pending' ? matchedUsers(l).size : null })),
+    lenders: q("SELECT l.*, u.email owner_email FROM lenders l JOIN users u ON u.id=l.user_id ORDER BY (l.status='pending') DESC, l.id DESC").all().map(lenderOut),
+    users: q('SELECT id, email, name, company, role, plan, disabled, license_no, created_at, pof_verified, email_verified, totp_enabled, (SELECT COUNT(*) FROM users r WHERE r.referred_by=users.id) referrals FROM users WHERE (?=\'\' OR email LIKE ? OR name LIKE ? OR company LIKE ?) ORDER BY id DESC LIMIT 200').all(find, like, like, like),
+    find, total_listings: q('SELECT COUNT(*) c FROM listings WHERE deleted_at IS NULL').get().c, total_users: q('SELECT COUNT(*) c FROM users').get().c,
+  };
+});
+route('POST', '/api/admin/listings/(\\d+)/review', async (ctx, id) => {
+  needAdmin(ctx); const l = getListing(id), b = await readJson(ctx.req);
+  if (b.action === 'approve') {
+    if (l.status !== 'pending') bad('Only deals waiting for review can be approved.');
+    q('UPDATE listings SET seller_verified=? WHERE id=?').run(b.seller_verified ? 1 : 0, l.id); publish(l);
+  }
+  else if (b.action === 'reject') {
+    if (l.status !== 'pending') bad('Only deals waiting for review can be sent back.');
+    const note = str(b.note, 600); if (note.length < 5) bad('Tell the seller what needs to change.', 400, { field: 'note' });
+    q("UPDATE listings SET status='rejected', review_note=? WHERE id=?").run(note, l.id);
+    notify(l.owner_id, l.id, 'rejected', `Your deal "${l.title}" needs changes: ${note}`, true);
+  } else if (b.action === 'feature') q('UPDATE listings SET featured=? WHERE id=?').run(b.featured ? 1 : 0, l.id);
+  else if (b.action === 'unpublish') {
+    q("UPDATE listings SET status='withdrawn', review_note=? WHERE id=?").run(str(b.note, 600) || 'Taken down by the site.', l.id);
+    notify(l.owner_id, l.id, 'rejected', `Your deal "${l.title}" was taken down. See the note on the deal.`, true);
+  }
+  else bad('Unknown action.');
+  return { ok: true };
+});
+route('PATCH', '/api/admin/users/(\\d+)', async (ctx, id) => {
+  const admin = needAdmin(ctx), b = await readJson(ctx.req), uid = Number(id);
+  if (b.plan !== undefined) { if (!['free', 'pro'].includes(b.plan)) bad('Unknown plan.'); q('UPDATE users SET plan=? WHERE id=?').run(b.plan, uid); }
+  if (b.role !== undefined) {
+    if (!['buyer', 'seller', 'broker', 'lender', 'admin'].includes(b.role)) bad('Unknown role.');
+    if (uid === admin.id && b.role !== 'admin') bad('You cannot remove your own admin access.');
+    q('UPDATE users SET role=? WHERE id=?').run(b.role, uid);
+  }
+  if (b.reset_totp) q("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_step=0 WHERE id=?").run(uid);
+  if (b.pof_verified !== undefined) q('UPDATE users SET pof_verified=? WHERE id=?').run(b.pof_verified ? 1 : 0, uid);
+  if (b.disabled !== undefined) {
+    if (uid === admin.id) bad('You cannot disable your own account.');
+    q('UPDATE users SET disabled=? WHERE id=?').run(b.disabled ? 1 : 0, uid);
+    if (b.disabled) {
+      q('DELETE FROM sessions WHERE user_id=?').run(uid);
+      q("UPDATE listings SET status='withdrawn', review_note='Taken down by the site.' WHERE owner_id=? AND status IN ('live','under_contract','pending')").run(uid);
+      q("UPDATE lenders SET status='rejected' WHERE user_id=?").run(uid);
+    }
+  }
+  return { ok: true };
+});
+
+// --- billing (Stripe Checkout over REST, no SDK)
+route('POST', '/api/billing/checkout', async (ctx) => {
+  const u = needUser(ctx);
+  if (!CFG.stripeKey || !CFG.stripePrice) bad('Online billing is not set up yet. Contact us to upgrade.', 503);
+  if (u.plan === 'pro' && u.stripe_customer) bad('You are already on Pro. Use Manage billing under Dashboard, Account.');
+  const form = new URLSearchParams({
+    mode: 'subscription', 'line_items[0][price]': CFG.stripePrice, 'line_items[0][quantity]': '1',
+    success_url: `${CFG.baseUrl}/dashboard?upgraded=1`, cancel_url: `${CFG.baseUrl}/pricing`,
+    client_reference_id: String(u.id), ...(u.stripe_customer ? { customer: u.stripe_customer } : { customer_email: u.email }),
+  });
+  if (CFG.stripeTrialDays > 0) form.set('subscription_data[trial_period_days]', String(CFG.stripeTrialDays));
+  const r = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+    method: 'POST', headers: { Authorization: `Bearer ${CFG.stripeKey}`, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(15000),
+  });
+  const data = await r.json();
+  if (!r.ok) { console.error('[stripe]', data); bad('Checkout could not be started. Try again shortly.', 502); }
+  return { url: data.url };
+});
+route('POST', '/api/billing/portal', async (ctx) => {
+  const u = needUser(ctx);
+  if (!CFG.stripeKey || !u.stripe_customer) bad('There is no online subscription on this account.', 400);
+  const r = await fetch('https://api.stripe.com/v1/billing_portal/sessions', {
+    method: 'POST', headers: { Authorization: `Bearer ${CFG.stripeKey}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ customer: u.stripe_customer, return_url: `${CFG.baseUrl}/dashboard?tab=account` }),
+  });
+  const data = await r.json();
+  if (!r.ok) { console.error('[stripe]', data); bad('The billing page could not be opened. Try again shortly.', 502); }
+  return { url: data.url };
+});
+
+// --- New York City property records (live from the city's public data, cached)
+const inflight = new Map();
+async function cached(key, fn, complete = () => true) {
+  const hit = q("SELECT json FROM nyc_cache WHERE key=? AND fetched_at > datetime('now')").get(key); // fetched_at holds the expiry time
+  if (hit) return JSON.parse(hit.json);
+  if (inflight.has(key)) return inflight.get(key); // visitors asking for the same thing share one request
+  const p = (async () => {
+    let val;
+    try { val = await fn(); } catch (e) {
+      console.error('[nyc]', key, e.message);
+      // If the city service is down, show the last copy we have, marked as older, in place of an error.
+      const old = q('SELECT json, fetched_at FROM nyc_cache WHERE key=?').get(key);
+      if (old) { const v = JSON.parse(old.json); if (v && typeof v === 'object' && !Array.isArray(v)) v.stale = true; return v; }
+      bad('The city data service did not answer. Try again in a minute.', 502);
+    }
+    // A report with a failed section is kept only briefly, so the next visit tries again soon.
+    q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?,?,datetime('now', ?)) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(key, JSON.stringify(val), complete(val) ? `+${CFG.nycCacheHours} hours` : '+10 minutes');
+    return val;
+  })();
+  inflight.set(key, p);
+  try { return await p; } finally { inflight.delete(key); }
+}
+// --- Data feed monitor: every hour the server asks each city source for a known building and records what answered.
+const FEEDS = { checked_at: null, ok: null, lines: [] };
+async function checkFeeds() {
+  if (!CFG.nycData) return FEEDS;
+  const lines = await nyc.selfCheck(), ok = !lines.some((l) => l.startsWith('FAIL'));
+  if (!ok && FEEDS.ok !== false) for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, null, 'feeds', `A New York City data feed is not answering: ${lines.filter((l) => l.startsWith('FAIL')).map((l) => l.slice(6).split(':')[0]).join(', ')}. See Admin, Data feeds.`);
+  Object.assign(FEEDS, { checked_at: new Date().toISOString(), ok, lines });
+  return FEEDS;
+}
+route('GET', '/api/health', () => ({ ok: true, feeds: !CFG.nycData ? 'off' : FEEDS.ok === null ? 'not checked yet' : FEEDS.ok ? 'ok' : 'degraded', feeds_checked_at: FEEDS.checked_at }));
+route('GET', '/api/admin/feeds', (ctx) => { needAdmin(ctx); return { ...FEEDS, on: CFG.nycData, app_token: !!process.env.NYC_APP_TOKEN, analyst: analyst.enabled(), analyst_model: analyst.MODEL }; });
+route('POST', '/api/admin/feeds/check', async (ctx) => { const u = needAdmin(ctx); rateLimit(`feeds:${u.id}`, 12, 3600000); return { ...(await checkFeeds()), on: CFG.nycData, app_token: !!process.env.NYC_APP_TOKEN, analyst: analyst.enabled(), analyst_model: analyst.MODEL }; });
+
+// --- Ask the analyst (an AI model answers a question about one deal from that deal's figures)
+route('POST', '/api/listings/(\\d+)/analyst', async (ctx, id) => {
+  const u = needUser(ctx); if (!analyst.enabled()) bad('The analyst is not turned on.', 503);
+  const l = getListing(id); visibleOrThrow(l, u);
+  const a = access(l, u), b = await readJson(ctx.req);
+  if (u.plan !== 'pro' && !isAdmin(u)) bad('The analyst is part of Pro.', 402);
+  const question = str(b.question, 600); if (question.length < 8) bad('Ask a full question, for example "What is the price per unit and how does the cap rate move if I pay 5% less?"', 400, { field: 'question' });
+  rateLimit(`analyst:${u.id}`, 30, 86400000);
+  const f = [['Deal', l.title], ['Property type', l.asset_type], ['Market', `${l.city}, ${l.state}`], ['Asking price (USD)', l.price], ['Units or keys', l.units], ['Building area (SF)', l.sqft], ['Net operating income (USD per year)', l.noi], ['Cap rate (%)', l.cap_rate], ['Year built', l.year_built], ['Offered', DEAL_TYPES[l.deal_type]], ['Public summary', l.summary]];
+  if (a && a.unlocked) f.push(["Seller's notes", l.details]); // the address and the seller's identity are never sent
+  let answer;
+  try { answer = await analyst.ask(f.filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => `${k}: ${String(v).slice(0, 3000)}`).join('\n'), question); }
+  catch (e) { console.error('[analyst]', e.message); bad('The analyst could not answer just now. Try again in a minute.', 502); }
+  return { answer, model: analyst.MODEL };
+});
+
+const needNyc = (ctx) => { if (!CFG.nycData) bad('Property records are not turned on.', 404); return needUser(ctx); };
+route('GET', '/api/nyc/search', async (ctx) => {
+  const u = needNyc(ctx), text = str(ctx.url.searchParams.get('q'), 120);
+  if (text.length < 4) bad('Enter a street address in New York City.');
+  rateLimit(`nycs:${u.id}`, 120, 3600000);
+  return { results: await cached(`search:${text.toLowerCase().replace(/\s+/g, ' ')}`, () => nyc.search(text)) };
+});
+route('GET', '/api/nyc/property/(\\d{10})', async (ctx, bbl) => {
+  const u = needNyc(ctx), bin = str(ctx.url.searchParams.get('bin'), 7);
+  if (!nyc.validBbl(bbl)) bad('That is not a valid borough-block-lot number.');
+  const day = nowSql().slice(0, 10), paid = u.plan === 'pro' || isAdmin(u);
+  rateLimit(`nycp:${u.id}`, 150, 3600000);
+  // Reserve today's slot before fetching, so parallel requests cannot slip past the limit.
+  const fresh = q('INSERT OR IGNORE INTO nyc_views (user_id, bbl, day) VALUES (?,?,?)').run(u.id, bbl, day).changes;
+  if (!paid && fresh && q('SELECT COUNT(*) c FROM nyc_views WHERE user_id=? AND day=?').get(u.id, day).c > CFG.nycFreeReports) {
+    q('DELETE FROM nyc_views WHERE user_id=? AND bbl=? AND day=?').run(u.id, bbl, day);
+    bad(`The free plan includes ${CFG.nycFreeReports} property ${CFG.nycFreeReports === 1 ? 'report' : 'reports'} a day. The count resets at midnight UTC. Upgrade to Pro for unlimited reports.`, 402);
+  }
+  let report;
+  try { report = await cached(`prop:${bbl}:${nyc.validBin(bin) ? bin : ''}`, () => nyc.property(bbl, bin), (r) => Object.values(r.sources).every(Boolean)); }
+  catch (e) { if (fresh) q('DELETE FROM nyc_views WHERE user_id=? AND bbl=? AND day=?').run(u.id, bbl, day); throw e; }
+  // Only tell a member that a building is on the tape if they already have access to that deal's address.
+  const deal = q("SELECT l.id FROM listings l WHERE l.status='live' AND l.deleted_at IS NULL AND l.state='NY' AND l.address LIKE ? AND (?=1 OR l.owner_id=? OR EXISTS (SELECT 1 FROM ndas n WHERE n.listing_id=l.id AND n.user_id=?)) LIMIT 1")
+    .get(`${(report.lot && report.lot.address ? report.lot.address : '\u0000').replace(/[%_]/g, '')}%`, isAdmin(u) ? 1 : 0, u.id, u.id);
+  return { report, live_deal: deal ? deal.id : null, remaining: paid ? null : Math.max(0, CFG.nycFreeReports - q('SELECT COUNT(*) c FROM nyc_views WHERE user_id=? AND day=?').get(u.id, day).c) };
+});
+// Saved properties: a member's own list of buildings from the records, exported as a spreadsheet file from the page.
+route('GET', '/api/saved-properties', (ctx) => ({ saved: q('SELECT bbl, bin, address, borough, owner, note, created_at FROM saved_props WHERE user_id=? ORDER BY created_at DESC').all(needUser(ctx).id) }));
+route('POST', '/api/saved-properties/(\\d{10})', async (ctx, bbl) => {
+  const u = needUser(ctx), b = await readJson(ctx.req), cap = u.plan === 'pro' || isAdmin(u) ? 1000 : 25;
+  if (!nyc.validBbl(bbl)) bad('That is not a valid borough-block-lot number.');
+  if (!q('SELECT 1 FROM saved_props WHERE user_id=? AND bbl=?').get(u.id, bbl) && q('SELECT COUNT(*) c FROM saved_props WHERE user_id=?').get(u.id).c >= cap) bad(cap === 25 ? 'The free plan keeps 25 saved properties. Upgrade to Pro for 1,000.' : 'You can keep up to 1,000 saved properties.', 402);
+  q('INSERT INTO saved_props (user_id, bbl, bin, address, borough, owner, note) VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id, bbl) DO UPDATE SET note=excluded.note').run(u.id, bbl, nyc.validBin(b.bin) ? String(b.bin) : '', str(b.address, 200), str(b.borough, 40), str(b.owner, 200), str(b.note, 300));
+  return { saved: true };
+});
+route('DELETE', '/api/saved-properties/(\\d{10})', (ctx, bbl) => { q('DELETE FROM saved_props WHERE user_id=? AND bbl=?').run(needUser(ctx).id, bbl); return { saved: false }; });
+// Most active lenders, buyers and sellers. Rebuilt once a day in the background; pages read the saved copy.
+let rankingsBusy = false;
+async function refreshRankings() {
+  if (rankingsBusy || !CFG.nycData) return; rankingsBusy = true;
+  try { const r = await nyc.rankings(); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rankings', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify(r)); }
+  catch (e) { console.error('[rankings]', e.message); } finally { rankingsBusy = false; }
+}
+function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).built_at) > 20 * 3600000; }
+route('GET', '/api/nyc/rankings', (ctx) => {
+  const u = needNyc(ctx), row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get();
+  if (!row) { refreshRankings(); return { building: true }; }
+  const r = JSON.parse(row.json), paid = u.plan === 'pro' || isAdmin(u), cut = (a) => (paid ? a : a.slice(0, 10));
+  return { ...r, lenders: cut(r.lenders), buyers: cut(r.buyers), sellers: cut(r.sellers), full: paid };
+});
+route('GET', '/api/nyc/air-rights', async (ctx) => {
+  const u = needNyc(ctx), p = ctx.url.searchParams;
+  if (u.plan !== 'pro' && !isAdmin(u)) bad('The air rights screen is part of Pro.', 402);
+  const o = { borough: str(p.get('borough'), 1), min_unused: num(p.get('min_unused') || 10000, { max: 1e8 }), min_lot: num(p.get('min_lot') || 2500, { max: 1e8 }) };
+  return { results: await cached(`air:${JSON.stringify(o)}`, () => nyc.airRights(o)) };
+});
+
+// --- lender directory and loan requests
+const jl = (s) => { try { return JSON.parse(s); } catch { return []; } };
+const lenderOut = (l) => ({ ...l, loan_types: jl(l.loan_types), asset_types: jl(l.asset_types), states: jl(l.states) });
+function lenderInput(b) {
+  const o = {
+    name: line(b.name, 120), contact_name: line(b.contact_name, 120), email: line(b.email, 160), phone: line(b.phone, 40), website: line(b.website, 200),
+    loan_types: JSON.stringify(list(b.loan_types, LOAN_TYPES)), asset_types: JSON.stringify(list(b.asset_types, ASSET_TYPES)), states: JSON.stringify(list(b.states, STATES)),
+    min_loan: num(b.min_loan), max_loan: num(b.max_loan), notes: str(b.notes, 1500),
+  };
+  if (o.name.length < 2) bad('Enter the lender name.');
+  if (!isEmail(o.email)) bad('Enter a contact email for the lender.');
+  if (o.website && !/^https?:\/\//i.test(o.website)) o.website = `https://${o.website}`;
+  if (o.website && !/^https?:\/\/[^\s/]+\.[^\s/]+/i.test(o.website)) bad('That website address does not look right.', 400, { field: 'website' });
+  if (o.loan_types === '[]') bad('Choose at least one loan type.');
+  if (o.min_loan != null && o.max_loan != null && o.min_loan > o.max_loan) bad('The minimum loan is above the maximum.');
+  return o;
+}
+route('GET', '/api/lenders', (ctx) => {
+  const p = ctx.url.searchParams, all = q("SELECT * FROM lenders WHERE status='live' ORDER BY name").all().map(lenderOut);
+  const amt = Number(p.get('amount')) || 0, st = p.get('state'), lt = p.get('loan_type'), at = p.get('asset_type');
+  return { lenders: all.filter((l) => (!st || !l.states.length || l.states.includes(st)) && (!lt || l.loan_types.includes(lt)) && (!at || !l.asset_types.length || l.asset_types.includes(at))
+    && (!amt || ((l.min_loan == null || amt >= l.min_loan) && (l.max_loan == null || amt <= l.max_loan))))
+    .map((l) => (ctx.user ? l : { ...l, email: undefined, phone: undefined, contact_name: undefined })) };
+});
+route('GET', '/api/lenders/mine', (ctx) => ({ lender: (() => { const l = q('SELECT * FROM lenders WHERE user_id=?').get(needUser(ctx).id); return l ? lenderOut(l) : null; })() }));
+route('POST', '/api/lenders', async (ctx) => {
+  const u = needVerified(ctx), o = lenderInput(await readJson(ctx.req)), cols = Object.keys(o), mine = q('SELECT id FROM lenders WHERE user_id=?').get(u.id);
+  const wasPending = mine && q('SELECT status FROM lenders WHERE id=?').get(mine.id).status === 'pending';
+  if (mine) q(`UPDATE lenders SET ${cols.map((c) => `${c}=?`).join(',')}, status='pending' WHERE id=?`).run(...cols.map((c) => o[c]), mine.id);
+  else q(`INSERT INTO lenders (user_id, ${cols.join(',')}) VALUES (?, ${cols.map(() => '?').join(',')})`).run(u.id, ...cols.map((c) => o[c]));
+  if (!wasPending) for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, null, 'review', `Lender profile waiting for review: ${o.name}`, false);
+  return { ok: true };
+});
+route('GET', '/api/loan-requests', (ctx) => {
+  const u = needUser(ctx), lender = q("SELECT * FROM lenders WHERE user_id=? AND status='live'").get(u.id);
+  const mine = q('SELECT * FROM loan_requests WHERE user_id=? ORDER BY id DESC').all(u.id).map((r) => ({ ...r,
+    responses: q('SELECT lr.note, lr.created_at, l.name, l.contact_name, l.email, l.phone FROM loan_responses lr JOIN lenders l ON l.id=lr.lender_id WHERE lr.request_id=? ORDER BY lr.id').all(r.id) }));
+  const open = lender || isAdmin(u) ? q("SELECT r.id, r.loan_type, r.asset_type, r.city, r.state, r.amount, r.ltv, r.notes, r.created_at FROM loan_requests r WHERE r.status='open' AND r.user_id != ? ORDER BY r.id DESC LIMIT 200").all(u.id)
+    .map((r) => ({ ...r, responded: !!lender && !!q('SELECT 1 FROM loan_responses WHERE request_id=? AND lender_id=?').get(r.id, lender.id) })) : [];
+  return { mine, open, is_lender: !!lender };
+});
+route('POST', '/api/loan-requests', async (ctx) => {
+  const u = needVerified(ctx), b = await readJson(ctx.req), amount = num(b.amount, { label: 'Loan amount', field: 'amount' });
+  if (!LOAN_TYPES.includes(b.loan_type)) bad('Choose a loan type.');
+  if (!ASSET_TYPES.includes(b.asset_type)) bad('Choose a property type.');
+  if (!STATES.includes(b.state)) bad('Choose a state.');
+  if (!amount) bad('Enter the loan amount.');
+  if (q("SELECT COUNT(*) c FROM loan_requests WHERE user_id=? AND status='open'").get(u.id).c >= 10) bad('You can have up to 10 open loan requests.');
+  q('INSERT INTO loan_requests (user_id, loan_type, asset_type, city, state, amount, ltv, notes) VALUES (?,?,?,?,?,?,?,?)').run(u.id, b.loan_type, b.asset_type, line(b.city, 80), b.state, amount, num(b.ltv, { max: 100, int: false, label: 'Loan to value', field: 'ltv' }), str(b.notes, 1500));
+  for (const l of q("SELECT * FROM lenders WHERE status='live' AND user_id != ?").all(u.id).map(lenderOut)) {
+    if ((l.states.length && !l.states.includes(b.state)) || !l.loan_types.includes(b.loan_type) || (l.asset_types.length && !l.asset_types.includes(b.asset_type)) || (l.min_loan != null && amount < l.min_loan) || (l.max_loan != null && amount > l.max_loan)) continue;
+    notify(l.user_id, null, 'loan', `New loan request that fits your program: $${amount.toLocaleString('en-US')} ${b.loan_type.toLowerCase()}, ${b.asset_type}, ${b.state}. See Dashboard, Loan requests.`, true);
+  }
+  return { ok: true };
+});
+route('POST', '/api/loan-requests/(\\d+)/close', (ctx, id) => { q("UPDATE loan_requests SET status='closed' WHERE id=? AND user_id=?").run(Number(id), needUser(ctx).id); return { ok: true }; });
+route('POST', '/api/loan-requests/(\\d+)/respond', async (ctx, id) => {
+  const u = needVerified(ctx), lender = q("SELECT * FROM lenders WHERE user_id=? AND status='live'").get(u.id) || bad('Only approved lenders can respond to loan requests.', 403);
+  const r = q("SELECT * FROM loan_requests WHERE id=? AND status='open'").get(Number(id)) || bad('That request is closed.', 404);
+  const res = q('INSERT OR IGNORE INTO loan_responses (request_id, lender_id, note) VALUES (?,?,?)').run(r.id, lender.id, str((await readJson(ctx.req)).note, 1000));
+  if (res.changes) {
+    q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(r.user_id, 'loan', `${lender.name} is interested in your ${r.loan_type.toLowerCase()} loan request. See Dashboard, Loan requests.`);
+    const b = q('SELECT email FROM users WHERE id=?').get(r.user_id); if (b) sendEmail(b.email, `${CFG.siteName}: a lender responded to your loan request`, `${lender.name} is interested in your $${r.amount.toLocaleString('en-US')} ${r.loan_type.toLowerCase()} request.\n\n${CFG.baseUrl}/dashboard?tab=loans`);
+  }
+  return { ok: true };
+});
+route('POST', '/api/admin/lenders/(\\d+)', async (ctx, id) => {
+  needAdmin(ctx); const b = await readJson(ctx.req), l = q('SELECT * FROM lenders WHERE id=?').get(Number(id)) || bad('Lender not found.', 404);
+  if (!['live', 'pending', 'rejected'].includes(b.status)) bad('Unknown status.');
+  q('UPDATE lenders SET status=? WHERE id=?').run(b.status, l.id);
+  q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(l.user_id, 'lender', b.status === 'live' ? `Your lender profile "${l.name}" is live in the directory. Borrowers' loan requests are under Dashboard, Loan requests.` : `Your lender profile "${l.name}" is not listed.`);
+  return { ok: true };
+});
+
+// --- forum and news
+const author = "u.name author, u.company author_company, u.role author_role";
+route('GET', '/api/forum', (ctx) => {
+  const page = int(ctx.url.searchParams.get('page'), 1, 1, 100000);
+  return { total: q('SELECT COUNT(*) c FROM topics').get().c, page, per: 30,
+    topics: q(`SELECT t.id, t.title, t.pinned, t.reply_count, t.created_at, t.last_at, ${author} FROM topics t JOIN users u ON u.id=t.user_id ORDER BY t.pinned DESC, t.last_at DESC LIMIT 30 OFFSET ?`).all((page - 1) * 30) };
+});
+route('GET', '/api/forum/(\\d+)', (ctx, id) => {
+  const t = q(`SELECT t.*, ${author} FROM topics t JOIN users u ON u.id=t.user_id WHERE t.id=?`).get(Number(id)) || bad('That topic was not found.', 404);
+  const me = ctx.user, can = (uid) => !!me && (me.id === uid || isAdmin(me));
+  return { topic: { ...t, can_delete: can(t.user_id) },
+    posts: q(`SELECT p.id, p.body, p.created_at, p.user_id, ${author} FROM posts p JOIN users u ON u.id=p.user_id WHERE p.topic_id=? ORDER BY p.id`).all(t.id).map((p) => ({ ...p, can_delete: can(p.user_id) })) };
+});
+route('POST', '/api/forum', async (ctx) => {
+  const u = needVerified(ctx), b = await readJson(ctx.req), title = str(b.title, 140), body = str(b.body, 6000);
+  if (title.length < 6) bad('Give the topic a title of a few words.');
+  if (body.length < 10) bad('Write a little more before posting.');
+  rateLimit(`forum:${u.id}`, 20, 3600000);
+  return { id: Number(q('INSERT INTO topics (user_id, title, body) VALUES (?,?,?)').run(u.id, title, body).lastInsertRowid) };
+});
+route('POST', '/api/forum/(\\d+)/posts', async (ctx, id) => {
+  const u = needVerified(ctx), t = q('SELECT id FROM topics WHERE id=?').get(Number(id)) || bad('That topic was not found.', 404);
+  const body = str((await readJson(ctx.req)).body, 6000); if (body.length < 2) bad('Write a reply first.');
+  rateLimit(`forum:${u.id}`, 20, 3600000);
+  q('INSERT INTO posts (topic_id, user_id, body) VALUES (?,?,?)').run(t.id, u.id, body);
+  q("UPDATE topics SET reply_count=reply_count+1, last_at=datetime('now') WHERE id=?").run(t.id);
+  const top = q('SELECT user_id, title FROM topics WHERE id=?').get(t.id);
+  if (top.user_id !== u.id) q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(top.user_id, 'forum', line(`${u.name} replied to your forum topic "${top.title}".`, 400));
+  return { ok: true };
+});
+route('DELETE', '/api/forum/(\\d+)', (ctx, id) => {
+  const u = needUser(ctx), t = q('SELECT * FROM topics WHERE id=?').get(Number(id)) || bad('That topic was not found.', 404);
+  if (t.user_id !== u.id && !isAdmin(u)) bad('You can only delete your own topics.', 403);
+  q('DELETE FROM topics WHERE id=?').run(t.id); return { ok: true };
+});
+route('DELETE', '/api/forum/posts/(\\d+)', (ctx, id) => {
+  const u = needUser(ctx), p = q('SELECT * FROM posts WHERE id=?').get(Number(id)) || bad('That reply was not found.', 404);
+  if (p.user_id !== u.id && !isAdmin(u)) bad('You can only delete your own replies.', 403);
+  q('DELETE FROM posts WHERE id=?').run(p.id); q('UPDATE topics SET reply_count=MAX(0, reply_count-1) WHERE id=?').run(p.topic_id); return { ok: true };
+});
+route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx); q('UPDATE topics SET pinned=? WHERE id=?').run((await readJson(ctx.req)).pinned ? 1 : 0, Number(id)); return { ok: true }; });
+route('GET', '/api/news', () => ({ news: q('SELECT * FROM news ORDER BY id DESC LIMIT 100').all() }));
+route('POST', '/api/admin/news', async (ctx) => {
+  needAdmin(ctx); const b = await readJson(ctx.req), title = line(b.title, 160), body = str(b.body, 8000);
+  let url = line(b.url, 300); if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
+  if (title.length < 4 || body.length < 10) bad('Enter a headline and the text of the item.');
+  if (url && !/^https?:\/\//i.test(url)) bad('The link should start with https://');
+  q('INSERT INTO news (title, body, url) VALUES (?,?,?)').run(title, body, url); return { ok: true };
+});
+route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
+
+// --- 1031 exchange tracker
+route('GET', '/api/exchanges', (ctx) => ({ exchanges: q('SELECT * FROM exchanges WHERE user_id=? ORDER BY sale_date DESC').all(needUser(ctx).id) }));
+route('POST', '/api/exchanges', async (ctx) => {
+  const u = needUser(ctx), b = await readJson(ctx.req), d = str(b.sale_date, 10);
+  const when = new Date(`${d}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(when.getTime()) || when.toISOString().slice(0, 10) !== d || when.getTime() > Date.now() + 86400000 || when.getUTCFullYear() < 2000) bad('Enter the closing date of the property you sold. It cannot be in the future.');
+  if (q('SELECT COUNT(*) c FROM exchanges WHERE user_id=?').get(u.id).c >= 50) bad('You can track up to 50 exchanges.');
+  q('INSERT INTO exchanges (user_id, sale_date, sale_price, notes) VALUES (?,?,?,?)').run(u.id, d, num(b.sale_price), str(b.notes, 300));
+  return { ok: true };
+});
+route('DELETE', '/api/exchanges/(\\d+)', (ctx, id) => { q('DELETE FROM exchanges WHERE id=? AND user_id=?').run(Number(id), needUser(ctx).id); return { ok: true }; });
+
+function verifyStripe(raw, header, secret, now = Date.now()) {
+  const pairs = String(header || '').split(',').map((p) => p.trim().split('=')), t = (pairs.find((p) => p[0] === 't') || [])[1];
+  if (!t || Math.abs(now / 1000 - Number(t)) > 300) return false;
+  const a = Buffer.from(crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex'));
+  return pairs.filter((p) => p[0] === 'v1').some((p) => { const b = Buffer.from(String(p[1] || '')); return a.length === b.length && crypto.timingSafeEqual(a, b); });
+}
+route('POST', '/api/billing/webhook', async (ctx) => {
+  if (!CFG.stripeWebhookSecret) bad('Billing webhook is not configured.', 503);
+  const raw = (await readBody(ctx.req, 1024 * 1024)).toString('utf8');
+  if (!verifyStripe(raw, ctx.req.headers['stripe-signature'], CFG.stripeWebhookSecret)) bad('Bad signature.', 400);
+  let ev; try { ev = JSON.parse(raw); } catch { bad('Bad event.'); }
+  const obj = (ev && ev.data && ev.data.object) || {};
+  if (ev.type === 'checkout.session.completed' && obj.client_reference_id) {
+    q("UPDATE users SET plan='pro', stripe_customer=? WHERE id=?").run(String(obj.customer || ''), Number(obj.client_reference_id));
+  } else if (ev.type === 'customer.subscription.updated' && obj.customer) {
+    q('UPDATE users SET plan=? WHERE stripe_customer=?').run(['active', 'trialing'].includes(obj.status) ? 'pro' : 'free', String(obj.customer));
+  } else if (ev.type === 'customer.subscription.deleted' && obj.customer) {
+    q("UPDATE users SET plan='free' WHERE stripe_customer=?").run(String(obj.customer));
+  }
+  return { received: true };
+});
+
+// ---------------------------------------------------------------- server
+const STATIC = path.join(__dirname, 'public');
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
+const SECURITY = {
+  'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
+  ...(CFG.prod ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+};
+// Plain HTML for search engines and link previews. The browser app replaces it once it loads.
+const h = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const PUBLIC_LIVE = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
+const usd = (n) => (n == null ? '' : `$${Number(n).toLocaleString('en-US')}`);
+function dealList(rows) {
+  return rows.length ? `<ul>${rows.map((l) => `<li><a href="/deals/${l.id}">${h(l.title)}</a>, ${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}.</li>`).join('')}</ul>` : '<p>No deals are listed here yet.</p>';
+}
+function prerender(pathname) {
+  let m;
+  if (pathname === '/' || pathname === '/deals') {
+    return { title: `${CFG.siteName}: off-market real estate deals`, desc: CFG.tagline,
+      html: `<h1>${pathname === '/' ? 'Deals that never reach the open market.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
+  }
+  if (pathname === '/markets') {
+    const rows = q(`SELECT state, COUNT(*) c FROM listings WHERE ${PUBLIC_LIVE} GROUP BY state ORDER BY state`).all();
+    return { title: `Off-market real estate deals by state | ${CFG.siteName}`, desc: 'Off-market commercial and multifamily deals by state.',
+      html: `<h1>Markets</h1><ul>${rows.map((r) => `<li><a href="/markets/${r.state}">${r.state}</a>: ${r.c} ${r.c === 1 ? 'deal' : 'deals'}</li>`).join('')}</ul>` };
+  }
+  if ((m = pathname.match(/^\/markets\/([A-Za-z]{2})$/)) && STATES.includes(m[1].toUpperCase())) {
+    const st = m[1].toUpperCase();
+    return { title: `Off-market real estate deals in ${st} | ${CFG.siteName}`, desc: `Off-market commercial and multifamily deals in ${st}.`,
+      html: `<h1>Off-market deals in ${st}</h1>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND state=? ORDER BY published_at DESC LIMIT 50`).all(st))}` };
+  }
+  if ((m = pathname.match(/^\/deals\/(\d+)$/))) {
+    const l = q(`SELECT * FROM listings WHERE id=? AND ${PUBLIC_LIVE}`).get(Number(m[1]));
+    if (!l) return null;
+    return { title: `${l.title}, ${l.city}, ${l.state} | ${CFG.siteName}`, desc: String(l.summary).slice(0, 155),
+      html: `<h1>${h(l.title)}</h1><p>${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. Asking ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}${l.units ? `, ${l.units} units` : ''}${l.sqft ? `, ${Number(l.sqft).toLocaleString('en-US')} square feet` : ''}.</p><p>${h(l.summary)}</p><p>The address, documents and seller are available after signing a confidentiality agreement.</p>` };
+  }
+  return null;
+}
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|underwrite|forum|forum\/\d+|news)$/;
+function serveStatic(req, res, pathname) {
+  let file = path.normalize(path.join(STATIC, pathname)), status = 200;
+  if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
+  if (!file.startsWith(STATIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    if (path.extname(pathname)) { res.writeHead(404, { ...SECURITY, 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
+    file = path.join(STATIC, 'index.html');
+    const deal = pathname.match(/^\/deals\/(\d+)$/);
+    // Unknown pages, and deals that are not public, answer 404 so search engines drop them; the app still loads for signed-in members.
+    if (!APP_ROUTES.test(pathname) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
+  }
+  const ext = path.extname(file);
+  let body = fs.readFileSync(file);
+  if (ext === '.html') {
+    const site = CFG.siteName.replace(/[<>&"]/g, ''), tag = CFG.tagline.replace(/[<>&"]/g, '');
+    let page = body.toString('utf8').replaceAll('<span>{{SITE_NAME}}</span>', () => `<span>${site}</span>`).replaceAll('{{SITE_NAME}} home', () => `${site} home`), pre = null;
+    try { pre = prerender(pathname); } catch (e) { console.error(e); }
+    if (pre) {
+      // Function replacers insert the text literally; a string replacement would treat "$" patterns in listing text as instructions.
+      page = page.replace('<title>{{SITE_NAME}}</title>', () => `<title>${h(pre.title)}</title>`).replace('content="{{TAGLINE}}"', () => `content="${h(pre.desc)}"`)
+        .replace('<main id="main" class="wrap" tabindex="-1"></main>', () => `<main id="main" class="wrap" tabindex="-1">${pre.html}</main>`);
+    }
+    body = Buffer.from(page.replace('<title>{{SITE_NAME}}</title>', () => `<title>${site}</title>`).replace('content="{{TAGLINE}}"', () => `content="${tag}"`));
+  }
+  res.writeHead(status, { ...SECURITY, 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300' });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+const server = http.createServer(async (req, res) => {
+  let url;
+  try { url = new URL(req.url, 'http://x'); }
+  catch { res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end('{"error":"Bad request."}'); }
+  const isApi = url.pathname.startsWith('/api/') || url.pathname.startsWith('/files/');
+  try {
+    if (!isApi) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') bad('Not found.', 404);
+      if (url.pathname === '/feed.xml') {
+        const rows = q("SELECT * FROM listings WHERE status='live' AND deleted_at IS NULL AND (public_at IS NULL OR public_at <= datetime('now')) ORDER BY COALESCE(public_at, published_at) DESC LIMIT 40").all();
+        const item = (l) => `<item><title>${h(`${l.title}, ${l.city}, ${l.state}`)}</title><link>${CFG.baseUrl}/deals/${l.id}</link><guid isPermaLink="true">${CFG.baseUrl}/deals/${l.id}</guid><pubDate>${new Date(`${(l.public_at || l.published_at || l.created_at).replace(' ', 'T')}Z`).toUTCString()}</pubDate><description>${h(`${l.asset_type}. Asking $${Number(l.price || 0).toLocaleString('en-US')}${l.units ? `, ${l.units} units` : ''}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}. ${l.summary}`)}</description></item>`;
+        res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/rss+xml; charset=utf-8', 'Cache-Control': 'public, max-age=600' });
+        return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${h(CFG.siteName)}: new off-market deals</title><link>${CFG.baseUrl}/deals</link><description>${h(CFG.tagline)}</description>\n${rows.map(item).join('\n')}\n</channel></rss>\n`);
+      }
+      if (url.pathname === '/manifest.webmanifest') {
+        res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'public, max-age=3600' });
+        return res.end(JSON.stringify({ name: CFG.siteName, short_name: CFG.siteName, description: CFG.tagline, start_url: '/deals', display: 'standalone', background_color: '#ffffff', theme_color: '#ffffff',
+          icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }, { src: '/icon-512.png', sizes: '512x512', type: 'image/png' }, { src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml' }] }));
+      }
+      if (url.pathname === '/sitemap.xml') {
+        const live = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
+        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/pricing', ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
+        res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/xml; charset=utf-8' });
+        return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((p) => `<url><loc>${CFG.baseUrl}${p}</loc></url>`).join('\n')}\n</urlset>\n`);
+      }
+      let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { bad('Not found.', 404); }
+      return serveStatic(req, res, pathname);
+    }
+    if (!['GET', 'HEAD'].includes(req.method) && url.pathname !== '/api/billing/webhook' && req.headers.origin) {
+      let host = ''; try { host = new URL(req.headers.origin).host; } catch { /* ignore */ }
+      let site = ''; try { site = new URL(CFG.baseUrl).host; } catch { /* ignore */ }
+      if (host !== req.headers.host && host !== site) bad('Request blocked.', 403);
+    }
+    const ctx = { req, res, url, ip: clientIp(req), user: currentUser(req) };
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = url.pathname.match(r.re); if (!m) continue;
+      const out = await r.handler(ctx, ...m.slice(1));
+      if (out !== undefined && !res.writableEnded) {
+        res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(out));
+      }
+      return;
+    }
+    bad('Not found.', 404);
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status === 500) console.error(e);
+    if (!res.headersSent) res.writeHead(status, { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: status === 500 ? 'Something went wrong on our side. Try again.' : e.message, ...(e.extra || {}) }));
+  }
+});
+
+function backfill() {
+  for (const u of q("SELECT id FROM users WHERE ref_code IS NULL OR ref_code=''").all()) q('UPDATE users SET ref_code=? WHERE id=?').run(crypto.randomBytes(4).toString('hex'), u.id);
+}
+function ensureAdmin() {
+  if (q("SELECT 1 FROM users WHERE role='admin'").get()) return;
+  const email = env('ADMIN_EMAIL'); let pw = env('ADMIN_PASSWORD'), generated = false;
+  if (!email) { console.warn('No admin account exists. Set ADMIN_EMAIL and ADMIN_PASSWORD and restart.'); return; }
+  if (pw.length < 10) { pw = crypto.randomBytes(12).toString('base64url'); generated = true; }
+  const existing = q('SELECT id, email_verified FROM users WHERE email=?').get(email);
+  if (existing && !existing.email_verified) { console.warn(`An unconfirmed account already uses ${email}; it was not made an admin. Confirm that email or choose another ADMIN_EMAIL.`); return; }
+  if (existing) q("UPDATE users SET role='admin', pass_hash=? WHERE id=?").run(hashPassword(pw), existing.id);
+  else q("INSERT INTO users (email, pass_hash, name, role, plan, email_verified, ref_code) VALUES (?,?,?,'admin','pro',1,?)").run(email, hashPassword(pw), 'Admin', crypto.randomBytes(4).toString('hex'));
+  if (generated) fs.writeFileSync(path.join(CFG.dataDir, 'admin-password.txt'), `${pw}\n`, { mode: 0o600 });
+  console.log(`Admin account ready: ${email}${generated ? ` (a password was generated and saved in ${path.join(CFG.dataDir, 'admin-password.txt')}; sign in, change it, then delete that file)` : ''}`);
+}
+
+if (require.main === module) {
+  backfill(); ensureAdmin();
+  const hourly = () => {
+    q("DELETE FROM sessions WHERE expires_at < datetime('now')").run(); q("DELETE FROM tokens WHERE expires_at < datetime('now')").run();
+    q("DELETE FROM nyc_cache WHERE fetched_at < datetime('now','-30 days')").run(); q("DELETE FROM nyc_views WHERE day < date('now','-2 days')").run();
+    try { expireListings(); } catch (e) { console.error(e); }
+    sendDigests().catch((e) => console.error(e));
+    checkFeeds().catch((e) => console.error(e));
+    if (rankingsDue()) refreshRankings();
+  };
+  hourly(); setInterval(hourly, 3600000).unref();
+  process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
+  process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
+  process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
+  server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
+}
+module.exports = { refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
