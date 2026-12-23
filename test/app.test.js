@@ -7,10 +7,12 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'om-test-'));
 const MOCK_PORT = 39000 + Math.floor(Math.random() * 900);
 Object.assign(process.env, { DATA_DIR: DIR, PORT: '0', NODE_ENV: 'test', TRUST_PROXY: '1', REQUIRE_VERIFIED_EMAIL: '0', BASE_URL: 'http://localhost', STRIPE_WEBHOOK_SECRET: 'whsec_test',
-  EARLY_ACCESS_HOURS: '24', FREE_BUY_BOXES: '3', NYC_FREE_REPORTS: '1', NYC_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYS_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYC_RETRY_MS: '5', NYC_GEO_BASE: `http://localhost:${MOCK_PORT}/geo`, RESEND_API_KEY: '', STRIPE_SECRET_KEY: '' });
+  EARLY_ACCESS_HOURS: '24', FREE_BUY_BOXES: '3', NYC_FREE_REPORTS: '1', NYC_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYS_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYC_RETRY_MS: '5', NYC_GEO_BASE: `http://localhost:${MOCK_PORT}/geo`, RESEND_API_KEY: '', STRIPE_SECRET_KEY: '',
+  WHATSAPP_NUMBER: '+1 (212) 555-0100', WHATSAPP_PHONE_ID: 'PH1', WHATSAPP_TOKEN: 'wa-token', WHATSAPP_APP_SECRET: 'wa-secret', WHATSAPP_VERIFY_TOKEN: 'wa-verify', WHATSAPP_DEAL_TEMPLATE: 'new_deal', WHATSAPP_API_BASE: `http://localhost:${MOCK_PORT}` });
 const app = require('../server');
 const q = (s) => app.db.prepare(s);
 let BASE, mock, ipn = 0;
+const WA = [], AI = [];
 
 function client() {
   let cookie = '';
@@ -34,18 +36,32 @@ let admin, seller, buyer, other, dealId, docId;
 before(async () => {
   mock = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x'), j = (o) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+    if (req.method === 'POST') {
+      let body = ''; req.on('data', (c) => { body += c; }); req.on('end', () => {
+        const b = JSON.parse(body || '{}');
+        if (u.pathname === '/v26.0/PH1/messages') { WA.push(b); return j({ messages: [{ id: 'out' }] }); }
+        if (u.pathname === '/v1/messages') {
+          AI.push(b); const last = b.messages[b.messages.length - 1];
+          if (Array.isArray(last.content)) return j({ stop_reason: 'end_turn', content: [{ type: 'text', text: `Tool said: ${last.content[0].content}` }] });
+          if (/call/i.test(last.content)) return j({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't1', name: 'request_meeting', input: { deal_id: Number(last.content.match(/deal (\d+)/)[1]), kind: 'call', times: 'Tuesday 2pm' } }] });
+          return j({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't2', name: 'list_deals', input: {} }] });
+        }
+        j({});
+      }); return;
+    }
     if (u.pathname === '/geo/search') return j({ features: [{ properties: { label: '1 TEST PLACE, Brooklyn, NY, USA', borough: 'Brooklyn', postalcode: '11201', addendum: { pad: { bbl: '3000010001', bin: '3000001' } } } }] });
     const ds = u.pathname.split('/').pop().replace('.json', '');
-    if (ds === '64uk-42ks') return j([{ bbl: '3000010001', zipcode: '11201', bldgclass: 'C4', address: '1 TEST PLACE', ownername: 'TEST PLACE LLC', lotarea: '4000', bldgarea: '10000', builtfar: '2.5', residfar: '6', commfar: '2', facilfar: '6.5', zonedist1: 'R8', unused: '14000', borough: 'BK' }]);
-    if (ds === '8h5j-fqxa') return j([{ document_id: 'D1' }, { document_id: 'M1' }]);
+    if (ds === '64uk-42ks') return j([{ bbl: '3000010001', zipcode: '11201', bldgclass: 'C4', address: '1 TEST PLACE', ownername: 'TEST PLACE LLC', latitude: '40.6931', longitude: '-73.9897', lotarea: '4000', bldgarea: '10000', builtfar: '2.5', residfar: '6', commfar: '2', facilfar: '6.5', zonedist1: 'R8', unused: '14000', borough: 'BK' }]);
+    if (ds === '8h5j-fqxa') return j([{ document_id: 'D1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }, { document_id: 'M1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }]);
     if (ds === 'bnx9-e6tj') return j([{ document_id: 'D1', doc_type: 'DEED', document_date: '2015-06-01T00:00:00.000', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '7000000' }, { document_id: 'M1', doc_type: 'MTGE', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '4500000' }]);
-    if (ds === '636b-3b5g') return j([{ document_id: 'D1', party_type: '1', name: 'SELLER CO' }, { document_id: 'D1', party_type: '2', name: 'TEST PLACE LLC' }]);
+    if (ds === '636b-3b5g') return j([{ document_id: 'D1', party_type: '1', name: 'SELLER CO' }, { document_id: 'D1', party_type: '2', name: 'TEST PLACE LLC' }, { document_id: 'M1', party_type: '2', name: 'BIG BANK NA' }]);
     if (ds === 'n9v6-gdp6') return j([{ dos_id: '77', current_entity_name: 'TEST PLACE LLC', initial_dos_filing_date: '2014-02-03T00:00:00.000', county: 'Kings', jurisdiction: 'New York', entity_type: 'DOMESTIC LIMITED LIABILITY COMPANY', dos_process_name: 'TEST PLACE LLC', dos_process_address_1: '10 MAIN ST', dos_process_city: 'BROOKLYN', dos_process_state: 'NY', dos_process_zip: '11201' }]);
     if (ds === '59kj-x8nc') return j([{ casetype: 'Tenant Action', caseopendate: '2026-05-01T00:00:00.000', casestatus: 'OPEN', casejudgement: 'NO', respondent: 'TEST PLACE LLC' }]);
     if (ds === 'wvxf-dwi5') return j([{ class: 'C', inspectiondate: '2026-03-02T00:00:00.000', violationstatus: 'Open', currentstatus: 'NOV SENT', apartment: '2A', novdescription: 'REPAIR   THE  BROKEN  WINDOW' }, { class: 'A', inspectiondate: '2020-01-05T00:00:00.000', violationstatus: 'Close', currentstatus: 'VIOLATION CLOSED', novdescription: 'PAINT' }]);
     if (ds === 'tesw-yqqr') return j([{ registrationid: '4411', lastregistrationdate: '2026-08-01T00:00:00.000', registrationenddate: '2027-09-01T00:00:00.000' }]);
     if (ds === 'feu5-w2e2') return j([{ type: 'CorporateOwner', corporationname: 'TEST PLACE LLC', businesshousenumber: '10', businessstreetname: 'MAIN ST', businesscity: 'BROOKLYN', businessstate: 'NY', businesszip: '11201' }, { type: 'Agent', firstname: 'ALEX', lastname: 'AGENT' }]);
     if (ds === 'usep-8jbt') return j([{ address: '9 NEAR ST', block: '9', lot: '9', sale_price: '5000000', gross_square_feet: '10000', total_units: '10', sale_date: '2026-10-01T00:00:00.000', building_class_at_time_of: 'C4' }, { address: '1 UNIT SALE', block: '8', lot: '8', sale_price: '900000', gross_square_feet: null, building_class_at_time_of: 'C6', sale_date: '2026-10-02T00:00:00.000' }, { address: '1 TEST PLACE', block: '1', lot: '1', sale_price: '7000000', gross_square_feet: '10000', building_class_at_time_of: 'C4', sale_date: '2026-09-02T00:00:00.000' }]);
+    if (ds === '9rz4-mjek' && u.searchParams.get('$limit') === '3000') return j([{ borough: '3', block: '1', lot: '1', month: '2026-05-01T00:00:00.000', cycle: '90 Day Notice', water_debt_only: 'NO' }]);
     return j([]);
   }).listen(MOCK_PORT);
   app.backfill();
@@ -307,4 +323,118 @@ test('new feeds, QR code, deal feed, app manifest, health and analyst', async ()
   assert.equal((await c.get('/api/saved-properties')).data.saved[0].owner, 'TEST PLACE LLC');
   await c.del('/api/saved-properties/3000010001'); assert.equal((await c.get('/api/saved-properties')).data.saved.length, 0);
   assert.equal((await admin.post('/api/listings/1/analyst', { question: 'What is the price per unit?' })).status, 503, 'the analyst is off without a key');
+});
+
+test('new-deal emails: everything to members with no buy box, only matches to members with one, once, and can be turned off', async () => {
+  const s2 = await member('seller2@example.com', 'Sal Seller', 'seller'), m1 = await member('m1@example.com', 'Mia Member'), m2 = await member('m2@example.com', 'Max Member'), m3 = await member('m3@example.com', 'Moe Matched');
+  await m3.post('/api/criteria', { name: 'Queens retail', asset_types: ['Retail'], states: ['NY'], alerts: true });
+  const m4 = await member('m4@example.com', 'Nia NoFit'); await m4.post('/api/criteria', { name: 'Texas offices', asset_types: ['Office'], states: ['TX'], alerts: true });
+  const id = (await s2.post('/api/listings', { ...DEAL, title: 'Corner retail in Queens', asset_type: 'Retail', city: 'Queens' })).data.listing.id;
+  await s2.post(`/api/listings/${id}/status`, { status: 'pending', accept_listing_terms: true });
+  assert.equal((await admin.post(`/api/admin/listings/${id}/review`, { action: 'approve' })).status, 200);
+  assert.equal(q('SELECT broadcast_at b FROM listings WHERE id=?').get(id).b, null, 'nothing goes out during early access');
+  assert.equal((await m2.patch('/api/me', { name: 'Max Member', deal_emails: false })).data.user.deal_emails, false);
+  q("UPDATE listings SET public_at=datetime('now','-1 minute') WHERE id=?").run(id);
+  const out = app.broadcastDeals();
+  assert.equal(out.deals, 1); assert.ok(out.emails.includes('m1@example.com'));
+  for (const e of ['m2@example.com', 'm3@example.com', 'm4@example.com', 'seller2@example.com']) assert.ok(!out.emails.includes(e), `${e} is skipped`);
+  assert.equal(app.broadcastDeals().deals, 0, 'a deal is announced once');
+  const u = q("SELECT id, unsub_key k FROM users WHERE email='m1@example.com'").get(); assert.equal(u.k.length, 32);
+  assert.equal((await fetch(`${BASE}/api/unsubscribe?u=${u.id}&k=${'0'.repeat(32)}`)).status, 400);
+  assert.equal((await fetch(`${BASE}/api/unsubscribe?u=${u.id}&k=${u.k}`, { method: 'POST' })).status, 200);
+  assert.equal((await m1.get('/api/me')).data.user.deal_emails, false);
+  assert.equal((await fetch(`${BASE}/unsubscribe?u=${u.id}&k=${u.k}`)).status, 200);
+  assert.equal((await m1.patch('/api/me', { name: 'Mia Member', deal_emails: true })).data.user.deal_emails, true);
+});
+
+test('WhatsApp: connect by code, new deals, assistant with tools, stop and hand-off', async () => {
+  const sign = (raw) => `sha256=${crypto.createHmac('sha256', 'wa-secret').update(raw).digest('hex')}`;
+  let n = 0;
+  const inbound = async (from, text, type = 'text') => {
+    const raw = JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ from, id: `wamid.${++n}`, type, ...(type === 'text' ? { text: { body: text } } : {}) }] } }] }] });
+    const before = WA.length, r = await fetch(`${BASE}/api/whatsapp/webhook`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sign(raw) }, body: raw });
+    assert.equal(r.status, 200);
+    for (let i = 0; i < 80 && WA.length === before; i++) await new Promise((res) => setTimeout(res, 25));
+    return WA[WA.length - 1];
+  };
+  assert.equal(await (await fetch(`${BASE}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wa-verify&hub.challenge=abc123`)).text(), 'abc123');
+  assert.equal((await fetch(`${BASE}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=x`)).status, 404);
+  assert.equal((await fetch(`${BASE}/api/whatsapp/webhook`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=bad' }, body: '{}' })).status, 400, 'unsigned events are refused');
+  const s3 = await member('seller3@example.com', 'Sid Seller', 'seller'), w = await member('wa@example.com', 'Wren Walker');
+  assert.match((await inbound('15550001111', 'hello')).text.body, /not connected/);
+  const c = (await w.post('/api/me/whatsapp/code')).data; assert.match(c.link, /^https:\/\/wa\.me\/12125550100\?text=JOIN%20\d{6}$/);
+  assert.match((await inbound('15550001111', 'JOIN 000000')).text.body, /not valid/);
+  assert.match((await inbound('15550001111', `join ${c.code}`)).text.body, /You're connected, Wren/);
+  let me = (await w.get('/api/me')).data.user; assert.equal(me.whatsapp_deals, true); assert.equal(me.whatsapp_ending, '1111');
+  const id = (await s3.post('/api/listings', { ...DEAL, title: 'Warehouse by the port', asset_type: 'Industrial', city: 'Newark', state: 'NJ' })).data.listing.id;
+  await s3.post(`/api/listings/${id}/status`, { status: 'pending', accept_listing_terms: true }); await admin.post(`/api/admin/listings/${id}/review`, { action: 'approve' });
+  q("UPDATE listings SET public_at=datetime('now','-1 minute') WHERE id=?").run(id);
+  let mark = WA.length; assert.ok(app.broadcastDeals().whatsapp >= 1);
+  for (let i = 0; i < 80 && WA.length === mark; i++) await new Promise((res) => setTimeout(res, 25));
+  let m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'text', 'inside the 24-hour window a plain message is sent'); assert.match(m.text.body, /Warehouse by the port/); assert.ok(!/1 Test Place/.test(m.text.body), 'no address');
+  q("UPDATE users SET wa_last_in=datetime('now','-2 days') WHERE id=?").run(w.id); q('UPDATE listings SET broadcast_at=NULL WHERE id=?').run(id);
+  mark = WA.length; app.broadcastDeals(); for (let i = 0; i < 80 && WA.length === mark; i++) await new Promise((res) => setTimeout(res, 25));
+  m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'template'); assert.equal(m.template.name, 'new_deal'); assert.equal(m.template.components[0].parameters.length, 3);
+  assert.match((await inbound('15550001111', 'what is new?')).text.body, /passed your message/, 'without an AI key a person is told');
+  process.env.ANTHROPIC_API_KEY = 'test-key'; process.env.ANTHROPIC_BASE = `http://localhost:${MOCK_PORT}`;
+  const listed = (await inbound('15550001111', 'show me deals')).text.body; assert.match(listed, /Warehouse by the port/); assert.ok(!/1 Test Place|sam@example\.com|555-0100/.test(listed), 'the assistant is never given the address or the seller');
+  assert.match(AI[AI.length - 1].system, /automated assistant/);
+  assert.match((await inbound('15550001111', `set up a call on deal ${id}`)).text.body, /has not signed/);
+  await w.post(`/api/listings/${id}/nda`, { signed_name: 'Wren Walker', agree: true });
+  assert.match((await inbound('15550001111', `set up a call on deal ${id}`)).text.body, /"ok":true/);
+  assert.match(q('SELECT body FROM messages WHERE listing_id=? AND buyer_id=? ORDER BY id DESC').get(id, w.id).body, /Request for a call[\s\S]*Tuesday 2pm/, 'the seller sees the request in the deal room');
+  assert.match((await inbound('15550001111', '', 'image')).text.body, /only read text/);
+  assert.match((await inbound('15550001111', 'TEAM')).text.body, /passed this to/);
+  const adm = (await admin.get('/api/admin/whatsapp')).data; assert.equal(adm.on, true); assert.ok(adm.requests.some((r) => r.kind === 'team')); assert.ok(adm.requests.some((r) => r.kind === 'call'));
+  assert.equal((await w.get('/api/admin/whatsapp')).status, 403);
+  assert.match((await inbound('15550001111', 'Stop')).text.body, /will not send you deals/);
+  assert.equal((await w.get('/api/me')).data.user.whatsapp_deals, false);
+  q('UPDATE listings SET broadcast_at=NULL WHERE id=?').run(id); assert.equal(app.broadcastDeals().whatsapp, 0, 'nothing is sent after STOP');
+  assert.equal((await w.del('/api/me/whatsapp')).data.user.whatsapp, false);
+  delete process.env.ANTHROPIC_API_KEY; delete process.env.ANTHROPIC_BASE;
+});
+
+test('sales news is written from recorded deeds, names companies only, and has its own pages', async () => {
+  assert.equal(await app.refreshSalesNews(), 1, 'one deed, one article; the mortgage is ignored');
+  assert.equal(await app.refreshSalesNews(), 0, 'the same deed is not written up twice');
+  const n = (await (await fetch(`${BASE}/api/news`)).json()).news.find((x) => x.kind === 'sale');
+  assert.equal(n.title, '1 Test Place walk-up apartment building in Brooklyn sells for $7M'); assert.equal(n.bbl, '3000010001');
+  assert.match(n.body, /^Test Place LLC bought 1 Test Place in Brooklyn from Seller Co for \$7,000,000, according to a deed recorded/);
+  const page = await fetch(`${BASE}/news/${n.id}`); assert.equal(page.status, 200); assert.match(await page.text(), /<h1>1 Test Place walk-up apartment building in Brooklyn sells for \$7M<\/h1>/);
+  assert.equal((await fetch(`${BASE}/news/99999`)).status, 404); assert.equal((await fetch(`${BASE}/data`)).status, 200);
+  assert.match(await (await fetch(`${BASE}/sitemap.xml`)).text(), new RegExp(`/news/${n.id}<`));
+  const a = app.saleArticle({ address: '950 LEGGETT AVENUE', borough: 'Bronx', price: 2500000, recorded: '2026-12-18', buyers: ['SMITH, JOHN'], sellers: ['LEGGETT HOLDINGS LLC'], type: 'industrial building', units: 1, sqft: 12000, year: 1931, prior: { price: 1736000, year: 2025 } });
+  assert.equal(a.title, '950 Leggett Avenue industrial building in the Bronx sells for $2.5M, up 44% since 2025');
+  assert.match(a.body, /^A private buyer bought 950 Leggett Avenue in the Bronx from Leggett Holdings LLC/); assert.ok(!/SMITH|Smith/.test(a.body), 'a private person is not named');
+  assert.match(a.body, /as an industrial building with 1 unit, 12,000 square feet, built in 1931/);
+  assert.equal((await other.post('/api/admin/news/refresh')).status, 403);
+});
+
+test('borough pages, tax lien list, lender match, seller score, map points and watch alerts', async () => {
+  const r = (await admin.get('/api/nyc/property/3000010001?bin=3000001')).data.report;
+  assert.ok(r.motivation.score >= 25 && r.motivation.score <= 100, `score ${r.motivation.score}`); assert.equal(r.motivation.level, 'Moderate');
+  assert.ok(r.motivation.reasons.some((x) => /Last mortgage recorded/.test(x.text)) && r.motivation.reasons.every((x) => x.points > 0));
+  const d = (await admin.get('/api/nyc/distressed?borough=3')).data; assert.equal(d.month, '2026-05-01'); assert.equal(d.lots[0].address, '1 TEST PLACE'); assert.equal(d.lots[0].type, 'walk-up apartment building'); assert.equal(d.full, true);
+  assert.equal((await fetch(`${BASE}/api/nyc/distressed?borough=3`)).status, 401, 'members only');
+  const lm = (await admin.get('/api/nyc/lender-match?borough=3&group=multifamily&band=b')).data;
+  assert.ok(lm.lenders, JSON.stringify(lm)); assert.equal(lm.lenders.length, 1); assert.equal(lm.lenders[0].name, 'BIG BANK NA'); assert.equal(lm.lenders[0].loans, 1); assert.equal(lm.lenders[0].volume, 4500000); assert.equal(lm.lenders[0].examples[0].bbl, '3000010001');
+  assert.equal((await admin.get('/api/nyc/lender-match?borough=3&group=office&band=b')).data.lenders.length, 0, 'another kind of building does not match');
+  assert.equal((await admin.get('/api/nyc/lender-match?borough=3&group=nonsense&band=b')).status, 400);
+  const b = await (await fetch(`${BASE}/api/nyc/borough/brooklyn`)).json(); assert.equal(b.borough, 'Brooklyn');
+  assert.equal(b.sales.months.length, 2); assert.equal(b.sales.report.month, '2026-10'); assert.equal(b.sales.report.top[0].address, '9 NEAR ST'); assert.ok(!b.sales.recent.some((x) => x.address === '1 UNIT SALE'), 'unit sales are left out');
+  assert.ok(b.deals.every((x) => !('address' in x) && !('contact' in x)), 'borough pages show public deal facts only');
+  assert.equal((await fetch(`${BASE}/api/nyc/borough/nowhere`)).status, 404); assert.equal((await fetch(`${BASE}/nyc/brooklyn`)).status, 200); assert.equal((await fetch(`${BASE}/nyc/nowhere`)).status, 404);
+  const mp = (await admin.get('/api/nyc/map?layer=liens&borough=3')).data.points; assert.equal(mp.length, 1); assert.equal(mp[0].lat, 40.6931);
+  assert.equal((await admin.get('/api/nyc/map?layer=sales&borough=3')).data.points[0].bbl, '3000010001', 'the sale written up earlier is on the map');
+  assert.equal((await admin.get('/api/nyc/map?layer=lots&borough=3&south=40.69&west=-73.99&north=40.70&east=-73.98')).data.points.length, 1);
+  assert.equal((await admin.get('/api/nyc/map?layer=lots&borough=3&south=40&west=-75&north=41&east=-73')).status, 400, 'a whole-city view is refused');
+  const w = await member('watch@example.com', 'Wes Watcher');
+  await w.post('/api/saved-properties/3000010001', { bin: '3000001', address: '1 TEST PLACE', borough: 'Brooklyn', owner: 'TEST PLACE LLC' });
+  assert.equal(await app.checkWatches(), 0, 'the first check only records what is there');
+  assert.equal(await app.checkWatches(), 0, 'nothing is checked twice in a day');
+  const snap = JSON.parse(q('SELECT snapshot s FROM saved_props WHERE user_id=?').get(w.id).s); assert.equal(snap.deed, 'D1'); assert.equal(snap.loan, 'M1');
+  q("UPDATE saved_props SET snapshot=?, checked_at=datetime('now','-2 days') WHERE user_id=?").run(JSON.stringify({ ...snap, deed: 'D0', loan: 'M0' }), w.id);
+  assert.equal(await app.checkWatches(), 1);
+  const note = q("SELECT body FROM notifications WHERE user_id=? AND kind='watch'").get(w.id).body;
+  assert.match(note, /1 TEST PLACE: a new deed was recorded for \$7,000,000; a new mortgage was recorded for \$4,500,000 by BIG BANK NA\./);
 });
