@@ -1580,6 +1580,36 @@ function saleArticle(x) {
       'Figures are taken from city records as filed. A recorded price can reflect a transfer that was not an open-market sale.'].filter(Boolean).join('\n\n'),
   };
 }
+// Filing news is written from job applications filed with the Department of Buildings. Companies are named as filed; individuals are not.
+const sentence = (t) => { const s = t === t.toUpperCase() ? t.toLowerCase() : t; return s.replace(/(^|[.!?]\s+)([a-z])/g, (m, a, b) => a + b.toUpperCase()).replace(/[\s.]+$/, '') + (t.length >= 220 ? '…' : '.'); };
+function filingArticle(x) {
+  const addr = titleCase(x.address).replace(/\b(\d+) (Street|Avenue|Road|Drive|Place)\b/g, (m, d, w) => `${d}${['th', 'st', 'nd', 'rd'][(d % 100 > 10 && d % 100 < 14) || d % 10 > 3 ? 0 : d % 10]} ${w}`);
+  const boro = /bronx/i.test(x.borough) ? 'the Bronx' : titleCase(x.borough), owner = x.owner ? titleCase(x.owner) : 'The owner';
+  const when = new Date(`${x.filed}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const size = [x.stories ? `${x.stories}-story` : '', x.units ? `${x.units}-unit` : ''].filter(Boolean).join(', ');
+  const facts = [x.area ? `${x.area.toLocaleString('en-US')} square feet of construction floor area` : '', x.cost >= 100000 ? `an estimated cost of $${Math.round(x.cost).toLocaleString('en-US')}` : ''].filter(Boolean);
+  const title = x.kind === 'demolition' ? `Demolition plans filed for ${addr} in ${boro}` : x.kind === 'new' ? `Plans filed for ${size ? `${size} ` : ''}building at ${addr} in ${boro}` : `Plans filed to convert ${addr} in ${boro}${x.units ? ` to ${x.units} units` : ''}`;
+  const lead = x.kind === 'demolition' ? `${owner} filed plans to demolish the ${x.was_stories ? `${x.was_stories}-story ` : ''}building at ${addr} in ${boro}${x.was ? `, which has ${x.was} dwelling ${x.was === 1 ? 'unit' : 'units'}` : ''}`
+    : x.kind === 'new' ? `${owner} filed plans for a new ${size ? `${size} ` : ''}building at ${addr} in ${boro}`
+    : `${owner} filed plans to alter ${addr} in ${boro}${x.units !== x.was ? `, taking it from ${x.was} dwelling ${x.was === 1 ? 'unit' : 'units'} to ${x.units}` : ''}`;
+  return { title: line(title, 160), body: [`${lead}, according to an application filed with the New York City Department of Buildings on ${when}.`,
+    facts.length && x.kind !== 'demolition' ? `The filing lists ${facts.join(' and ')}.` : '',
+    x.description ? `The application describes the work as: "${sentence(x.description)}"` : '',
+    'A filing is an application, not an approval. Figures are taken from the application as filed and can change before a permit is issued.'].filter(Boolean).join('\n\n') };
+}
+let filingsBusy = false;
+async function refreshFilingsNews() {
+  if (filingsBusy || !CFG.nycData || !CFG.autoNews) return 0; filingsBusy = true; let added = 0;
+  try {
+    const done = new Set(q("SELECT ref FROM news WHERE kind='filing'").all().map((r) => r.ref));
+    for (const x of (await nyc.recentFilings({ skip: done })).reverse()) {
+      if (q('SELECT 1 FROM news WHERE ref=?').get(x.id)) continue;
+      const a = filingArticle(x);
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'filing', ?, ?)").run(a.title, a.body, 'https://a810-dobnow.nyc.gov/publish/Index.html#!/', x.id, x.bbl); added++;
+    }
+  } catch (e) { console.error('[filings news]', e.message); } finally { filingsBusy = false; }
+  return added;
+}
 let newsBusy = false;
 async function refreshSalesNews() {
   if (newsBusy || !CFG.nycData || !CFG.autoNews) return 0; newsBusy = true; let added = 0;
@@ -1596,7 +1626,7 @@ async function refreshSalesNews() {
   return added;
 }
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
-route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() }; });
+route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() + await refreshFilingsNews() }; });
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
 
 
@@ -1783,7 +1813,7 @@ if (require.main === module) {
     sendDigests().catch((e) => console.error(e));
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
-    if (salesNewsDue()) refreshSalesNews().then(() => refreshBoroughReports()).catch((e) => console.error(e));
+    if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
   };
   hourly(); setInterval(hourly, 3600000).unref();
@@ -1792,4 +1822,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };

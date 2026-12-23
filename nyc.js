@@ -5,7 +5,7 @@ const SODA = (process.env.NYC_SODA_BASE || 'https://data.cityofnewyork.us/resour
 const GEO = (process.env.NYC_GEO_BASE || 'https://geosearch.planninglabs.nyc/v2').replace(/\/$/, '');
 const TOKEN = process.env.NYC_APP_TOKEN || '';
 const NYS = (process.env.NYS_SODA_BASE || 'https://data.ny.gov/resource').replace(/\/$/, '');
-const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a' };
+const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd' };
 const BORO = { 1: 'Manhattan', 2: 'Bronx', 3: 'Brooklyn', 4: 'Queens', 5: 'Staten Island' };
 const BORO_CODE = { 1: 'MN', 2: 'BX', 3: 'BK', 4: 'QN', 5: 'SI' };
 
@@ -167,6 +167,27 @@ async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Se
   return picked.filter((p) => p.address && !p.house); // one- and two-family houses are not news
 }
 
+// Plans newly filed with the Department of Buildings: new buildings, full demolitions and conversions that change a building's use or size.
+// Only first filings count (the number ends -I1), and one- and two-family houses, garages and small jobs are left out.
+async function recentFilings({ days = 12, limit = 15, skip = new Set() } = {}) {
+  const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  const rows = await soda(DS.filings, { $select: 'job_filing_number,filing_status,filing_date,house_no,street_name,borough,bbl,job_type,initial_cost,total_construction_floor_area,building_type,existing_stories,existing_dwelling_units,proposed_no_of_stories,proposed_dwelling_units,owner_s_business_name,owner_type,job_description',
+    $where: `job_type in('New Building','Full Demolition','ALT-CO - New Building with Existing Elements to Remain','Alteration CO') AND filing_date > '${since}' AND job_filing_number like '%-I1'`, $order: 'filing_date DESC', $limit: '800' });
+  const out = [];
+  for (const r of rows) {
+    const id = tidy(r.job_filing_number), house = /^[123] family$/i.test(tidy(r.building_type)), units = n(r.proposed_dwelling_units) || 0, was = n(r.existing_dwelling_units) || 0, area = n(r.total_construction_floor_area) || 0, cost = n(r.initial_cost) || 0;
+    if (!id || skip.has(id) || house || /withdrawn/i.test(r.filing_status || '') || !tidy(r.house_no) || !tidy(r.street_name)) continue;
+    const kind = /demolition/i.test(r.job_type) ? 'demolition' : /new building/i.test(r.job_type) ? 'new' : 'conversion';
+    if (kind === 'new' && units < 4 && area < 10000) continue;
+    if (kind === 'demolition' && was < 3 && (n(r.existing_stories) || 0) < 3) continue;
+    if (kind === 'conversion' && Math.abs(units - was) < 4 && cost < 5000000) continue;
+    const co = tidy(r.owner_s_business_name), named = co.length > 3 && !/^(not applicable|n\/?a|none)$/i.test(co) && isEntity(co.toUpperCase()); // a company is named as filed; a person is not
+    const bblKey = validBbl(r.bbl) ? `${kind}:${r.bbl}` : ''; if (kind === 'demolition' && bblKey) { if (skip.has(bblKey)) continue; skip.add(bblKey); } // one demolition story per lot
+    out.push({ id, kind, borough: tidy(r.borough), address: tidy(`${r.house_no} ${r.street_name}`), bbl: validBbl(r.bbl) ? String(r.bbl) : '', filed: dobDate(r.filing_date), units, was, area: Math.round(area), cost, stories: n(r.proposed_no_of_stories), was_stories: n(r.existing_stories), owner: named ? co : '', description: tidy(r.job_description).slice(0, 220) });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
 async function property(bbl, bin) {
   const part = async (fn) => { try { return { ok: true, rows: await fn() }; } catch (e) { return { ok: false, error: e.message, rows: [] }; } };
   const hasBin = validBin(bin);
@@ -390,5 +411,5 @@ async function selfCheck(address = '350 Fifth Avenue, Manhattan') {
   await step('air rights screen', async () => `${(await airRights({ borough: '1', limit: 5 })).length} rows`);
   return out;
 }
-module.exports = { plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
