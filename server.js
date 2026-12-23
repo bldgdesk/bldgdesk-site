@@ -509,6 +509,23 @@ route('POST', '/api/auth/login', async (ctx) => {
   startSession(ctx.res, u.id);
   return { user: publicUser(u) };
 });
+// A member who has lost their authenticator proves the password, then turns two-step off from a link sent to the account's email.
+route('POST', '/api/auth/two-step-lost', async (ctx) => {
+  rateLimit(`lost:${ctx.ip}`, 5, 3600000);
+  const b = await readJson(ctx.req), email = line(b.email, 160).toLowerCase(); rateLimit(`lost-acct:${email}`, 3, 3600000);
+  const u = q('SELECT * FROM users WHERE email=? AND disabled=0').get(email);
+  const okPw = await checkPasswordAsync(String(b.password || ''), u && u.pass_hash);
+  if (!u || !okPw) bad('Enter your email and password first, then ask for the link.', 401);
+  if (u.totp_enabled) sendEmail(u.email, `${CFG.siteName}: turn off two-step sign-in`, `Someone who knows your password asked to turn off two-step sign-in because the authenticator app was lost.\n\nIf that was you, open this link within one hour:\n\n${CFG.baseUrl}/two-step-reset?token=${makeToken(u.id, 'totp', 1)}\n\nYou can then sign in with your password and set two-step up again under Dashboard, Account.\n\nIf it was not you, do not open the link, and change your password now.`);
+  return { ok: true };
+});
+route('POST', '/api/auth/two-step-reset', async (ctx) => {
+  rateLimit(`lostuse:${ctx.ip}`, 10, 3600000);
+  const uid = useToken((await readJson(ctx.req)).token, 'totp'); if (!uid) bad('That link is not valid or has expired. Ask for a new one from the sign-in page.');
+  q("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_step=0 WHERE id=?").run(uid);
+  q('DELETE FROM sessions WHERE user_id=?').run(uid);
+  return { ok: true };
+});
 route('POST', '/api/auth/logout', (ctx) => {
   const token = cookies(ctx.req).sid;
   if (token) q('DELETE FROM sessions WHERE token_hash=?').run(sha(token));
@@ -1081,6 +1098,11 @@ route('POST', '/api/admin/listings/(\\d+)/review', async (ctx, id) => {
     q("UPDATE listings SET status='rejected', review_note=? WHERE id=?").run(note, l.id);
     notify(l.owner_id, l.id, 'rejected', `Your deal "${l.title}" needs changes: ${note}`, true);
   } else if (b.action === 'feature') q('UPDATE listings SET featured=? WHERE id=?').run(b.featured ? 1 : 0, l.id);
+  else if (b.action === 'open') {
+    // Ends the early-access window for this deal: it shows to everyone at once and goes out to members with no buy box.
+    if (l.status !== 'live') bad('Only a live deal can be opened to everyone.');
+    q("UPDATE listings SET public_at=datetime('now') WHERE id=?").run(l.id); try { broadcastDeals(); } catch (e) { console.error(e); }
+  }
   else if (b.action === 'unpublish') {
     q("UPDATE listings SET status='withdrawn', review_note=? WHERE id=?").run(str(b.note, 600) || 'Taken down by the site.', l.id);
     notify(l.owner_id, l.id, 'rejected', `Your deal "${l.title}" was taken down. See the note on the deal.`, true);
@@ -1603,7 +1625,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
 function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
