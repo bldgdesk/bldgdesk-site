@@ -167,12 +167,12 @@ async function drainOutbox() {
   sending--; setTimeout(drainOutbox, 350).unref();
 }
 const canEmail = (u) => !!u && !u.disabled && (!CFG.requireVerified || !!u.email_verified);
-function notify(userId, listingId, kind, body, email) {
+function notify(userId, listingId, kind, body, email, path, more) {
   body = line(body, 400);
   q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,?,?,?)').run(userId, listingId, kind, body);
   if (email) {
     const u = q('SELECT email, disabled, email_verified FROM users WHERE id=?').get(userId);
-    if (canEmail(u)) sendEmail(u.email, `${CFG.siteName}: ${body}`, `${body}\n\n${CFG.baseUrl}${listingId ? `/deals/${listingId}` : '/dashboard'}\n\nManage your alerts: ${CFG.baseUrl}/dashboard?tab=boxes`);
+    if (canEmail(u)) sendEmail(u.email, `${CFG.siteName}: ${body}`, `${body}${more ? `\n\n${more}` : ''}\n\n${CFG.baseUrl}${path || (listingId ? `/deals/${listingId}` : kind === 'loan' || kind === 'lender' ? '/dashboard?tab=loans' : '/dashboard')}${kind === 'loan' || kind === 'lender' ? '' : `\n\nManage your alerts: ${CFG.baseUrl}/dashboard?tab=boxes`}`);
   }
 }
 
@@ -302,7 +302,7 @@ function fullView(l, user) {
   }
   if (a.contact) { const o = l.deal_type === 'broker' ? q('SELECT company, license_no FROM users WHERE id=?').get(l.owner_id) : null; t.contact = { name: l.contact_name, phone: l.contact_phone, email: l.contact_email, company: o ? o.company : '', license: o ? o.license_no : '' }; }
   t.coop = l.coop || '';
-  if (a.signed && !a.owner) t.my_offer = q('SELECT id, price, deposit, dd_days, closing_days, financing, status, counter_price, counter_note, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id DESC LIMIT 1').get(l.id, user.id) || null;
+  if (a.signed && !a.owner) t.my_offer = q('SELECT id, price, deposit, dd_days, closing_days, financing, status, by, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id DESC LIMIT 1').get(l.id, user.id) || null;
   t.viewer_is_admin = a.owner && !!user && user.id !== l.owner_id;
   if (l.status === 'live' && isEarly(l)) t.public_at = l.public_at;
   if (a.owner) {
@@ -983,7 +983,7 @@ route('POST', '/api/listings/(\\d+)/messages', async (ctx, id) => {
   if (raw.trim().length > 4000) bad('Messages can be up to 4,000 characters. Shorten it or send it in two parts.');
   rateLimit(`msg:${u.id}`, 60, 3600000);
   q('INSERT INTO messages (listing_id, buyer_id, sender_id, body) VALUES (?,?,?,?)').run(l.id, buyerId, u.id, body);
-  notify(a.owner ? buyerId : l.owner_id, l.id, 'message', `New message from ${u.name} about "${l.title}".`, true);
+  notify(a.owner ? buyerId : l.owner_id, l.id, 'message', `New message from ${u.name} about "${l.title}".`, true, `/deals/${l.id}${a.owner ? '' : `?buyer=${buyerId}`}#offer`);
   return { ok: true };
 });
 route('GET', '/api/threads', (ctx) => {
@@ -993,56 +993,81 @@ route('GET', '/api/threads', (ctx) => {
     WHERE l.deleted_at IS NULL AND (m.buyer_id=? OR l.owner_id=?) GROUP BY m.listing_id, m.buyer_id ORDER BY last_at DESC`).all(u.id, u.id) };
 });
 
-// --- offers
+// --- offers: one negotiation per buyer per deal. Every offer and counter is its own row with its full terms, so nothing is overwritten;
+// the newest row with status 'submitted' is the one on the table, and the side that did not send it can accept, counter or decline it.
+const termsLine = (o) => [usd(o.price), o.deposit != null ? `${usd(o.deposit)} deposit` : '', o.dd_days != null ? `${o.dd_days} days due diligence` : '', o.closing_days != null ? `${o.closing_days} days to close` : '', o.financing].filter(Boolean).join(', ');
+const listerWord = (l) => (l.deal_type === 'broker' ? 'listing broker' : 'seller');
+const roomPath = (l, buyerId, toLister) => `/deals/${l.id}${toLister ? `?buyer=${buyerId}` : ''}#offer`;
 route('POST', '/api/listings/(\\d+)/offers', async (ctx, id) => {
-  const u = needVerified(ctx), l = getListing(id), a = access(l, u), b = await readJson(ctx.req);
-  if (u.id === l.owner_id) bad('You cannot make an offer on your own deal.');
-  if (!a.signed) bad('Sign the confidentiality agreement before submitting an offer.', 403);
-  if (l.status !== 'live') bad('This deal is not taking offers right now.');
-  rateLimit(`offer:${u.id}`, 20, 3600000);
-  const price = num(b.price, { label: 'Offer price', field: 'price' }); if (!price) bad('Enter your offer price.', 400, { field: 'price' });
+  const u = needVerified(ctx), l = getListing(id), a = access(l, u), b = await readJson(ctx.req), lister = u.id === l.owner_id || (isAdmin(u) && !!b.buyer);
+  const buyerId = lister ? Number(b.buyer) || 0 : u.id;
+  if (lister) {
+    if (!buyerId) bad(u.id === l.owner_id ? 'You cannot make an offer on your own deal. To counter, open the buyer\'s offer.' : 'Choose the buyer you are countering.');
+    if (!q('SELECT 1 FROM offers WHERE listing_id=? AND buyer_id=?').get(l.id, buyerId)) bad('You can counter once this buyer has made an offer.');
+    if (!['live', 'under_contract'].includes(l.status)) bad('This deal is no longer active.');
+  } else {
+    if (!a.signed) bad('Sign the confidentiality agreement before submitting an offer.', 403);
+    if (l.status !== 'live') bad('This deal is not taking offers right now.');
+  }
+  if (q("SELECT 1 FROM offers WHERE listing_id=? AND buyer_id=? AND status='accepted'").get(l.id, buyerId)) bad('Terms are already agreed in this negotiation.');
+  rateLimit(`offer:${u.id}`, 30, 3600000);
+  const price = num(b.price, { label: 'Price', field: 'price' }); if (!price) bad('Enter the price.', 400, { field: 'price' });
   const deposit = num(b.deposit, { label: 'Deposit', field: 'deposit' });
   if (deposit != null && deposit > price) bad('The deposit is larger than the offer price. Check both figures.', 400, { field: 'deposit' });
-  if (l.price && (price < l.price * 0.25 || price > l.price * 2) && !b.confirm) bad(`That offer is far from the asking price of $${l.price.toLocaleString('en-US')}. Confirm it is what you mean.`, 409, { confirm: true });
-  // A new offer replaces the buyer's open one, so a deal never carries several live offers from the same buyer.
-  const replaced = q("UPDATE offers SET status='withdrawn' WHERE listing_id=? AND buyer_id=? AND status IN ('submitted','countered')").run(l.id, u.id).changes;
-  q('INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes) VALUES (?,?,?,?,?,?,?,?)')
-    .run(l.id, u.id, price, deposit, num(b.dd_days, { max: 365, label: 'Due diligence days', field: 'dd_days' }), num(b.closing_days, { max: 730, label: 'Days to close', field: 'closing_days' }), line(b.financing, 60), str(b.notes, 2000));
-  notify(l.owner_id, l.id, 'offer', `${u.name} ${replaced ? 'revised their offer to' : 'submitted an offer of'} $${price.toLocaleString('en-US')} on "${l.title}".`, true);
+  if (!lister && l.price && (price < l.price * 0.25 || price > l.price * 2) && !b.confirm) bad(`That offer is far from the asking price of ${usd(l.price)}. Confirm it is what you mean.`, 409, { confirm: true });
+  const o = { price, deposit, dd_days: num(b.dd_days, { max: 365, label: 'Due diligence days', field: 'dd_days' }), closing_days: num(b.closing_days, { max: 730, label: 'Days to close', field: 'closing_days' }), financing: line(b.financing, 60), notes: str(b.notes, 2000) };
+  const replaced = q("UPDATE offers SET status='superseded' WHERE listing_id=? AND buyer_id=? AND status='submitted'").run(l.id, buyerId).changes;
+  q('INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes, by) VALUES (?,?,?,?,?,?,?,?,?)').run(l.id, buyerId, o.price, o.deposit, o.dd_days, o.closing_days, o.financing, o.notes, lister ? 'seller' : 'buyer');
+  const more = `Terms: ${termsLine(o)}${o.notes ? `\nNote: ${o.notes}` : ''}\n\nAccept, counter or decline it in the deal room.`;
+  if (lister) notify(buyerId, l.id, 'offer', `The ${listerWord(l)} countered at ${usd(price)} on "${l.title}".`, true, roomPath(l, buyerId, false), more);
+  else notify(l.owner_id, l.id, 'offer', `${u.name}${u.company ? ` (${u.company})` : ''} ${replaced ? 'sent a new offer of' : 'submitted an offer of'} ${usd(price)} on "${l.title}".`, true, roomPath(l, buyerId, true), more);
   return { ok: true, replaced: !!replaced };
 });
 route('GET', '/api/offers', (ctx) => {
   const u = needUser(ctx);
   const forDeal = Number(ctx.url.searchParams.get('listing')) || 0, all = isAdmin(u) && forDeal ? 1 : 0; // an admin reviewing one deal sees its offers
-  return { offers: q(`SELECT o.*, l.title, l.owner_id, b.name buyer_name, b.company buyer_company, b.email buyer_email, b.phone buyer_phone
+  return { offers: q(`SELECT o.*, l.title, l.owner_id, l.price asking, l.deal_type, b.name buyer_name, b.company buyer_company, b.email buyer_email, b.phone buyer_phone
     FROM offers o JOIN listings l ON l.id=o.listing_id JOIN users b ON b.id=o.buyer_id
     WHERE l.deleted_at IS NULL AND (o.buyer_id=? OR l.owner_id=? OR (?=1 AND o.listing_id=?)) ORDER BY o.id DESC`).all(u.id, u.id, all, forDeal).map((o) => (o.owner_id === u.id || all ? o : { ...o, buyer_email: undefined, buyer_phone: undefined })) };
+});
+// The whole negotiation with one buyer, in order: messages and offers together.
+route('GET', '/api/listings/(\\d+)/negotiation', (ctx, id) => {
+  const { u, l, a, buyerId } = threadParties(ctx, id), asBuyer = u.id === buyerId;
+  const msgs = q('SELECT m.id, m.body, m.created_at, m.sender_id, u.name sender_name FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.listing_id=? AND m.buyer_id=? ORDER BY m.id').all(l.id, buyerId)
+    .map((m) => ({ t: 'message', id: m.id, body: m.body, created_at: m.created_at, mine: m.sender_id === u.id, name: m.sender_name }));
+  const offers = q('SELECT id, price, deposit, dd_days, closing_days, financing, notes, status, by, decline_note, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id').all(l.id, buyerId)
+    .map((o) => ({ t: 'offer', ...o, mine: (o.by === 'buyer') === asBuyer }));
+  const b = q('SELECT name, company, email, phone FROM users WHERE id=?').get(buyerId) || {};
+  return { items: [...msgs, ...offers].sort((x, y) => (x.created_at < y.created_at ? -1 : x.created_at > y.created_at ? 1 : 0)), as_buyer: asBuyer, asking: l.price, deal_status: l.status, lister: listerWord(l), title: l.title,
+    fee_pct: CFG.feePct, buyer: a.owner ? b : { name: b.name } };
 });
 route('PATCH', '/api/offers/(\\d+)', async (ctx, id) => {
   const u = needUser(ctx), o = q('SELECT * FROM offers WHERE id=?').get(Number(id)) || bad('Offer not found.', 404);
   const l = getListing(o.listing_id), b = await readJson(ctx.req), to = str(b.status, 20);
-  const seller = l.owner_id === u.id || isAdmin(u), buyer = o.buyer_id === u.id;
-  if (!seller && !buyer) bad('Offer not found.', 404);
-  if (!['submitted', 'countered'].includes(o.status)) bad('That offer is no longer open.');
-  const oneAccepted = () => { if (q("SELECT 1 FROM offers WHERE listing_id=? AND status='accepted'").get(l.id)) bad('Another offer on this deal is already accepted.'); };
-  let said;
-  if (seller && to === 'accepted' && o.status === 'submitted') {
-    if (l.status !== 'live') bad('Only offers on a live deal can be accepted.'); oneAccepted();
-    q("UPDATE offers SET status='accepted' WHERE id=?").run(o.id); said = `Your offer of $${o.price.toLocaleString('en-US')} on "${l.title}" was accepted. The seller's contact details are now in the deal room.`;
-  } else if (seller && to === 'countered') {
-    if (!['live', 'under_contract'].includes(l.status)) bad('This deal is no longer active.');
-    const cp = num(b.counter_price, { label: 'Counter price', field: 'counter_price' }); if (!cp) bad('Enter the price you are countering at.', 400, { field: 'counter_price' });
-    q("UPDATE offers SET status='countered', counter_price=?, counter_note=? WHERE id=?").run(cp, str(b.counter_note, 1000), o.id); said = `The seller countered your offer on "${l.title}" at $${cp.toLocaleString('en-US')}. Accept, revise or withdraw under Dashboard, Offers.`;
-  } else if (seller && to === 'declined') {
-    q("UPDATE offers SET status='declined' WHERE id=?").run(o.id); said = `Your offer on "${l.title}" was declined.`;
-  } else if (buyer && to === 'withdrawn') {
-    q("UPDATE offers SET status='withdrawn' WHERE id=?").run(o.id); said = `${u.name} withdrew their offer on "${l.title}".`;
-  } else if (buyer && to === 'accepted' && o.status === 'countered') {
-    if (l.status !== 'live') bad('This deal is not taking offers right now.'); oneAccepted();
-    q("UPDATE offers SET status='accepted', price=counter_price WHERE id=?").run(o.id); said = `${u.name} accepted your counter of $${o.counter_price.toLocaleString('en-US')} on "${l.title}".`;
-  } else bad('That change is not available for this offer.');
-  notify(seller && !buyer ? o.buyer_id : l.owner_id, l.id, 'offer', said, true);
-  if (to === 'accepted') notify(l.owner_id, l.id, 'offer', `An offer on "${l.title}" is accepted. Mark the deal under contract when the contract is signed.`, false);
+  const lister = l.owner_id === u.id || isAdmin(u), buyer = o.buyer_id === u.id;
+  if (!lister && !buyer) bad('Offer not found.', 404);
+  if (o.status !== 'submitted') bad('That offer is no longer open.');
+  const sent = o.by === 'buyer' ? buyer : lister && !buyer, received = o.by === 'buyer' ? lister && !buyer : buyer; // who wrote this offer, and who it is waiting on
+  const other = buyer ? l.owner_id : o.buyer_id, path = roomPath(l, o.buyer_id, buyer), who = buyer ? u.name : `The ${listerWord(l)}`;
+  if (to === 'accepted' && received) {
+    if (l.status !== 'live') bad(buyer ? 'This deal is not taking offers right now.' : 'Only offers on a live deal can be accepted.');
+    if (q("SELECT 1 FROM offers WHERE listing_id=? AND status='accepted'").get(l.id)) bad('Another offer on this deal is already accepted.');
+    q("UPDATE offers SET status='accepted' WHERE id=?").run(o.id);
+    const more = `Agreed terms: ${termsLine(o)}\n\nThis is a non-binding agreement on terms. Nothing is binding until a contract is signed.`;
+    notify(other, l.id, 'offer', `${who} accepted ${buyer ? 'your counter' : 'your offer'} of ${usd(o.price)} on "${l.title}".${buyer ? '' : ` The ${listerWord(l)}'s contact details are now in the deal room.`}`, true, path, more);
+    notify(l.owner_id, l.id, 'offer', `Terms are agreed on "${l.title}" at ${usd(o.price)}. Mark the deal under contract when the contract is signed.`, false, `/list/${l.id}`);
+    if (lister && b.decline_others) for (const x of q("SELECT * FROM offers WHERE listing_id=? AND buyer_id != ? AND status='submitted'").all(l.id, o.buyer_id)) {
+      q("UPDATE offers SET status='declined', decline_note=? WHERE id=?").run('Another offer was accepted.', x.id);
+      notify(x.buyer_id, l.id, 'offer', `The ${listerWord(l)} accepted another offer on "${l.title}", so the offer on the table with you is closed.`, true, roomPath(l, x.buyer_id, false));
+    }
+  } else if (to === 'declined' && received) {
+    const note = str(b.note, 500);
+    q("UPDATE offers SET status='declined', decline_note=? WHERE id=?").run(note, o.id);
+    notify(other, l.id, 'offer', `${who} declined ${buyer ? 'your counter' : 'your offer'} of ${usd(o.price)} on "${l.title}".${note ? ` Reason: ${note}` : ''}`, true, path);
+  } else if (to === 'withdrawn' && sent) {
+    q("UPDATE offers SET status='withdrawn' WHERE id=?").run(o.id);
+    notify(other, l.id, 'offer', `${who} withdrew ${buyer ? 'their offer' : 'the counter'} of ${usd(o.price)} on "${l.title}".`, true, path);
+  } else bad(to === 'accepted' ? 'You cannot accept your own offer. It is waiting on the other side.' : 'That change is not available for this offer.');
   return { ok: true };
 });
 
@@ -1055,7 +1080,7 @@ route('GET', '/api/dashboard', (ctx) => {
     mine: q('SELECT * FROM listings WHERE owner_id=? AND deleted_at IS NULL ORDER BY id DESC').all(u.id).map((l) => ({
       ...teaser(l), views: l.views, review_note: l.review_note,
       nda_count: q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c,
-      offer_count: q('SELECT COUNT(*) c FROM offers WHERE listing_id=?').get(l.id).c,
+      offer_count: q('SELECT COUNT(DISTINCT buyer_id) c FROM offers WHERE listing_id=?').get(l.id).c,
     })),
   };
 });
@@ -1394,14 +1419,14 @@ function lenderInput(b) {
   const o = {
     name: line(b.name, 120), contact_name: line(b.contact_name, 120), email: line(b.email, 160), phone: line(b.phone, 40), website: line(b.website, 200),
     loan_types: JSON.stringify(list(b.loan_types, LOAN_TYPES)), asset_types: JSON.stringify(list(b.asset_types, ASSET_TYPES)), states: JSON.stringify(list(b.states, STATES)),
-    min_loan: num(b.min_loan), max_loan: num(b.max_loan), notes: str(b.notes, 1500),
+    min_loan: num(b.min_loan, { label: 'Smallest loan', field: 'min_loan' }), max_loan: num(b.max_loan, { label: 'Largest loan', field: 'max_loan' }), notes: str(b.notes, 1500),
   };
   if (o.name.length < 2) bad('Enter the lender name.');
   if (!isEmail(o.email)) bad('Enter a contact email for the lender.');
   if (o.website && !/^https?:\/\//i.test(o.website)) o.website = `https://${o.website}`;
   if (o.website && !/^https?:\/\/[^\s/]+\.[^\s/]+/i.test(o.website)) bad('That website address does not look right.', 400, { field: 'website' });
   if (o.loan_types === '[]') bad('Choose at least one loan type.');
-  if (o.min_loan != null && o.max_loan != null && o.min_loan > o.max_loan) bad('The minimum loan is above the maximum.');
+  if (o.min_loan != null && o.max_loan != null && o.min_loan > o.max_loan) bad('The smallest loan is above the largest loan.', 400, { field: 'max_loan' });
   return o;
 }
 route('GET', '/api/lenders', (ctx) => {
@@ -1414,33 +1439,41 @@ route('GET', '/api/lenders', (ctx) => {
 route('GET', '/api/lenders/mine', (ctx) => ({ lender: (() => { const l = q('SELECT * FROM lenders WHERE user_id=?').get(needUser(ctx).id); return l ? lenderOut(l) : null; })() }));
 route('POST', '/api/lenders', async (ctx) => {
   const u = needVerified(ctx), o = lenderInput(await readJson(ctx.req)), cols = Object.keys(o), mine = q('SELECT id FROM lenders WHERE user_id=?').get(u.id);
-  const wasPending = mine && q('SELECT status FROM lenders WHERE id=?').get(mine.id).status === 'pending';
-  if (mine) q(`UPDATE lenders SET ${cols.map((c) => `${c}=?`).join(',')}, status='pending' WHERE id=?`).run(...cols.map((c) => o[c]), mine.id);
+  const old = mine && q('SELECT status, name, website FROM lenders WHERE id=?').get(mine.id);
+  // A live lender who only changes contact details, programs or loan sizes stays in the directory; a new name or website is reviewed again.
+  const keep = old && old.status === 'live' && old.name === o.name && (old.website || '') === (o.website || ''), status = keep ? 'live' : 'pending';
+  if (mine) q(`UPDATE lenders SET ${cols.map((c) => `${c}=?`).join(',')}, status=? WHERE id=?`).run(...cols.map((c) => o[c]), status, mine.id);
   else q(`INSERT INTO lenders (user_id, ${cols.join(',')}) VALUES (?, ${cols.map(() => '?').join(',')})`).run(u.id, ...cols.map((c) => o[c]));
-  if (!wasPending) for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, null, 'review', `Lender profile waiting for review: ${o.name}`, false);
-  return { ok: true };
+  if (!keep && !(old && old.status === 'pending')) for (const a of q("SELECT id FROM users WHERE role='admin'").all()) notify(a.id, null, 'review', `Lender profile waiting for review: ${o.name}`, false);
+  return { ok: true, status };
 });
+const loanFits = (l, r) => !((l.states.length && !l.states.includes(r.state)) || !l.loan_types.includes(r.loan_type) || (l.asset_types.length && !l.asset_types.includes(r.asset_type)) || (l.min_loan != null && r.amount < l.min_loan) || (l.max_loan != null && r.amount > l.max_loan));
 route('GET', '/api/loan-requests', (ctx) => {
-  const u = needUser(ctx), lender = q("SELECT * FROM lenders WHERE user_id=? AND status='live'").get(u.id);
+  const u = needUser(ctx), any = q('SELECT * FROM lenders WHERE user_id=?').get(u.id), lender = any && any.status === 'live' ? any : null, lo = lender && lenderOut(lender);
   const mine = q('SELECT * FROM loan_requests WHERE user_id=? ORDER BY id DESC').all(u.id).map((r) => ({ ...r,
     responses: q('SELECT lr.note, lr.created_at, l.name, l.contact_name, l.email, l.phone FROM loan_responses lr JOIN lenders l ON l.id=lr.lender_id WHERE lr.request_id=? ORDER BY lr.id').all(r.id) }));
   const open = lender || isAdmin(u) ? q("SELECT r.id, r.loan_type, r.asset_type, r.city, r.state, r.amount, r.ltv, r.notes, r.created_at FROM loan_requests r WHERE r.status='open' AND r.user_id != ? ORDER BY r.id DESC LIMIT 200").all(u.id)
-    .map((r) => ({ ...r, responded: !!lender && !!q('SELECT 1 FROM loan_responses WHERE request_id=? AND lender_id=?').get(r.id, lender.id) })) : [];
-  return { mine, open, is_lender: !!lender };
+    .map((r) => { const mineR = lender && q('SELECT note, created_at FROM loan_responses WHERE request_id=? AND lender_id=?').get(r.id, lender.id);
+      return { ...r, responded: !!mineR, my_note: mineR ? mineR.note : null, responded_at: mineR ? mineR.created_at : null, fits: lo ? loanFits(lo, r) : null }; })
+    .sort((x, y) => (y.fits === true) - (x.fits === true)) : [];
+  return { mine, open, is_lender: !!lender, lender_status: any ? any.status : null };
 });
 route('POST', '/api/loan-requests', async (ctx) => {
   const u = needVerified(ctx), b = await readJson(ctx.req), amount = num(b.amount, { label: 'Loan amount', field: 'amount' });
   if (!LOAN_TYPES.includes(b.loan_type)) bad('Choose a loan type.');
   if (!ASSET_TYPES.includes(b.asset_type)) bad('Choose a property type.');
   if (!STATES.includes(b.state)) bad('Choose a state.');
-  if (!amount) bad('Enter the loan amount.');
+  if (!amount) bad('Enter the loan amount.', 400, { field: 'amount' });
+  if (amount < 50000) bad('Loan requests start at $50,000. Check the amount.', 400, { field: 'amount' });
   if (q("SELECT COUNT(*) c FROM loan_requests WHERE user_id=? AND status='open'").get(u.id).c >= 10) bad('You can have up to 10 open loan requests.');
   q('INSERT INTO loan_requests (user_id, loan_type, asset_type, city, state, amount, ltv, notes) VALUES (?,?,?,?,?,?,?,?)').run(u.id, b.loan_type, b.asset_type, line(b.city, 80), b.state, amount, num(b.ltv, { max: 100, int: false, label: 'Loan to value', field: 'ltv' }), str(b.notes, 1500));
+  let alerted = 0;
   for (const l of q("SELECT * FROM lenders WHERE status='live' AND user_id != ?").all(u.id).map(lenderOut)) {
-    if ((l.states.length && !l.states.includes(b.state)) || !l.loan_types.includes(b.loan_type) || (l.asset_types.length && !l.asset_types.includes(b.asset_type)) || (l.min_loan != null && amount < l.min_loan) || (l.max_loan != null && amount > l.max_loan)) continue;
-    notify(l.user_id, null, 'loan', `New loan request that fits your program: $${amount.toLocaleString('en-US')} ${b.loan_type.toLowerCase()}, ${b.asset_type}, ${b.state}. See Dashboard, Loan requests.`, true);
+    if (!loanFits(l, { state: b.state, loan_type: b.loan_type, asset_type: b.asset_type, amount })) continue;
+    alerted++;
+    notify(l.user_id, null, 'loan', `New loan request that fits your program: $${amount.toLocaleString('en-US')} ${b.loan_type.toLowerCase()}, ${b.asset_type}, ${b.state}. See Dashboard, Loans.`, true);
   }
-  return { ok: true };
+  return { ok: true, alerted };
 });
 route('POST', '/api/loan-requests/(\\d+)/close', (ctx, id) => { q("UPDATE loan_requests SET status='closed' WHERE id=? AND user_id=?").run(Number(id), needUser(ctx).id); return { ok: true }; });
 route('POST', '/api/loan-requests/(\\d+)/respond', async (ctx, id) => {
@@ -1448,7 +1481,7 @@ route('POST', '/api/loan-requests/(\\d+)/respond', async (ctx, id) => {
   const r = q("SELECT * FROM loan_requests WHERE id=? AND status='open'").get(Number(id)) || bad('That request is closed.', 404);
   const res = q('INSERT OR IGNORE INTO loan_responses (request_id, lender_id, note) VALUES (?,?,?)').run(r.id, lender.id, str((await readJson(ctx.req)).note, 1000));
   if (res.changes) {
-    q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(r.user_id, 'loan', `${lender.name} is interested in your ${r.loan_type.toLowerCase()} loan request. See Dashboard, Loan requests.`);
+    q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(r.user_id, 'loan', `${lender.name} is interested in your ${r.loan_type.toLowerCase()} loan request. Their contact details are under Dashboard, Loans.`);
     const b = q('SELECT email FROM users WHERE id=?').get(r.user_id); if (b) sendEmail(b.email, `${CFG.siteName}: a lender responded to your loan request`, `${lender.name} is interested in your $${r.amount.toLocaleString('en-US')} ${r.loan_type.toLowerCase()} request.\n\n${CFG.baseUrl}/dashboard?tab=loans`);
   }
   return { ok: true };
@@ -1457,7 +1490,7 @@ route('POST', '/api/admin/lenders/(\\d+)', async (ctx, id) => {
   needAdmin(ctx); const b = await readJson(ctx.req), l = q('SELECT * FROM lenders WHERE id=?').get(Number(id)) || bad('Lender not found.', 404);
   if (!['live', 'pending', 'rejected'].includes(b.status)) bad('Unknown status.');
   q('UPDATE lenders SET status=? WHERE id=?').run(b.status, l.id);
-  q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(l.user_id, 'lender', b.status === 'live' ? `Your lender profile "${l.name}" is live in the directory. Borrowers' loan requests are under Dashboard, Loan requests.` : `Your lender profile "${l.name}" is not listed.`);
+  notify(l.user_id, null, 'lender', b.status === 'live' ? `Your lender profile "${l.name}" is live in the directory. Borrowers' loan requests are under Dashboard, Loans.` : `Your lender profile "${l.name}" is not listed.`, b.status !== 'pending');
   return { ok: true };
 });
 

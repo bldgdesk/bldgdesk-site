@@ -154,6 +154,12 @@ function open(dataDir) {
   addCol('listings', 'agreement_version', "TEXT DEFAULT ''"); addCol('listings', 'confirmed_at', 'TEXT');
   addCol('listings', 'public_at', 'TEXT'); addCol('listings', 'expiry_warned', 'INTEGER NOT NULL DEFAULT 0');
   addCol('offers', 'counter_price', 'INTEGER'); addCol('offers', 'counter_note', "TEXT DEFAULT ''");
+  addCol('offers', 'by', "TEXT NOT NULL DEFAULT 'buyer'"); addCol('offers', 'decline_note', "TEXT DEFAULT ''");
+  // Older counters were a price and a note written onto the buyer's offer. Each becomes its own offer from the lister, carrying the buyer's other terms.
+  for (const o of db.prepare("SELECT * FROM offers WHERE status='countered'").all()) {
+    db.prepare("UPDATE offers SET status='superseded' WHERE id=?").run(o.id);
+    db.prepare("INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes, by) VALUES (?,?,?,?,?,?,?,?,'seller')").run(o.listing_id, o.buyer_id, o.counter_price || o.price, o.deposit, o.dd_days, o.closing_days, o.financing, o.counter_note || '');
+  }
   addCol('listings', 'warned_at', 'TEXT'); addCol('listings', 'deleted_at', 'TEXT'); addCol('users', 'totp_last_step', 'INTEGER NOT NULL DEFAULT 0');
   db.exec(`
   CREATE INDEX IF NOT EXISTS files_listing ON files(listing_id, kind, created_at);
