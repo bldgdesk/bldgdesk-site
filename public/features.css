@@ -95,3 +95,33 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
 .noprint .btn{margin-left:12px}
 @media print{ .noprint{display:none} .book{max-width:none} .bookphotos img{break-inside:avoid} .book h2{break-after:avoid} }
 .book .facts{width:100%} .book .facts td{font-weight:600}
+
+/* loan requests and other stacked rows: read top to bottom on a phone, no sideways tables */
+.card-row{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) auto;gap:8px 28px;padding:14px 0;border-top:1px solid var(--rule);align-items:start}
+.card-row:last-of-type{border-bottom:1px solid var(--rule)} .card-row textarea{width:100%;min-height:56px} .card-row .resp+.resp{margin-top:10px}
+.dsec>form{margin-top:24px} details#lpd{margin-top:28px} details#lpd>summary{cursor:pointer;font-weight:600}
+@media screen and (max-width:700px){ .card-row{grid-template-columns:1fr} }
+
+/* negotiation: offers and messages in one timeline */
+.negstate{font-weight:600;margin:0 0 12px;max-width:none} .negstate.turn{color:var(--stamp)}
+.timeline{border:1px solid var(--rule);max-height:560px;overflow:auto;padding:14px 16px;margin-bottom:14px}
+.timeline .msg{padding:10px 0;border-bottom:0} .timeline .msg.mine{padding-left:24px}
+.ocard{border:1px solid var(--rule-strong);padding:12px 14px;margin:10px 0;background:var(--wash)} .ocard.open{border-width:2px;background:var(--paper)} .ocard.agreed{border-color:var(--live)}
+.ohead{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline} .ohead time{font-size:.8125rem;color:var(--muted)} .ohead .tag{margin-left:auto}
+.oprice{font:700 1.5rem/1.2 var(--display);font-stretch:75%;margin:6px 0 8px} .oprice .muted,.was{font:400 .8125rem/1.4 var(--sans);font-stretch:100%}
+.was{color:var(--muted);text-decoration:line-through;text-decoration-thickness:1px;margin-left:4px}
+.oterms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 18px;margin:0} .oterms dt{font-size:.8125rem;color:var(--muted)} .oterms dd{margin:0;font-size:.9375rem} .oterms .chg dd{font-weight:600}
+.ocard p{margin:8px 0 0;max-width:none}
+.negacts{gap:10px;margin:0 0 14px;flex-wrap:wrap} .negform:not(:empty){border:1px solid var(--rule);padding:14px 16px;margin-bottom:16px} .negform .form{max-width:none}
+.agreedbox{max-width:none;border-color:var(--live)} .agreedbox h3{margin:0 0 6px;font-size:1rem}
+.msgform{max-width:640px}
+.cmp{border-top:2px solid var(--rule-strong);margin:10px 0 14px}
+.cmp-h,.cmp-r{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,1.2fr) minmax(0,.9fr) minmax(0,.9fr) minmax(0,.8fr) minmax(0,1.2fr) minmax(0,1.3fr) 120px;gap:6px 16px;padding:10px 0;border-bottom:1px solid var(--rule);align-items:start}
+.cmp-h{font-size:.8125rem;color:var(--muted);padding:6px 0} .cmp-r .lbl{display:none} .cmp-r .none{grid-column:2/8} .cmp-r>div:last-child{text-align:right} .cmp-r.sel{background:var(--wash)} .cmp-r.turn>div:first-child b{color:var(--stamp)}
+.neg-row{grid-template-columns:minmax(0,1.3fr) minmax(0,1.5fr) auto}
+@media screen and (max-width:860px){
+  .cmp-h{display:none} .cmp-r{grid-template-columns:1fr 1fr;gap:8px 16px;padding:14px 0} .cmp-r>div:first-child,.cmp-r>div:last-child,.cmp-r .none{grid-column:1/-1}
+  .cmp-r .lbl{display:block;font-size:.75rem;color:var(--muted)} .cmp-r>div:first-child .lbl{display:none} .cmp-r .btn{width:100%}
+  .oterms{grid-template-columns:1fr 1fr} .timeline{max-height:none;padding:10px 12px} .ohead .tag{margin-left:0}
+  .negacts .btn{flex:1 1 auto} .neg-row{grid-template-columns:1fr}
+}
