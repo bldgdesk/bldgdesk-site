@@ -12,7 +12,7 @@ Object.assign(process.env, { DATA_DIR: DIR, PORT: '0', NODE_ENV: 'test', TRUST_P
 const app = require('../server');
 const q = (s) => app.db.prepare(s);
 let BASE, mock, ipn = 0;
-const WA = [], AI = [];
+const WA = [], AI = [], SRC = {};
 
 function client() {
   let cookie = '';
@@ -90,6 +90,13 @@ test('a deal goes from draft to live only through review', async () => {
   assert.equal((await buyer.patch(`/api/listings/${dealId}`, DEAL)).status, 403);
   assert.equal((await seller.put(`/api/listings/${dealId}/files?kind=doc&name=evil.html`, Buffer.from('<script>'), 'text/html')).status, 400);
   const f = await seller.put(`/api/listings/${dealId}/files?kind=doc&name=Rent%20Roll.pdf`, Buffer.from('%PDF-1.4 test'), 'application/pdf'); assert.equal(f.status, 200); docId = f.data.file.id;
+  // Original material (a broker's offering memorandum, say) is for the lister and the team only.
+  const src = await seller.put(`/api/listings/${dealId}/files?kind=source&name=broker-om.pdf`, Buffer.from('%PDF-1.4 test'), 'application/pdf'); assert.equal(src.status, 200); assert.equal(src.data.file.kind, 'source');
+  assert.equal((await seller.get(`/api/listings/${dealId}`)).data.listing.sources.length, 1);
+  assert.equal((await seller.get(src.data.file.url)).status, 200);
+  assert.equal((await client().get(src.data.file.url)).status >= 400, true, 'visitors cannot open original material');
+  assert.equal((await client().get(`/deals/${dealId}/book`)).status < 500, true);
+  SRC.url = src.data.file.url;
   assert.equal((await seller.post(`/api/listings/${dealId}/status`, { status: 'pending' })).status, 400, 'listing terms required');
   assert.equal((await seller.post(`/api/listings/${dealId}/status`, { status: 'live' })).status, 400, 'sellers cannot publish');
   assert.equal((await seller.post(`/api/listings/${dealId}/status`, { status: 'pending', accept_listing_terms: true })).status, 200);
@@ -124,6 +131,7 @@ test('the deal room stays locked until the agreement is signed', async () => {
   assert.equal((await buyer.post(`/api/listings/${dealId}/offers`, { price: 9000000 })).status, 403);
   assert.equal((await buyer.post(`/api/listings/${dealId}/nda`, { signed_name: 'Someone Else', agree: true })).status, 400);
   const open = (await buyer.post(`/api/listings/${dealId}/nda`, { signed_name: 'bea buyer', agree: true })).data.listing;
+  assert.equal(open.sources, undefined, 'a signed buyer is not told original material exists'); assert.equal((await buyer.get(SRC.url)).status, 404, 'and cannot open it');
   assert.equal(open.address, DEAL.address); assert.equal(open.docs.length, 1);
   assert.equal(open.contact, undefined, 'direct contact is a Pro feature');
   assert.equal((await buyer.get(`/files/${docId}`)).status, 200);
@@ -290,7 +298,7 @@ test('hardening: bad input, edits after approval, own-deal offers, kept records'
   assert.equal((await seller.post('/api/listings', { ...DEAL, title: '1 Test Place walk-up' })).status, 400, 'the address cannot be in the public title');
   assert.equal((await seller.post('/api/listings', { ...DEAL, units: '18 units', sqft: '14,200 SF', price: '$9.2M', noi: '460k', cap_rate: 9 })).data.listing.cap_rate, 5, 'shorthand is read and the cap rate follows income and price');
   assert.equal((await client().get('/api/listings?q=new+york')).data.total >= 1, true, 'state names search');
-  const tricky = { ...DEAL, title: 'Deal $& with $$ upside', summary: 'Great deal $` http-equiv=refresh content=0;url=http://evil.example z' };
+  const tricky = { ...DEAL, title: 'Deal $& with $$ upside', summary: 'Great deal $` http-equiv=refresh content=0;url=evil.example z' };
   assert.equal((await seller.patch(`/api/listings/${dealId}`, { ...DEAL, price: 9900000 })).data.listing.status, 'live', 'a price change does not need review');
   const edited = await seller.patch(`/api/listings/${dealId}`, tricky);
   assert.equal(edited.data.listing.status, 'pending', 'changing reviewed text sends a live deal back to review'); assert.equal(edited.data.listing.seller_verified, false);
@@ -445,3 +453,14 @@ test('borough pages, tax lien list, lender match, seller score, map points and w
   const note = q("SELECT body FROM notifications WHERE user_id=? AND kind='watch'").get(w.id).body;
   assert.match(note, /1 TEST PLACE: a new deed was recorded for \$7,000,000; a new mortgage was recorded for \$4,500,000 by BIG BANK NA\./);
 });
+
+test('public text and WhatsApp replies never identify a property or the people behind it', () => {
+  const { identifies } = require('../server.js');
+  assert.equal(identifies('24-unit walk-up two blocks from the train, $9,800,000, 5.6% cap', ['148 Duane Street', 'Sam Seller']), '');
+  assert.equal(identifies('Call me on (212) 555-0188 for the rent roll'), 'a phone number');
+  assert.equal(identifies('Email sam@example.com for details'), 'an email address');
+  assert.equal(identifies('More at https://other-site.example/deal'), 'a web link');
+  assert.equal(identifies('It is the building at 148 duane street.', ['148 Duane Street']), 'a name or contact detail');
+  assert.equal(identifies('Offered by SAM  SELLER of Harbor.', ['Sam Seller']), 'a name or contact detail');
+});
+
