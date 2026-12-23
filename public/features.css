@@ -88,3 +88,10 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
 .dsec>h2{margin-top:0}
 .dsec .empty{padding:0;border:0;text-align:left;margin:0} .dsec .empty h3{font-size:1rem;margin:0 0 4px} .dsec .empty .btn{margin-top:8px}
 .dsec>h2{margin-bottom:10px}
+
+/* house deal summary */
+.book{max-width:760px} .book .lead{font-size:1.125rem;margin-bottom:20px} .book .facts th{text-align:left;font-weight:400;color:var(--muted);width:40%}
+.book h2{margin-top:28px} .bookphotos{display:grid;grid-template-columns:1fr 1fr;gap:10px} .bookphotos img{width:100%;height:auto;display:block}
+.noprint .btn{margin-left:12px}
+@media print{ .noprint{display:none} .book{max-width:none} .bookphotos img{break-inside:avoid} .book h2{break-after:avoid} }
+.book .facts{width:100%} .book .facts td{font-weight:600}

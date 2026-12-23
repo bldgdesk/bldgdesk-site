@@ -227,6 +227,21 @@ const ndaText = () => { const site = esc(S.cfg.siteName), fee = esc(String(S.cfg
 <p>11. <b>Term.</b> The confidentiality obligations last two years from the date of signing. Paragraphs 4, 5 and 9 apply to any closing within their 24-month period and survive until the fee is paid.</p>
 <p>12. <b>General.</b> New York law governs this agreement, and disputes will be heard in the state or federal courts in New York County. Buyer agrees that typing its name and submitting this form is its signature, recorded with the date, time and network address, and has the same effect as a signature on paper.</p>`; };
 
+// The one house format every deal is presented in: our name, our layout, nobody else's logo or contact details.
+async function dealBook(id) {
+  const l = (await api('GET', `/api/listings/${id}`)).listing, site = esc(S.cfg.siteName), link = `${location.origin}/deals/${l.id}`;
+  if (!l.access.unlocked) return go(`/deals/${id}`);
+  const row = (k, v) => (v || v === 0) ? `<tr><th scope="row">${k}</th><td>${v}</td></tr>` : '';
+  main.innerHTML = `<article class="book"><p class="noprint"><a href="/deals/${l.id}">Back to the deal</a> <button class="btn sm" id="printbook" type="button">Print or save as PDF</button></p>
+  <p class="small muted">${site} deal summary, ${esc(l.deal_no)}. Confidential.</p><h1>${esc(l.title)}</h1><p class="lead">${esc(l.address)}</p>
+  <table class="list narrow facts"><tbody>${row('Asking price', money(l.price))}${row('Property type', esc(l.asset_type))}${row('Market', `${esc(l.city)}, ${esc(l.state)}`)}${row('Units', l.units ? Number(l.units).toLocaleString() : '')}${row('Building area', l.sqft ? `${Number(l.sqft).toLocaleString()} SF` : '')}${row('Net operating income', l.noi ? money(l.noi) : '')}${row('Cap rate', l.cap_rate ? pct(l.cap_rate) : '')}${row('Year built', l.year_built || '')}${row('Offered', esc(l.deal_type_label || ''))}</tbody></table>
+  <h2>Overview</h2><p class="pre">${esc(l.summary)}</p>
+  ${l.details ? `<h2>Property and financial notes</h2><p class="pre">${esc(l.details)}</p>` : ''}
+  ${l.photos.length ? `<h2>Photos</h2><div class="bookphotos">${l.photos.map((p) => `<img src="${p.url}" alt="Photo of the property">`).join('')}</div>` : ''}
+  <h2>Next steps</h2><p>Questions, tours and offers all go through ${site}, in this deal's room: ${esc(link)}</p>
+  <p class="small muted">Prepared by ${site} from information supplied by the owner or the owner's representative, which ${site} has not independently verified. Buyers should make their own inspection and analysis. This summary is confidential under the confidentiality and non-circumvention agreement you signed on ${site} and may not be passed on.</p></article>`;
+  $('#printbook').onclick = () => window.print();
+}
 async function deal(id) {
   joinPrompt('dealViews', 2);
   let l;
@@ -258,6 +273,7 @@ async function deal(id) {
         <dl class="kv">
           <dt>Address</dt><dd>${locked ? redact('long') : esc(l.address)}</dd>
           <dt>${l.deal_type === 'broker' ? 'Listing broker' : 'Seller contact'}</dt><dd>${l.contact ? `${esc(l.contact.name)}${l.contact.company ? `, ${esc(l.contact.company)}` : ''}${l.contact.license ? ` <span class="muted small">(license ${esc(l.contact.license)})</span>` : ''}${l.contact.phone ? `, ${esc(l.contact.phone)}` : ''}${l.contact.email ? `, <a href="mailto:${esc(l.contact.email)}">${esc(l.contact.email)}</a>` : ''}` : locked ? redact() : `Message the seller below. Their direct phone and email are shown to Pro members, and to you once the seller accepts your offer. <a href="/pricing">See Pro</a>`}</dd>
+          ${locked ? '' : `<dt>Deal summary</dt><dd><a href="/deals/${l.id}/book">${esc(S.cfg.siteName)} deal summary</a> <span class="muted small">print or save as PDF</span></dd>`}
           <dt>Documents</dt><dd>${locked ? `${l.doc_count ? `${plural(l.doc_count, 'file', 'files')} ` : ''}${redact('short')}` : (l.docs.length ? l.docs.map((d) => `<div><a href="${d.url}">${esc(d.name)}</a> <span class="muted small">${bytes(d.size)}</span></div>`).join('') : 'None uploaded yet')}</dd>
           ${locked ? '' : `<dt>Seller's notes</dt><dd class="pre">${esc(l.details) || '—'}</dd>${l.fee_terms ? `<dt>Commission terms</dt><dd>${esc(l.fee_terms)}</dd>` : ''}`}
           ${l.coop ? `<dt>Buyers' brokers</dt><dd>${l.coop === 'open' ? 'Welcome' : 'Principals only'}</dd>` : ''}
@@ -435,7 +451,8 @@ async function listDeal(id) {
     <p><button class="btn" type="submit">${id ? 'Save changes' : 'Save and add files'}</button></p>
   </form>
   ${id ? `<fieldset class="form" id="files-step"><legend>Photos</legend><p class="hint">Shown to everyone. Avoid photos that give away the address. Each photo is stamped with the ${esc(S.cfg.siteName)} logo in its lower right corner when you add it. JPG, PNG or WebP, up to 12, 25 MB each.</p><div id="ph"></div><label for="phin">Add photos</label><input type="file" id="phin" accept="image/jpeg,image/png,image/webp" multiple></fieldset>
-  <fieldset class="form"><legend>Deal room documents</legend><p class="hint">Offering memorandum, rent roll, trailing-12 statement. PDF, Excel, Word or CSV, up to 15, 25 MB each.</p><div id="dc"></div><label for="dcin">Add documents</label><input type="file" id="dcin" accept=".pdf,.xlsx,.xls,.docx,.csv" multiple></fieldset>
+  <fieldset class="form"><legend>Deal room documents</legend><p class="hint">Rent roll, trailing-12 statement and other files buyers may open after they sign. Do not put another firm's offering memorandum here: buyers get the ${esc(S.cfg.siteName)} deal summary, built from this form, in its place. PDF, Excel, Word or CSV, up to 15, 25 MB each.</p><div id="dc"></div><label for="dcin">Add documents</label><input type="file" id="dcin" accept=".pdf,.xlsx,.xls,.docx,.csv" multiple></fieldset>
+  <fieldset class="form"><legend>Original material, team only</legend><p class="hint">The offering memorandum or other source this deal was written up from. Only you and the ${esc(S.cfg.siteName)} team can open these. Buyers never see them, signed or not.</p><div id="src"></div><label for="srcin">Add original material</label><input type="file" id="srcin" accept=".pdf,.xlsx,.xls,.docx,.csv" multiple></fieldset>
   <fieldset class="form"><legend>Status</legend>
     <p>${l.match_count ? `<b>${l.match_count}</b> ${l.match_count === 1 ? 'buyer has' : 'buyers have'} a buy box this deal fits. They are alerted first when it goes live${c.earlyHours ? `, ${c.earlyHours} hours before it opens to everyone` : ''}.` : 'When it goes live, every member can see it and any buyer whose buy box it fits is alerted.'}</p>
     ${l.status === 'live' ? `<p class="muted" id="daysleft">Stays listed for ${plural(l.days_left, 'more day', 'more days')}. Confirm it is still available to restart the ${c.listingDays} days.</p>` : ''}
@@ -451,6 +468,7 @@ async function listDeal(id) {
   const drawFiles = (x) => {
     $('#ph').innerHTML = x.photos.length ? `<ul class="thumbs">${x.photos.map((f) => `<li><img src="${f.url}" alt="${esc(f.name)}"><button class="linkbtn small" data-del="${f.id}">Remove photo</button></li>`).join('')}</ul>` : '<p class="muted small">None yet.</p>';
     $('#dc').innerHTML = (x.docs || []).length ? `<table class="list narrow"><tbody>${x.docs.map((f) => `<tr><td><a href="${f.url}" target="_blank" rel="noopener">${esc(f.name)}</a></td><td class="right muted small">${bytes(f.size)}</td><td class="right"><button class="linkbtn" data-del="${f.id}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted small">None yet.</p>';
+    $('#src').innerHTML = (x.sources || []).length ? `<table class="list narrow"><tbody>${x.sources.map((f) => `<tr><td><a href="${f.url}" target="_blank" rel="noopener">${esc(f.name)}</a></td><td class="right muted small">${bytes(f.size)}</td><td class="right"><button class="linkbtn" data-del="${f.id}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<p class="muted small">None yet.</p>';
     $$('[data-del]').forEach((b) => { b.onclick = () => act(b, async () => { await api('DELETE', `/api/files/${b.dataset.del}`); await reloadFiles(); }); });
   };
   // Only the file lists are redrawn after an upload, so anything typed in the form above is kept.
@@ -472,7 +490,7 @@ async function listDeal(id) {
     input.value = ''; await reloadFiles();
     toast(failed || 'Files added', !!failed);
   }; };
-  up($('#phin'), 'photo'); up($('#dcin'), 'doc');
+  up($('#phin'), 'photo'); up($('#dcin'), 'doc'); up($('#srcin'), 'source');
   const acts = { draft: [['pending', 'Send for review']], rejected: [['pending', 'Send for review again']], pending: [['withdrawn', 'Withdraw']], live: [['under_contract', 'Mark under contract'], ['sold', 'Mark sold'], ['withdrawn', 'Withdraw']], under_contract: [['live', 'Back to live'], ['sold', 'Mark sold']], withdrawn: [['pending', 'Send for review']], sold: [] }[l.status];
   const said = { pending: 'Sent for review. We will email you the result.', withdrawn: 'Deal withdrawn', under_contract: 'Marked under contract', sold: 'Marked sold', live: 'Back to live' };
   $('#st-actions').innerHTML = (l.status === 'live' ? '<button class="btn" id="reconf">Confirm still available</button>' : '') + acts.map(([to, t]) => `<button class="btn ${to === 'pending' ? '' : to === 'withdrawn' ? 'quiet' : 'ghost'}" data-to="${to}">${t}</button>`).join('') + `<a href="/deals/${id}">Preview the deal</a>${['draft', 'rejected', 'withdrawn'].includes(l.status) ? '<button class="linkbtn" id="deldeal">Delete deal</button>' : ''}`;
@@ -605,7 +623,7 @@ function waBox(w) {
   const open = w.requests.filter((r) => r.status === 'open');
   return `<fieldset><legend>WhatsApp</legend><p class="muted">${plural(w.connected, 'member', 'members')} connected. Assistant: ${w.assistant ? 'on' : 'off (add ANTHROPIC_API_KEY); messages are passed to you instead'}. New-deal template: ${w.template ? 'set' : 'not set, so deals reach only members who wrote in the last day'}.</p>
     ${open.length ? `<div class="scroll"><table class="list narrow"><thead><tr><th>Member</th><th>Request</th><th>Detail</th><th></th></tr></thead><tbody>${open.map((r) => `<tr><td>${esc(r.name)}<div class="muted small">${esc(r.email)}</div></td><td>${r.kind === 'team' ? 'Wants a person' : `${esc(r.kind)} on ${esc(r.title || '')}`}<div class="muted small">${when(r.created_at)}</div></td><td class="small">${esc(r.detail)}</td><td class="acts"><button class="btn ghost sm" data-wadone="${r.id}">Done</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted small">No open requests.</p>'}
-    <details><summary>Recent messages</summary><div class="scroll"><table class="list narrow"><tbody>${w.messages.map((m) => `<tr><td class="nowrap small">${when(m.created_at)}</td><td class="small">${m.direction === 'in' ? esc(m.name || 'Unknown number') : 'Assistant'}</td><td class="small pre">${esc(m.body)}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'}</tbody></table></div></details></fieldset>`;
+    <details><summary>Recent messages</summary><div class="scroll"><table class="list narrow"><tbody>${w.messages.map((m) => `<tr><td class="nowrap small">${when(m.created_at)}</td><td class="small">${m.direction === 'in' ? esc(m.name || 'Unknown number') : `${m.direction === 'held' ? '<span class="tag stamp">Held back, not sent</span> ' : 'Assistant '}${m.name ? `to ${esc(m.name)}` : ''}`}</td><td class="small pre">${esc(m.body)}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'}</tbody></table></div></details></fieldset>`;
 }
 document.addEventListener('click', (e) => { const b = e.target.closest('[data-wadone]'); if (b) act(b, async () => { await api('POST', `/api/admin/whatsapp/requests/${b.dataset.wadone}`); toast('Marked done'); render(); }); });
 function feedsBox(f) {
@@ -1132,7 +1150,7 @@ async function lendersPage() {
 
 // ------------------------------------------------------------ router
 const routes = [
-  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
+  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
   [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
