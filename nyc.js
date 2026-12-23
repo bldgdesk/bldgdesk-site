@@ -124,6 +124,47 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
   return out;
 }
 
+// Building sales recorded in the last few days, for the news page. One row per deed that covers a single whole lot.
+// Left out: partial interests, deeds covering several lots or a condo unit, and deeds where the same name is on both sides.
+const CLASS_NAMES = { A: 'one-family house', B: 'two-family house', C: 'walk-up apartment building', D: 'elevator apartment building', E: 'warehouse', F: 'industrial building', G: 'garage', H: 'hotel', I: 'health facility', K: 'retail building', L: 'loft building', M: 'house of worship', O: 'office building', S: 'mixed-use building', V: 'development site', W: 'school building' };
+const classLabel = (c) => CLASS_NAMES[String(c || '').charAt(0).toUpperCase()] || 'property';
+const isEntity = (name) => isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || ''));
+async function recentSales({ min = 2000000, days = 10, limit = 15 } = {}) {
+  const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  const docs = (await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='DEED' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: '80' }))
+    .filter((d) => { const p = n(d.percent_trans); return (!d.doc_type || d.doc_type === 'DEED') && (n(d.document_amt) || 0) >= min && (p === null || p === 0 || p >= 100); });
+  const ids = docs.map((d) => d.document_id), legals = [], parties = [];
+  for (let i = 0; i < ids.length; i += 40) {
+    legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
+    parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
+  }
+  const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
+  const picked = [];
+  for (const d of docs) {
+    const ls = legals.filter((l) => l.document_id === d.document_id), lots = new Set(ls.map((l) => `${l.borough}-${l.block}-${l.lot}`));
+    if (lots.size !== 1 || ls.some((l) => tidy(l.unit))) continue;
+    const l = ls[0], bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`;
+    if (!validBbl(bbl) || picked.some((p) => p.bbl === bbl)) continue;
+    const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))];
+    const sellers = names('1'), buyers = names('2');
+    if (!buyers.length || !sellers.length || buyers.some((b) => sellers.includes(b))) continue;
+    picked.push({ doc_id: d.document_id, bbl, borough: BORO[l.borough] || '', address: tidy(`${l.street_number || ''} ${l.street_name || ''}`), price: n(d.document_amt), date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), buyers, sellers });
+    if (picked.length >= limit) break;
+  }
+  if (!picked.length) return [];
+  const pluto = await plutoLots(picked.map((p) => p.bbl), 'bbl,address,bldgclass,unitstotal,bldgarea,yearbuilt').catch(() => new Map());
+  for (const p of picked) {
+    const lot = pluto.get(p.bbl) || {};
+    if (!p.address && lot.address) p.address = tidy(lot.address);
+    Object.assign(p, { type: classLabel(lot.bldgclass), units: n(lot.unitstotal), sqft: n(lot.bldgarea), year: n(lot.yearbuilt) });
+    try {
+      const prior = (await acris(p.bbl)).find((x) => x.type === 'DEED' && x.id !== p.doc_id && (x.amount || 0) >= 100000 && (x.pct === null || x.pct === 0 || x.pct >= 100) && (x.recorded || x.date) < p.recorded);
+      if (prior) p.prior = { price: prior.amount, year: Number(String(prior.date || prior.recorded).slice(0, 4)) || null };
+    } catch { /* the article simply leaves the earlier sale out */ }
+  }
+  return picked.filter((p) => p.address);
+}
+
 async function property(bbl, bin) {
   const part = async (fn) => { try { return { ok: true, rows: await fn() }; } catch (e) { return { ok: false, error: e.message, rows: [] }; } };
   const hasBin = validBin(bin);
@@ -175,8 +216,22 @@ async function property(bbl, bin) {
   if (openLit) signals.push({ label: `${openLit} open housing court ${openLit === 1 ? 'case' : 'cases'} brought by the city`, detail: 'Cases filed by Housing Preservation and Development against the owner, listed below.' });
   if (recentEv >= 3) signals.push({ label: `${recentEv} marshal evictions in the last three years`, detail: 'Evictions carried out by city marshals at this lot, listed below.' });
   if (lot && (lot.units_res || 0) >= 3 && owners.ok && !reg.contacts.length) signals.push({ label: 'No current owner registration', detail: 'Residential buildings with three or more units must register with Housing Preservation and Development each year.' });
+  // A rough 0-100 score of how many public-record signs of a possible sale this lot shows. It adds up facts; it does not predict anything.
+  const loans = docs.rows.filter((d) => d.type === 'MTGE' && (d.amount || 0) > 0), loanAge = loans[0] && (loans[0].recorded || loans[0].date) ? Math.floor((Date.now() - new Date(`${loans[0].recorded || loans[0].date}T00:00:00Z`)) / 31557600000) : null;
+  const pts = [];
+  if (lienRows[0]) pts.push([25, 'On a city tax lien sale list']);
+  if (held !== null && held >= 20) pts.push([15, `Held ${held} years`]); else if (held !== null && held >= 10) pts.push([8, `Held ${held} years`]);
+  if (loanAge !== null && loanAge >= 8) pts.push([15, `Last mortgage recorded ${loanAge} years ago; many commercial loans run 5 to 10 years, so it may be near its end. The city does not record maturity dates.`]);
+  if (openC >= 5) pts.push([10, `${openC} open class C housing violations`]); else if (openC >= 1) pts.push([5, `${openC} open class C housing ${openC === 1 ? 'violation' : 'violations'}`]);
+  if (ecbDue >= 10000) pts.push([8, 'Unpaid Environmental Control Board penalties']);
+  if (openLit) pts.push([10, 'Open housing court case brought by the city']);
+  if (recentEv >= 3) pts.push([5, 'Several recent marshal evictions']);
+  if (lot && lot.owner && !isCompany(lot.owner) && held !== null && held >= 15) pts.push([5, 'Owned in a personal name for many years']);
+  if (lot && (lot.units_res || 0) >= 3 && owners.ok && !reg.contacts.length) pts.push([5, 'No current owner registration']);
+  const score = Math.min(100, pts.reduce((t, p) => t + p[0], 0));
+  const motivation = { score, level: score >= 50 ? 'High' : score >= 25 ? 'Moderate' : 'Low', reasons: pts.map(([points, text]) => ({ points, text })) };
   return {
-    signals, liens: lienRows, litigation, evictions, owner_company: ent.rows[0] || null, owner_is_company: !!(lot && isCompany(lot.owner)),
+    motivation, signals, liens: lienRows, litigation, evictions, owner_company: ent.rows[0] || null, owner_is_company: !!(lot && isCompany(lot.owner)),
     bbl: String(bbl), bin: hasBin ? String(bin) : '', ...splitBbl(bbl), borough_name: BORO[String(bbl)[0]], fetched_at: new Date().toISOString(),
     lot, sources: { lot: pluto.ok, documents: docs.ok, dob: dob.ok, ecb: ecb.ok, permits: permits.ok, hpd: hpd.ok, owners: owners.ok, comps: sold.ok, liens: liens.ok, litigation: lit.ok, evictions: evi.ok, company: ent.ok },
     hpd: hpd.rows.slice(0, 100), hpd_open: { A: 0, B: 0, C: 0, I: 0, ...hpd.rows.filter((v) => v.open).reduce((a, v) => ({ ...a, [v.cls]: (a[v.cls] || 0) + 1 }), {}) }, hpd_total: hpd.rows.length,
@@ -193,6 +248,110 @@ async function property(bbl, bin) {
 }
 
 // Lots built well under their permitted floor area. An estimate from the tax-lot file, not a zoning analysis.
+// Lots for a list of tax-lot numbers. The lot table keeps the number as a number, so it is tried unquoted first.
+async function plutoLots(bbls, select = 'bbl,address,ownername,bldgclass,unitsres,unitstotal,bldgarea,yearbuilt,zipcode,latitude,longitude') {
+  const out = new Map(), ids = [...new Set(bbls.filter(validBbl))];
+  for (let i = 0; i < ids.length; i += 80) {
+    const part = ids.slice(i, i + 80); let rows;
+    try { rows = await soda(DS.pluto, { $select: select, $where: `bbl in(${part.join(',')})`, $limit: '200' }); }
+    catch { rows = await soda(DS.pluto, { $select: select, $where: `bbl in(${part.map((b) => `'${b}'`).join(',')})`, $limit: '200' }); }
+    for (const r of rows) out.set(String(r.bbl || '').split('.')[0], r);
+  }
+  return out;
+}
+const GROUPS = { multifamily: ['C', 'D'], 'mixed-use': ['S'], retail: ['K'], office: ['O'], industrial: ['E', 'F', 'G'], hotel: ['H'], land: ['V'], 'small-residential': ['A', 'B'] };
+const groupOf = (cls) => { const c = String(cls || '').charAt(0).toUpperCase(); return Object.keys(GROUPS).find((g) => GROUPS[g].includes(c)) || 'other'; };
+const UNIT_CLASS = /^(C6|C8|D0|D4|R|A8|H7)/; // co-op and condo unit classes
+const lotRow = (bbl, p = {}) => ({ bbl, address: tidy(p.address), owner: tidy(p.ownername), cls: tidy(p.bldgclass), type: classLabel(p.bldgclass), group: groupOf(p.bldgclass), units: n(p.unitstotal), sqft: n(p.bldgarea), year: n(p.yearbuilt), zip: tidy(p.zipcode), lat: n(p.latitude), lng: n(p.longitude) });
+
+// Lots on the city's most recent tax lien sale list for a borough, larger buildings first. One- and two-family houses and condo units are left out.
+async function distressed({ borough, limit = 200 }) {
+  const rows = await soda(DS.liens, { borough: String(borough), $order: 'month DESC', $limit: '3000' });
+  if (!rows.length) return { month: null, lots: [] };
+  const month = rows[0].month, seen = new Map();
+  for (const r of rows) { if (r.month !== month) continue; const bbl = `${borough}${String(r.block).padStart(5, '0')}${String(r.lot).padStart(4, '0')}`; if (validBbl(bbl) && !seen.has(bbl)) seen.set(bbl, r); }
+  const lots = await plutoLots([...seen.keys()]);
+  const out = [...seen.entries()].map(([bbl, r]) => ({ ...lotRow(bbl, lots.get(bbl)), cycle: tidy(r.cycle), water_only: /yes/i.test(r.water_debt_only || '') }))
+    .filter((x) => x.address && !UNIT_CLASS.test(x.cls) && !['small-residential', 'other'].includes(x.group))
+    .sort((a, b) => (b.sqft || 0) - (a.sqft || 0));
+  return { month: dobDate(month), total: out.length, lots: out.slice(0, limit) };
+}
+
+// Lenders ranked by the mortgages they have recorded on comparable property: same borough, same kind of building, same size of loan.
+async function lenderMatch({ borough, group, min = 0, max = 0, months = 24, max_docs = 1000 }) {
+  const since = new Date(Date.now() - months * 30.44 * 86400000).toISOString().slice(0, 10);
+  const where = `doc_type='MTGE' AND document_amt >= ${Number(min) || 1}${Number(max) ? ` AND document_amt < ${Number(max)}` : ''} AND recorded_datetime > '${since}'`;
+  const q1 = { $select: 'document_id,doc_type,document_amt,recorded_datetime', $order: 'recorded_datetime DESC', $limit: String(max_docs) };
+  let docs; try { docs = await soda(DS.master, { ...q1, $where: `${where} AND recorded_borough = '${Number(borough)}'` }); } catch { docs = await soda(DS.master, { ...q1, $where: where }); }
+  docs = docs.filter((d) => !d.doc_type || d.doc_type === 'MTGE');
+  const byId = new Map(docs.map((d) => [d.document_id, d])), ids = [...byId.keys()], legals = [];
+  for (let i = 0; i < ids.length; i += 40) legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
+  const docLot = new Map();
+  for (const l of legals) { if (String(l.borough) !== String(borough) || docLot.has(l.document_id)) continue; const bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`; if (validBbl(bbl)) docLot.set(l.document_id, { bbl, address: tidy(`${l.street_number || ''} ${l.street_name || ''}`) }); }
+  const lots = await plutoLots([...new Set([...docLot.values()].map((x) => x.bbl))], 'bbl,bldgclass,address');
+  const keep = [...docLot.entries()].filter(([, x]) => { const p = lots.get(x.bbl); return p && !UNIT_CLASS.test(p.bldgclass || '') && (!group || groupOf(p.bldgclass) === group); }).map(([id]) => id);
+  const parties = [];
+  for (let i = 0; i < keep.length; i += 40) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: `${inList(keep.slice(i, i + 40))} AND party_type='2'`, $limit: '1000' }));
+  const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' '), agg = new Map(), seen = new Set();
+  for (const p of parties) {
+    if (String(p.party_type) !== '2' || !p.name) continue; const name = clean(p.name), k = `${p.document_id}|${name}`;
+    if (/MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/.test(name) || seen.has(k)) continue; seen.add(k);
+    const d = byId.get(p.document_id), x = docLot.get(p.document_id); if (!d || !x || !keep.includes(p.document_id)) continue;
+    const a = agg.get(name) || { name, loans: 0, volume: 0, last: '', examples: [] };
+    const amount = n(d.document_amt) || 0, date = dobDate(d.recorded_datetime);
+    a.loans++; a.volume += amount; if (date > a.last) a.last = date;
+    if (a.examples.length < 3) a.examples.push({ address: x.address || tidy((lots.get(x.bbl) || {}).address), bbl: x.bbl, amount, date, url: `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(p.document_id)}` });
+    agg.set(name, a);
+  }
+  return { built_at: new Date().toISOString(), since, searched: docs.length, matched: keep.length, lenders: [...agg.values()].sort((a, b) => b.loans - a.loans || b.volume - a.volume).slice(0, 40) };
+}
+
+// Building sales in one borough over the past year from the Department of Finance sales file: a month-by-month table and a report on the latest full month.
+async function boroughSales(borough) {
+  const since = new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10);
+  const classes = "(building_class_at_time_of like 'C%' OR building_class_at_time_of like 'D%' OR building_class_at_time_of like 'S%' OR building_class_at_time_of like 'K%' OR building_class_at_time_of like 'O%' OR building_class_at_time_of like 'E%' OR building_class_at_time_of like 'F%' OR building_class_at_time_of like 'G%' OR building_class_at_time_of like 'H%' OR building_class_at_time_of like 'V%')";
+  const rows = (await soda(DS.sales, { $select: 'address,neighborhood,building_class_at_time_of,sale_price,sale_date,gross_square_feet,total_units,block,lot', $where: `borough='${Number(borough)}' AND sale_price > 250000 AND sale_date > '${since}' AND ${classes}`, $order: 'sale_date DESC', $limit: '20000' }))
+    .filter((r) => !UNIT_CLASS.test(r.building_class_at_time_of || ''))
+    .map((r) => ({ address: tidy(r.address), neighborhood: tidy(r.neighborhood), cls: tidy(r.building_class_at_time_of), group: groupOf(r.building_class_at_time_of), price: n(r.sale_price), date: dobDate(r.sale_date), sf: n(r.gross_square_feet), units: n(r.total_units), bbl: `${borough}${String(r.block || '').padStart(5, '0')}${String(r.lot || '').padStart(4, '0')}` }));
+  const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); };
+  const months = new Map();
+  for (const r of rows) { const m = r.date.slice(0, 7); if (!months.has(m)) months.set(m, []); months.get(m).push(r); }
+  const table = [...months.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([month, rs]) => ({ month, sales: rs.length, volume: rs.reduce((t, r) => t + r.price, 0), median_price: median(rs.map((r) => r.price)), median_ppsf: median(rs.filter((r) => r.sf > 0).map((r) => Math.round(r.price / r.sf))), last_day: rs.reduce((d, r) => (r.date > d ? r.date : d), '') }));
+  // The newest month in the file is usually incomplete; report on the newest month that has sales dated on or after its 20th.
+  const pick = table.find((t) => Number(t.last_day.slice(8, 10)) >= 20) || table[0] || null;
+  let report = null;
+  if (pick) {
+    const rs = months.get(pick.month), i = table.indexOf(pick), prev = table[i + 1] || null, count = (key) => Object.entries(rs.reduce((a, r) => ({ ...a, [r[key] || 'Other']: (a[r[key] || 'Other'] || 0) + 1 }), {})).sort((a, b) => b[1] - a[1]);
+    report = { ...pick, previous: prev, by_type: count('group').map(([group, sales]) => ({ group, sales })), neighborhoods: count('neighborhood').slice(0, 6).map(([name, sales]) => ({ name, sales })),
+      top: [...rs].sort((a, b) => b.price - a.price).slice(0, 8).map((r) => ({ address: r.address, neighborhood: r.neighborhood, type: classLabel(r.cls), price: r.price, date: r.date, bbl: validBbl(r.bbl) ? r.bbl : '' })) };
+  }
+  return { borough: BORO[borough], built_at: new Date().toISOString(), months: table.slice(0, 13), report, recent: rows.slice(0, 25).map((r) => ({ address: r.address, neighborhood: r.neighborhood, type: classLabel(r.cls), price: r.price, date: r.date, bbl: validBbl(r.bbl) ? r.bbl : '' })) };
+}
+
+// The newest record of each kind at one lot, so that a later check can tell when something new has been filed.
+async function watchSnapshot(bbl, bin) {
+  const sp = splitBbl(bbl), first = (p) => p.then((r) => r[0] || null).catch(() => undefined);
+  const [docs, hpd, permit, dob] = await Promise.all([
+    acris(bbl).catch(() => undefined),
+    first(soda(DS.hpd, { boroid: sp.borough, block: sp.block, lot: sp.lot, $order: 'inspectiondate DESC', $limit: '1' })),
+    validBin(bin) ? first(soda(DS.permits, { bin__: String(bin), $order: 'job__ DESC', $limit: '1' })) : null,
+    validBin(bin) ? first(soda(DS.dob, { bin: String(bin), $order: 'issue_date DESC', $limit: '1' })) : null,
+  ]);
+  const snap = {};
+  if (docs) { const deed = docs.find((d) => /^DEED/.test(d.type)), loan = docs.find((d) => d.type === 'MTGE'); snap.deed = deed ? deed.id : ''; snap.deed_amount = deed ? deed.amount : null; snap.loan = loan ? loan.id : ''; snap.loan_amount = loan ? loan.amount : null; snap.loan_lender = loan ? (loan.party2[0] || '') : ''; }
+  if (hpd !== undefined) snap.hpd = hpd ? `${hpd.violationid || ''}|${dobDate(hpd.inspectiondate)}` : '';
+  if (permit !== undefined && permit !== null) snap.permit = `${permit.job__ || ''}|${permit.job_type || ''}`; else if (permit === null && validBin(bin)) snap.permit = '';
+  if (dob !== undefined && dob !== null) snap.dob = `${dob.number || dob.isn_dob_bis_viol || ''}|${dobDate(dob.issue_date)}`; else if (dob === null && validBin(bin)) snap.dob = '';
+  return snap;
+}
+
+// Lots inside a rectangle on the map, largest buildings first.
+async function lotsInView({ south, west, north, east, min_sqft = 0, limit = 300 }) {
+  const b = [south, west, north, east].map(Number); if (b.some((v) => !Number.isFinite(v))) return [];
+  const rows = await soda(DS.pluto, { $select: 'bbl,address,ownername,bldgclass,unitsres,unitstotal,bldgarea,yearbuilt,zipcode,latitude,longitude', $where: `latitude between ${b[0]} and ${b[2]} AND longitude between ${b[1]} and ${b[3]} AND bldgarea >= ${Number(min_sqft) || 0}`, $order: 'bldgarea DESC', $limit: String(Math.min(500, Number(limit) || 300)) });
+  return rows.map((r) => lotRow(String(r.bbl || '').split('.')[0], r)).filter((x) => validBbl(x.bbl) && x.lat && x.lng);
+}
+
 async function airRights({ borough, min_unused = 10000, min_lot = 2500, limit = 50 }) {
   // Parks, public facilities, utilities and government-owned lots are left out: they are not buildable sites a buyer can pursue.
   const where = ['residfar > 0', `lotarea >= ${Number(min_lot) || 0}`, `(residfar * lotarea - bldgarea) >= ${Number(min_unused) || 0}`,
@@ -228,5 +387,5 @@ async function selfCheck(address = '350 Fifth Avenue, Manhattan') {
   await step('air rights screen', async () => `${(await airRights({ borough: '1', limit: 5 })).length} rows`);
   return out;
 }
-module.exports = { rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));

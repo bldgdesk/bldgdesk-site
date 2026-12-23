@@ -103,3 +103,55 @@ Every query the site sends was run against the live city services on 22 December
 - `db.js` - database tables (SQLite, stored in `DATA_DIR/app.db`)
 - `public/` - the site itself (`index.html`, `app.js`, `styles.css`)
 - `seed.js` - sample deals
+
+
+## New-deal emails
+
+A member with buy boxes hears only about deals that fit one, and hears early. A member with no buy box gets one email for every deal when it opens to all members, with its public facts and a link, until they set a buy box up. The seller is skipped. WhatsApp follows the same rule. Each email carries a one-click stop link, and members can switch the emails on or off under Dashboard, Account. Set `MAILING_ADDRESS` so the footer carries a postal address, which U.S. law requires on marketing email. `DEAL_EMAILS=0` turns the feature off. Resend's free plan sends at most 100 emails a day.
+
+## WhatsApp
+
+One business number on Meta's official WhatsApp Cloud API, private chats only. The site does not automate WhatsApp groups: Meta's group feature for businesses is limited to verified accounts and 8 people, and unofficial automation gets numbers banned.
+
+What it does:
+
+- A member connects under Dashboard, Account. The site shows a one-time code; the member sends `JOIN 123456` from their own WhatsApp. That proves the number is theirs and records their consent.
+- New deals are sent to connected members by the same rule as email: only matching deals, early, to members with a buy box; every deal, when it opens, to members without one. Only public facts and a link are sent.
+- Members can message the number. An assistant answers questions about deals and about their own agreements and offers, and passes call and tour requests to the seller through the deal room. It is never given a deal's address, seller or documents. `TEAM` reaches a person (listed under Admin, WhatsApp), `STOP` ends deal messages, `START` resumes them.
+- For a WhatsApp group you run by hand, admins and the deal's owner have a "Copy group post" button on each live deal.
+
+Setup, once:
+
+1. In Meta Business Manager, create a business portfolio and a WhatsApp Business Account, and add a phone number that is not already on WhatsApp. Complete business verification.
+2. At developers.facebook.com, create an app with the WhatsApp product. Note the Phone number ID and the App secret. Create a System User with a permanent token that has `whatsapp_business_messaging`.
+3. Set `WHATSAPP_NUMBER`, `WHATSAPP_PHONE_ID`, `WHATSAPP_TOKEN`, `WHATSAPP_APP_SECRET` and a `WHATSAPP_VERIFY_TOKEN` of your choosing on the host.
+4. In the app's WhatsApp configuration, set the webhook to `https://your-domain/api/whatsapp/webhook` with the same verify token, and subscribe to `messages`.
+5. Create a message template named `new_deal` (category Marketing, language English US) with the body `New on BLDGDESK: {{1}}. {{2}}. See it: {{3}}` and, once approved, set `WHATSAPP_DEAL_TEMPLATE=new_deal`. Without it, deals reach only members who wrote within the last 24 hours.
+6. Set `ANTHROPIC_API_KEY` to turn the assistant on. Without it, members' messages are passed to the admins.
+
+Meta charges per template message sent. Free-form replies within 24 hours of a member's message are not charged.
+
+
+## Sales news, the Data page and prompts
+
+- **Sales news.** Once a day the site reads deeds newly recorded with the city at or above `NEWS_MIN_PRICE` (default $2,000,000) and writes a short article for each under News, signed BLDGDESK Research. Each article has its own page for search engines and links to the property record and the deed. Partial interests, multi-lot deeds, condo units and transfers with the same name on both sides are left out. Companies are named as recorded; private individuals are not named. Admins can delete an article or fetch new sales on demand from the News page. `AUTO_NEWS=0` turns it off.
+- **Data.** The navigation item "Data" opens a page linking property records, rankings, air rights and recorded sales.
+- **Prompts.** A visitor who is not signed in sees one dismissible invitation to join, after opening a second deal or a third article. A new buyer sees one welcome prompt pointing to buy boxes and WhatsApp. Each shows once per browser.
+
+
+## More data pages
+
+All of these read the same public city records as the property report.
+
+- **Borough pages** (`/nyc/brooklyn` and the other four, public). Off-market deals in the borough, a monthly sales report, a year of sales and prices, and recorded sales. The monthly report is also posted under News once per borough per month.
+- **Find a lender** (`/lender-match`). Lenders ranked by mortgages recorded in the past two years on comparable property: same borough, same kind of building, same loan size, with up to three example loans each. The first search for a combination can take a minute; results are kept for the cache period. Free members see the top three.
+- **Distressed buildings** (`/distressed`). Buildings on the latest city tax lien sale list by borough, largest first. Free members see the first ten.
+- **Seller signals score.** Each property report carries a 0 to 100 score that adds up public-record facts (lien list, long hold, an old mortgage, violations, court cases). It is labelled as not a prediction. The city does not record loan maturity dates, so "loan may be near its end" is inferred from the age of the last mortgage.
+- **Watch alerts.** Every saved property is checked once a day; its saver gets an alert and an email when a new deed, mortgage, permit or violation is recorded.
+- **Property map** (`/map`). Recorded sales, the lien list, or the largest buildings in view. Map images come from OpenStreetMap's public tile service, which is meant for light use; if traffic grows, switch to a paid tile provider by changing the tile address in `public/app.js` and the image source in the security header in `server.js`.
+
+Not yet checked against the live city data: the borough filter on the sales file and the borough filter on recorded mortgages. Each falls back safely, but confirm both after deploying.
+
+## Photo stamp
+
+Every photo added through the listing form is stamped with the logo in its lower right corner in the browser, before it is uploaded, and brought down to 2,400 pixels on the long side. The site never receives the unstamped original. The stamp image is `public/logo-stamp.svg`. Someone who bypasses the form and calls the upload address directly could add an unstamped photo to their own listing; admin review is the check on that.

@@ -28,6 +28,8 @@ const CFG = {
   proPriceLabel: env('PRO_PRICE_LABEL', '$29.99 / month'), contactEmail: env('CONTACT_EMAIL'),
   stripeKey: env('STRIPE_SECRET_KEY'), stripePrice: env('STRIPE_PRICE_ID'),
   stripeWebhookSecret: env('STRIPE_WEBHOOK_SECRET'), stripeTrialDays: Number(env('STRIPE_TRIAL_DAYS', '0')),
+  autoNews: env('AUTO_NEWS', '1') !== '0', newsMinPrice: Number(env('NEWS_MIN_PRICE', '2000000')) || 2000000,
+  dealEmails: env('DEAL_EMAILS', '1') !== '0', mailingAddress: env('MAILING_ADDRESS'),
   resendKey: env('RESEND_API_KEY'), emailFrom: env('EMAIL_FROM', 'BLDGDESK <deals@bldgdesk.com>'),
   earlyHours: Number(env('EARLY_ACCESS_HOURS', '24')), listingDays: Number(env('LISTING_DAYS', '45')),
   freeBoxes: Number(env('FREE_BUY_BOXES', '3')),
@@ -55,6 +57,7 @@ const db = require('./db').open(CFG.dataDir);
 const nyc = require('./nyc');
 const qr = require('./qr.js');
 const analyst = require('./analyst.js');
+const wa = require('./whatsapp.js');
 const LOAN_TYPES = ['Acquisition', 'Refinance', 'Bridge', 'Construction', 'Mezzanine or preferred equity'];
 const stmts = new Map();
 const q = (sql) => stmts.get(sql) || (stmts.set(sql, db.prepare(sql)), stmts.get(sql));
@@ -144,11 +147,11 @@ setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (h.res
 
 // Emails go through a small queue: a few at a time, with retries, so a deal that matches many buyers does not flood the provider.
 const outbox = []; let sending = 0;
-function sendEmail(to, subject, text) {
+function sendEmail(to, subject, text, headers) {
   subject = line(subject, 200);
   if (!CFG.resendKey) { console.log(`[email not sent - no RESEND_API_KEY] to=${line(to)} subject=${subject}\n${text}`); return; }
   if (outbox.length > 20000) { console.error('[email dropped - queue full]', to); return; }
-  outbox.push({ to, subject, text, tries: 0 }); drainOutbox();
+  outbox.push({ to, subject, text, headers, tries: 0 }); drainOutbox();
 }
 async function drainOutbox() {
   if (sending >= 2 || !outbox.length) return;
@@ -156,7 +159,7 @@ async function drainOutbox() {
   try {
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST', headers: { Authorization: `Bearer ${CFG.resendKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: CFG.emailFrom, to: m.to, subject: m.subject, text: m.text }), signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ from: CFG.emailFrom, to: m.to, subject: m.subject, text: m.text, ...(m.headers ? { headers: m.headers } : {}) }), signal: AbortSignal.timeout(15000),
     });
     if ((r.status === 429 || r.status >= 500) && ++m.tries < 4) setTimeout(() => { outbox.push(m); drainOutbox(); }, 2000 * 2 ** m.tries).unref();
     else if (!r.ok) console.error('[email failed]', r.status, await r.text());
@@ -235,7 +238,8 @@ function currentUser(req) {
 const publicUser = (u) => u && {
   id: u.id, email: u.email, name: u.name, company: u.company, phone: u.phone, role: u.role, license_no: u.license_no, plan: u.plan,
   email_verified: !!u.email_verified, totp_enabled: !!u.totp_enabled, all_cash: !!u.all_cash, buyer_profile: u.buyer_profile || '',
-  pof_verified: !!u.pof_verified, ref_code: u.ref_code,
+  pof_verified: !!u.pof_verified, ref_code: u.ref_code, deal_emails: u.deal_emails !== 0,
+  whatsapp: !!u.wa_phone, whatsapp_deals: !!u.wa_phone && !!u.wa_optin_at, whatsapp_ending: u.wa_phone ? String(u.wa_phone).slice(-4) : '',
 };
 const needUser = (ctx) => ctx.user || bad('Sign in to continue.', 401);
 // In production an admin account only has admin powers once two-step sign-in is on.
@@ -364,7 +368,36 @@ function publish(l) {
   for (const [uid, c] of matched) {
     if (!q('INSERT OR IGNORE INTO early_access (listing_id, user_id) VALUES (?,?)').run(l.id, uid).changes) continue;
     notify(uid, l.id, 'alert', `New deal matching "${c.name}": ${l.title} in ${l.city}, ${l.state}${early ? `. You see it ${CFG.earlyHours} hours before the open tape.` : ''}`, true);
+    try { waDeal(q('SELECT * FROM users WHERE id=?').get(uid), l, `New deal matching "${c.name}"`); } catch (e) { console.error(e); }
   }
+  try { broadcastDeals(); } catch (e) { console.error(e); }
+}
+// Who hears about a new deal:
+// - A member with buy boxes hears only about deals that fit one, and hears early (see publish).
+// - A member with no buy box hears about every deal, when it opens to everyone, until they set one up.
+// Members can turn the emails off, and WhatsApp follows the same rule.
+function unsubLink(u) {
+  let k = u.unsub_key;
+  if (!k) { k = crypto.randomBytes(16).toString('hex'); q('UPDATE users SET unsub_key=? WHERE id=?').run(k, u.id); }
+  return `${CFG.baseUrl}/unsubscribe?u=${u.id}&k=${k}`;
+}
+function broadcastDeals() {
+  const out = { deals: 0, emails: [], whatsapp: 0 };
+  for (const l of q("SELECT * FROM listings WHERE status='live' AND deleted_at IS NULL AND broadcast_at IS NULL AND (public_at IS NULL OR public_at <= datetime('now'))").all()) {
+    q("UPDATE listings SET broadcast_at=datetime('now') WHERE id=?").run(l.id); out.deals++;
+    const facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`, l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ');
+    const summary = String(l.summary || '').length > 320 ? `${String(l.summary).slice(0, 317)}...` : String(l.summary || '');
+    for (const u of q('SELECT * FROM users WHERE disabled=0 AND id != ? AND id NOT IN (SELECT user_id FROM early_access WHERE listing_id=?) AND id NOT IN (SELECT user_id FROM criteria)').all(l.owner_id, l.id)) {
+      if (waDeal(u, l, `New on ${CFG.siteName}`)) out.whatsapp++;
+      if (!CFG.dealEmails || !u.deal_emails || !canEmail(u)) continue;
+      const stop = unsubLink(u);
+      sendEmail(u.email, `${CFG.siteName}: new deal, ${l.title}`,
+        `New on the desk:\n\n${l.title}\n${facts}\n\n${summary}\n\nSee the deal: ${CFG.baseUrl}/deals/${l.id}\n\nThe address, documents and seller open after you sign the confidentiality agreement.\n\n--\nYou get every new deal because you have not set up a buy box yet.\nHear only about deals that fit you: ${CFG.baseUrl}/dashboard?tab=boxes\nStop these emails: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
+        { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+      out.emails.push(u.email);
+    }
+  }
+  return out;
 }
 function expireListings() {
   for (const l of q("SELECT * FROM listings WHERE status='live' AND expiry_warned=0 AND COALESCE(confirmed_at, published_at) < datetime('now', ?)").all(`-${Math.max(1, CFG.listingDays - 7)} days`)) {
@@ -406,7 +439,7 @@ route('GET', '/api/config', () => ({
   siteName: CFG.siteName, tagline: CFG.tagline, assetTypes: ASSET_TYPES, dealTypes: DEAL_TYPES, states: STATES,
   contactRequiresPro: CFG.contactRequiresPro, proPriceLabel: CFG.proPriceLabel,
   billingEnabled: !!(CFG.stripeKey && CFG.stripePrice), ndaVersion: NDA_VERSION, requireVerified: CFG.requireVerified,
-  earlyHours: CFG.earlyHours, listingDays: CFG.listingDays, freeBoxes: CFG.freeBoxes, listingTermsVersion: LISTING_TERMS_VERSION,
+  dealEmails: CFG.dealEmails, whatsapp: wa.enabled(), earlyHours: CFG.earlyHours, listingDays: CFG.listingDays, freeBoxes: CFG.freeBoxes, listingTermsVersion: LISTING_TERMS_VERSION,
   feePct: Number(env('FEE_PERCENT', '1')), analyst: analyst.enabled(), nycData: CFG.nycData, nycFreeReports: CFG.nycFreeReports, loanTypes: LOAN_TYPES, contactEmail: CFG.contactEmail,
 }));
 
@@ -505,6 +538,148 @@ route('POST', '/api/me/totp/disable', async (ctx) => {
   q("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_step=0 WHERE id=?").run(u.id);
   return { ok: true };
 });
+// ---------------------------------------------------------------- WhatsApp
+// Private chats on one business number. A member connects by sending a one-time code from their own WhatsApp, which proves the number is theirs
+// and records their consent. New deals go to connected members; an assistant answers their questions and passes requests to sellers and the team.
+const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
+async function waSay(u, phone, body) { waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
+const waWindowOpen = (u) => !!u.wa_last_in && u.wa_last_in > new Date(Date.now() - 23.5 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
+// Free text is only allowed within 24 hours of the member's last message; outside it WhatsApp requires the approved template.
+function waDeal(u, l, lead) {
+  if (!wa.enabled() || !u.wa_phone || !u.wa_optin_at || u.disabled) return false;
+  const facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`, l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ');
+  const link = `${CFG.baseUrl}/deals/${l.id}`;
+  if (waWindowOpen(u)) { waSay(u, u.wa_phone, `${lead}: ${l.title}\n${facts}\n${link}\n\nReply STOP to turn these off.`); return true; }
+  if (!wa.hasTemplate()) return false;
+  waOut(u.id, u.wa_phone, `[template] ${l.title} | ${facts} | ${link}`); wa.sendTemplate(u.wa_phone, [l.title, facts, link]); return true;
+}
+const waFacts = (l) => ({ deal_id: l.id, deal_no: dealNo(l.id), title: l.title, city: l.city, state: l.state, asset_type: l.asset_type, asking_price: l.price, units: l.units, square_feet: l.sqft, cap_rate: l.cap_rate, noi: l.noi, year_built: l.year_built, status: l.status, link: `${CFG.baseUrl}/deals/${l.id}` });
+function waTool(u, name, input) {
+  const visible = (l) => l && !l.deleted_at && ['live', 'under_contract'].includes(l.status) && canSeeEarly(l, u);
+  const signed = (l) => !!q('SELECT 1 FROM ndas WHERE listing_id=? AND user_id=?').get(l.id, u.id);
+  if (name === 'list_deals') {
+    const st = str(input.state, 2).toUpperCase(), at = str(input.asset_type, 40).toLowerCase();
+    const rows = q("SELECT * FROM listings WHERE status='live' AND deleted_at IS NULL ORDER BY COALESCE(public_at, published_at) DESC LIMIT 200").all()
+      .filter((l) => visible(l) && (!st || l.state === st) && (!at || String(l.asset_type).toLowerCase().includes(at)));
+    return { count: rows.length, deals: rows.slice(0, 8).map(waFacts), all_deals: `${CFG.baseUrl}/deals` };
+  }
+  if (name === 'deal_details') {
+    const l = q('SELECT * FROM listings WHERE id=?').get(Number(input.deal_id) || 0);
+    if (!visible(l)) return { error: 'No deal with that number is available to this member.' };
+    return { ...waFacts(l), summary: str(l.summary, 600), member_has_signed_agreement: signed(l), note: 'Address, seller and documents are in the deal room at the link after signing.' };
+  }
+  if (name === 'my_status') {
+    return {
+      signed_agreements: q('SELECT l.id deal_id, l.title, l.status FROM ndas n JOIN listings l ON l.id=n.listing_id WHERE n.user_id=? AND l.deleted_at IS NULL ORDER BY n.id DESC LIMIT 10').all(u.id),
+      offers: q('SELECT l.id deal_id, l.title, o.price, o.status FROM offers o JOIN listings l ON l.id=o.listing_id WHERE o.buyer_id=? ORDER BY o.id DESC LIMIT 10').all(u.id),
+      buy_boxes: q('SELECT COUNT(*) c FROM criteria WHERE user_id=?').get(u.id).c, plan: u.plan, dashboard: `${CFG.baseUrl}/dashboard`,
+    };
+  }
+  if (name === 'request_meeting') {
+    const l = q('SELECT * FROM listings WHERE id=?').get(Number(input.deal_id) || 0);
+    if (!visible(l)) return { error: 'No deal with that number is available to this member.' };
+    if (l.owner_id === u.id) return { error: 'This is the member\'s own listing.' };
+    if (!signed(l)) return { error: 'The member has not signed the confidentiality agreement for this deal. They must sign on the site first.', link: `${CFG.baseUrl}/deals/${l.id}` };
+    if (q("SELECT COUNT(*) c FROM wa_requests WHERE user_id=? AND created_at > datetime('now','-1 day')").get(u.id).c >= 10) return { error: 'Too many requests today. Offer to pass the member to the team.' };
+    const kind = input.kind === 'tour' ? 'tour' : 'call', times = line(input.times, 300), note = line(input.note, 300);
+    q('INSERT INTO wa_requests (user_id, listing_id, kind, detail) VALUES (?,?,?,?)').run(u.id, l.id, kind, `${times}${note ? ` | ${note}` : ''}`);
+    q('INSERT INTO messages (listing_id, buyer_id, sender_id, body) VALUES (?,?,?,?)').run(l.id, u.id, u.id, `Request for a ${kind}, sent through the ${CFG.siteName} WhatsApp assistant.\nSuggested times: ${times}${note ? `\nNote: ${note}` : ''}`);
+    notify(l.owner_id, l.id, 'message', `${u.name} asked for a ${kind} on "${l.title}". Suggested times: ${times}. Answer in the deal's messages.`, true);
+    return { ok: true, passed_to: 'the seller, through the deal room messages', where_the_answer_arrives: `${CFG.baseUrl}/deals/${l.id}` };
+  }
+  if (name === 'handoff_to_team') { waHandoff(u, line(input.reason, 300)); return { ok: true, note: 'A person will follow up by WhatsApp or email.' }; }
+  return { error: 'Unknown tool.' };
+}
+function waHandoff(u, reason) {
+  q("INSERT INTO wa_requests (user_id, listing_id, kind, detail) VALUES (?, NULL, 'team', ?)").run(u.id, reason);
+  for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, null, 'whatsapp', `${u.name} asked for a person on WhatsApp: ${reason || 'no reason given'}. See Admin, WhatsApp.`, true);
+}
+function waHistory(u) {
+  // The newest messages, oldest first, merged so that turns alternate and the first is the member's.
+  const rows = q("SELECT direction, body FROM wa_messages WHERE user_id=? AND body NOT LIKE '[template]%' ORDER BY id DESC LIMIT 14").all(u.id).reverse(), out = [];
+  for (const r of rows) {
+    const role = r.direction === 'in' ? 'user' : 'assistant', last = out[out.length - 1];
+    if (!out.length && role !== 'user') continue;
+    if (last && last.role === role) last.content += `\n${r.body}`; else out.push({ role, content: r.body });
+  }
+  while (out.length && out[out.length - 1].role !== 'user') out.pop();
+  return out;
+}
+async function waInbound(m) {
+  const phone = String(m.from || '').replace(/\D/g, ''); if (!phone || !m.id) return;
+  const text = m.type === 'text' ? str(m.text && m.text.body, 2000) : '';
+  let u = q("SELECT * FROM users WHERE wa_phone=? AND disabled=0").get(phone);
+  if (!q("INSERT OR IGNORE INTO wa_messages (user_id, phone, direction, body, wa_id) VALUES (?,?, 'in', ?, ?)").run(u ? u.id : null, phone, text || `[${line(m.type, 20)}]`, String(m.id)).changes) return; // delivered twice
+  const join = text.toUpperCase().match(/^JOIN\s+(\d{6})$/);
+  if (join) {
+    const who = q("SELECT * FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes') AND disabled=0").get(join[1]);
+    if (!who) return waSay(u, phone, `That code is not valid or has expired. Get a new one at ${CFG.baseUrl}/dashboard?tab=account`);
+    q("UPDATE users SET wa_phone='', wa_optin_at=NULL WHERE wa_phone=? AND id != ?").run(phone, who.id);
+    q("UPDATE users SET wa_phone=?, wa_optin_at=datetime('now'), wa_last_in=datetime('now'), wa_code='', wa_code_at=NULL WHERE id=?").run(phone, who.id);
+    q('UPDATE wa_messages SET user_id=? WHERE wa_id=?').run(who.id, String(m.id));
+    return waSay(who, phone, `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here, and you can ask me about deals, your agreements and offers, or to set up a call or tour with a seller. I'm an automated assistant. Type TEAM for a person, STOP to turn this off.`);
+  }
+  if (!u) {
+    if (q("SELECT COUNT(*) c FROM wa_messages WHERE phone=? AND direction='out' AND created_at > datetime('now','-1 day')").get(phone).c >= 3) return;
+    return waSay(null, phone, `This number is not connected to a ${CFG.siteName} account. Sign in at ${CFG.baseUrl}/dashboard?tab=account and choose Connect WhatsApp.`);
+  }
+  q("UPDATE users SET wa_last_in=datetime('now') WHERE id=?").run(u.id); u = q('SELECT * FROM users WHERE id=?').get(u.id);
+  const word = text.toUpperCase().replace(/[^A-Z]/g, '');
+  if (['STOP', 'UNSUBSCRIBE', 'CANCEL'].includes(word)) { q('UPDATE users SET wa_optin_at=NULL WHERE id=?').run(u.id); return waSay(u, phone, `Done. ${CFG.siteName} will not send you deals on WhatsApp. Type START to turn them back on.`); }
+  if (word === 'START') { q("UPDATE users SET wa_optin_at=datetime('now') WHERE id=?").run(u.id); return waSay(u, phone, 'New deals are back on. Type STOP any time.'); }
+  if (['TEAM', 'HUMAN', 'AGENT', 'PERSON'].includes(word)) { waHandoff(u, 'Asked for a person'); return waSay(u, phone, `I've passed this to the ${CFG.siteName} team. Someone will follow up here or by email.`); }
+  if (!text) return waSay(u, phone, 'I can only read text messages. Type your question, or TEAM for a person.');
+  if (q("SELECT COUNT(*) c FROM wa_messages WHERE user_id=? AND direction='out' AND created_at > datetime('now','-1 day')").get(u.id).c >= 60) return;
+  if (!wa.assistantOn()) { waHandoff(u, text.slice(0, 200)); return waSay(u, phone, `Thanks. I've passed your message to the ${CFG.siteName} team. You can also see everything at ${CFG.baseUrl}/dashboard`); }
+  let reply = '';
+  try { reply = await wa.converse({ site: CFG.siteName, base: CFG.baseUrl, member: u.name, history: waHistory(u), runTool: (n, i) => waTool(u, n, i) }); } catch (e) { console.error('[whatsapp assistant]', e.message); }
+  return waSay(u, phone, reply || `Sorry, I could not answer that just now. Type TEAM for a person, or see ${CFG.baseUrl}/dashboard`);
+}
+route('GET', '/api/whatsapp/webhook', (ctx) => {
+  const p = ctx.url.searchParams;
+  if (!wa.enabled() || p.get('hub.mode') !== 'subscribe' || p.get('hub.verify_token') !== wa.VERIFY) bad('Not found.', 404);
+  ctx.res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); ctx.res.end(String(p.get('hub.challenge') || ''));
+});
+route('POST', '/api/whatsapp/webhook', async (ctx) => {
+  if (!wa.enabled()) bad('Not found.', 404);
+  const raw = await readBody(ctx.req, 1024 * 1024);
+  if (!wa.verifySignature(raw, ctx.req.headers['x-hub-signature-256'])) bad('Bad signature.', 400);
+  let ev; try { ev = JSON.parse(raw.toString('utf8')); } catch { bad('Bad event.'); }
+  const msgs = [];
+  for (const e of (ev && ev.entry) || []) for (const c of e.changes || []) for (const m of (c.value && c.value.messages) || []) msgs.push(m);
+  // Answer Meta at once and do the work afterwards; a slow reply makes Meta send the event again.
+  setImmediate(async () => { for (const m of msgs.slice(0, 20)) { try { await waInbound(m); } catch (e) { console.error('[whatsapp inbound]', e); } } });
+  return { ok: true };
+});
+route('POST', '/api/me/whatsapp/code', (ctx) => {
+  const u = needVerified(ctx); if (!wa.enabled()) bad('WhatsApp is not set up yet.', 503);
+  rateLimit(`wacode:${u.id}`, 10, 3600000);
+  let code; do { code = String(crypto.randomInt(100000, 1000000)); } while (q("SELECT 1 FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes')").get(code));
+  q("UPDATE users SET wa_code=?, wa_code_at=datetime('now') WHERE id=?").run(code, u.id);
+  return { code, link: `https://wa.me/${wa.NUMBER}?text=${encodeURIComponent(`JOIN ${code}`)}`, minutes: 30 };
+});
+route('DELETE', '/api/me/whatsapp', (ctx) => {
+  const u = needUser(ctx); q("UPDATE users SET wa_phone='', wa_optin_at=NULL, wa_code='', wa_code_at=NULL WHERE id=?").run(u.id);
+  return { user: publicUser(q('SELECT * FROM users WHERE id=?').get(u.id)) };
+});
+route('GET', '/api/admin/whatsapp', (ctx) => {
+  needAdmin(ctx);
+  return {
+    on: wa.enabled(), assistant: wa.assistantOn(), template: wa.hasTemplate(), connected: q("SELECT COUNT(*) c FROM users WHERE wa_phone != '' AND wa_optin_at IS NOT NULL").get().c,
+    requests: q("SELECT r.id, r.kind, r.detail, r.status, r.created_at, u.name, u.email, l.title FROM wa_requests r JOIN users u ON u.id=r.user_id LEFT JOIN listings l ON l.id=r.listing_id ORDER BY r.id DESC LIMIT 50").all(),
+    messages: q('SELECT m.direction, m.body, m.created_at, u.name FROM wa_messages m LEFT JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 100').all(),
+  };
+});
+route('POST', '/api/admin/whatsapp/requests/(\\d+)', (ctx, id) => { needAdmin(ctx); q("UPDATE wa_requests SET status='done' WHERE id=?").run(Number(id)); return { ok: true }; });
+
+const unsubscribe = (ctx) => {
+  const p = ctx.url.searchParams, u = q('SELECT id, unsub_key FROM users WHERE id=?').get(Number(p.get('u')) || 0), k = String(p.get('k') || '');
+  if (!u || !u.unsub_key || k.length !== u.unsub_key.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(u.unsub_key))) bad('That link is not valid. Sign in and turn the emails off under Dashboard, Account.', 400);
+  q('UPDATE users SET deal_emails=0 WHERE id=?').run(u.id);
+  return { ok: true };
+};
+route('GET', '/api/unsubscribe', unsubscribe);
+route('POST', '/api/unsubscribe', unsubscribe);
 route('GET', '/api/me', (ctx) => ({
   referrals: ctx.user ? q('SELECT COUNT(*) c FROM users WHERE referred_by=?').get(ctx.user.id).c : 0,
   user: publicUser(ctx.user),
@@ -518,7 +693,7 @@ route('PATCH', '/api/me', async (ctx) => {
     if (!(await checkPasswordAsync(String(b.current_password || ''), u.pass_hash))) bad('Your current password is not right. Nothing was changed.');
     if (String(b.new_password).length < 10) bad('Use a password of at least 10 characters.');
   }
-  q('UPDATE users SET name=?, company=?, phone=?, all_cash=?, buyer_profile=? WHERE id=?').run(name, line(b.company, 120), line(b.phone, 40), b.all_cash ? 1 : 0, str(b.buyer_profile, 1500), u.id);
+  q('UPDATE users SET name=?, company=?, phone=?, all_cash=?, buyer_profile=?, deal_emails=? WHERE id=?').run(name, line(b.company, 120), line(b.phone, 40), b.all_cash ? 1 : 0, str(b.buyer_profile, 1500), b.deal_emails === undefined ? u.deal_emails : (b.deal_emails ? 1 : 0), u.id);
   if (b.new_password) {
     q('UPDATE users SET pass_hash=? WHERE id=?').run(await hashPasswordAsync(String(b.new_password)), u.id);
     dropOtherSessions(ctx, u.id); // anyone else signed in to this account is signed out
@@ -1000,7 +1175,7 @@ route('GET', '/api/nyc/property/(\\d{10})', async (ctx, bbl) => {
   return { report, live_deal: deal ? deal.id : null, remaining: paid ? null : Math.max(0, CFG.nycFreeReports - q('SELECT COUNT(*) c FROM nyc_views WHERE user_id=? AND day=?').get(u.id, day).c) };
 });
 // Saved properties: a member's own list of buildings from the records, exported as a spreadsheet file from the page.
-route('GET', '/api/saved-properties', (ctx) => ({ saved: q('SELECT bbl, bin, address, borough, owner, note, created_at FROM saved_props WHERE user_id=? ORDER BY created_at DESC').all(needUser(ctx).id) }));
+route('GET', '/api/saved-properties', (ctx) => ({ saved: q('SELECT bbl, bin, address, borough, owner, note, created_at, checked_at FROM saved_props WHERE user_id=? ORDER BY created_at DESC').all(needUser(ctx).id) }));
 route('POST', '/api/saved-properties/(\\d{10})', async (ctx, bbl) => {
   const u = needUser(ctx), b = await readJson(ctx.req), cap = u.plan === 'pro' || isAdmin(u) ? 1000 : 25;
   if (!nyc.validBbl(bbl)) bad('That is not a valid borough-block-lot number.');
@@ -1029,6 +1204,105 @@ route('GET', '/api/nyc/air-rights', async (ctx) => {
   const o = { borough: str(p.get('borough'), 1), min_unused: num(p.get('min_unused') || 10000, { max: 1e8 }), min_lot: num(p.get('min_lot') || 2500, { max: 1e8 }) };
   return { results: await cached(`air:${JSON.stringify(o)}`, () => nyc.airRights(o)) };
 });
+
+// --- distressed list, lender match, borough pages, map and watch alerts
+const BOROUGHS = [{ code: '3', slug: 'brooklyn', name: 'Brooklyn', cities: ['brooklyn'] }, { code: '4', slug: 'queens', name: 'Queens', cities: ['queens', 'astoria', 'long island city', 'flushing', 'jamaica', 'ridgewood', 'forest hills', 'jackson heights', 'sunnyside', 'woodside', 'elmhurst', 'far rockaway'] },
+  { code: '1', slug: 'manhattan', name: 'Manhattan', cities: ['manhattan', 'new york', 'new york city', 'nyc'] }, { code: '2', slug: 'bronx', name: 'The Bronx', cities: ['bronx', 'the bronx'] }, { code: '5', slug: 'staten-island', name: 'Staten Island', cities: ['staten island'] }];
+const boroBy = (v) => BOROUGHS.find((b) => b.code === String(v) || b.slug === String(v).toLowerCase());
+const boroDeals = (b) => q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND state='NY' AND lower(trim(city)) IN (${b.cities.map(() => '?').join(',')}) ORDER BY featured DESC, published_at DESC LIMIT 12`).all(...b.cities);
+const paid = (u) => u.plan === 'pro' || isAdmin(u);
+const day1 = (key, fn) => cached(key, fn); // kept for the usual cache period
+route('GET', '/api/nyc/distressed', async (ctx) => {
+  const u = needNyc(ctx), b = boroBy(ctx.url.searchParams.get('borough') || '3') || bad('Choose a borough.');
+  rateLimit(`dist:${u.id}`, 120, 3600000);
+  const r = await day1(`distressed:${b.code}`, () => nyc.distressed({ borough: b.code }));
+  return { ...r, borough: b.name, lots: paid(u) ? r.lots : r.lots.slice(0, 10), full: paid(u) };
+});
+const LOAN_BANDS = { a: [0, 2e6, 'Under $2M'], b: [2e6, 5e6, '$2M to $5M'], c: [5e6, 15e6, '$5M to $15M'], d: [15e6, 5e7, '$15M to $50M'], e: [5e7, 0, '$50M and up'] };
+route('GET', '/api/nyc/lender-match', async (ctx) => {
+  const u = needNyc(ctx), p = ctx.url.searchParams, b = boroBy(p.get('borough') || '') || bad('Choose a borough.');
+  const group = str(p.get('group'), 30), band = LOAN_BANDS[str(p.get('band'), 1)] || bad('Choose a loan size.');
+  if (!nyc.GROUPS[group] || group === 'small-residential') bad('Choose a kind of property.');
+  rateLimit(`lm:${u.id}`, 40, 3600000);
+  const r = await cached(`lendermatch:${b.code}:${group}:${band[0]}`, () => nyc.lenderMatch({ borough: b.code, group, min: band[0], max: band[1] }));
+  return { ...r, borough: b.name, group, band: band[2], lenders: paid(u) ? r.lenders : r.lenders.slice(0, 3), full: paid(u), total_lenders: r.lenders.length };
+});
+route('GET', '/api/nyc/borough/([a-z-]+)', async (ctx, slug) => {
+  if (!CFG.nycData) bad('Not found.', 404);
+  const b = boroBy(slug) || bad('That borough was not found.', 404);
+  rateLimit(`boro:${ctx.ip}`, 120, 3600000);
+  let sales = null; try { sales = await day1(`borosales:${b.code}`, () => nyc.boroughSales(b.code)); } catch { /* the page still shows deals and news */ }
+  return { borough: b.name, slug: b.slug, deals: boroDeals(b).map(teaser), sales, news: q("SELECT id, title, created_at FROM news WHERE kind='sale' AND bbl LIKE ? ORDER BY id DESC LIMIT 12").all(`${b.code}%`), boroughs: BOROUGHS.map((x) => ({ slug: x.slug, name: x.name })) };
+});
+route('GET', '/api/nyc/map', async (ctx) => {
+  const u = needNyc(ctx), p = ctx.url.searchParams, layer = str(p.get('layer'), 12), b = boroBy(p.get('borough') || '3') || bad('Choose a borough.');
+  rateLimit(`map:${u.id}`, 300, 3600000);
+  const pt = (x, note) => ({ bbl: x.bbl, address: x.address, lat: x.lat, lng: x.lng, note });
+  if (layer === 'liens') { const r = await day1(`distressed:${b.code}`, () => nyc.distressed({ borough: b.code })); return { points: r.lots.filter((x) => x.lat && x.lng).slice(0, paid(u) ? 200 : 25).map((x) => pt(x, `Tax lien sale list, ${r.month}. ${x.type}${x.units ? `, ${x.units} units` : ''}`)) }; }
+  if (layer === 'sales') {
+    const rows = q("SELECT id, title, bbl FROM news WHERE kind='sale' AND bbl LIKE ? ORDER BY id DESC LIMIT 80").all(`${b.code}%`);
+    const lots = rows.length ? await cached(`maplots:${rows.map((r) => r.bbl).join(',').slice(0, 900)}`, async () => Object.fromEntries(await nyc.plutoLots(rows.map((r) => r.bbl), 'bbl,address,latitude,longitude'))) : {};
+    return { points: rows.map((r) => { const l = lots[r.bbl]; return l && { bbl: r.bbl, address: String(l.address || ''), lat: Number(l.latitude), lng: Number(l.longitude), note: r.title, news: r.id }; }).filter((x) => x && x.lat && x.lng) };
+  }
+  if (layer === 'lots') {
+    const box = ['south', 'west', 'north', 'east'].map((k) => Number(p.get(k)));
+    if (box.some((v) => !Number.isFinite(v)) || box[2] - box[0] > 0.2 || box[3] - box[1] > 0.3 || box[2] <= box[0] || box[3] <= box[1]) bad('Zoom in to see buildings.');
+    const r3 = (v) => Math.round(v * 500) / 500, key = box.map(r3), min = paid(u) ? 10000 : 50000;
+    const rows = await cached(`lotsview:${key.join(',')}:${min}`, () => nyc.lotsInView({ south: key[0] - 0.002, west: key[1] - 0.002, north: key[2] + 0.002, east: key[3] + 0.002, min_sqft: min, limit: 250 }));
+    return { points: rows.map((x) => pt(x, `${x.type}${x.units ? `, ${x.units} units` : ''}${x.sqft ? `, ${x.sqft.toLocaleString('en-US')} sq ft` : ''}`)) };
+  }
+  bad('Unknown map layer.');
+});
+// Once a day each saved property is checked against the city records; its saver is told when a new deed, mortgage, permit or violation appears.
+let watchBusy = false;
+async function checkWatches(max = 300) {
+  if (watchBusy || !CFG.nycData) return 0; watchBusy = true; let told = 0;
+  try {
+    const lots = q("SELECT bbl, MAX(bin) bin, MIN(COALESCE(checked_at, '')) last FROM saved_props GROUP BY bbl HAVING last < datetime('now','-20 hours') ORDER BY last LIMIT ?").all(max);
+    for (const lot of lots) {
+      let snap; try { snap = await nyc.watchSnapshot(lot.bbl, lot.bin); } catch { continue; }
+      for (const s of q('SELECT s.*, u.disabled FROM saved_props s JOIN users u ON u.id=s.user_id WHERE s.bbl=?').all(lot.bbl)) {
+        let old = null; try { old = s.snapshot ? JSON.parse(s.snapshot) : null; } catch { /* treat as a first check */ }
+        const merged = { ...(old || {}), ...snap }, news = [];
+        if (old && !s.disabled) {
+          const changed = (k) => snap[k] !== undefined && old[k] !== undefined && snap[k] !== old[k] && snap[k] !== '';
+          if (changed('deed')) news.push(`a new deed was recorded${snap.deed_amount ? ` for $${Number(snap.deed_amount).toLocaleString('en-US')}` : ''}`);
+          if (changed('loan')) news.push(`a new mortgage was recorded${snap.loan_amount ? ` for $${Number(snap.loan_amount).toLocaleString('en-US')}` : ''}${snap.loan_lender ? ` by ${line(snap.loan_lender, 80)}` : ''}`);
+          if (changed('permit')) news.push('a new building permit was filed');
+          if (changed('dob')) news.push('a new Buildings Department violation was issued');
+          if (changed('hpd')) news.push('a new housing violation was issued');
+        }
+        q("UPDATE saved_props SET snapshot=?, checked_at=datetime('now') WHERE user_id=? AND bbl=?").run(JSON.stringify(merged), s.user_id, s.bbl);
+        if (news.length) {
+          const body = line(`${s.address || `Lot ${s.bbl}`}: ${news.join('; ')}.`, 380); told++;
+          q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,NULL,?,?)').run(s.user_id, 'watch', body);
+          const u = q('SELECT email, disabled, email_verified FROM users WHERE id=?').get(s.user_id);
+          if (canEmail(u)) sendEmail(u.email, `${CFG.siteName}: change at ${line(s.address || s.bbl, 80)}`, `${body}\n\nSee the property record: ${CFG.baseUrl}/property/${s.bbl}\n\nYou get this because the property is on your saved list: ${CFG.baseUrl}/property`);
+        }
+      }
+    }
+  } finally { watchBusy = false; }
+  return told;
+}
+// The monthly borough report is also written up as a news article, once per borough per month.
+const monthName = (ym) => new Date(`${ym}-15T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+async function refreshBoroughReports() {
+  if (!CFG.nycData || !CFG.autoNews) return 0; let added = 0;
+  for (const b of BOROUGHS) {
+    try {
+      const s = await day1(`borosales:${b.code}`, () => nyc.boroughSales(b.code)), r = s && s.report; if (!r || r.sales < 5) continue;
+      const ref = `report:${b.code}:${r.month}`; if (q('SELECT 1 FROM news WHERE ref=?').get(ref)) continue;
+      const prev = r.previous, delta = prev && prev.sales ? Math.round((r.sales - prev.sales) / prev.sales * 100) : null;
+      const body = [`${r.sales} building sales were recorded in ${b.name} in ${monthName(r.month)}, totaling ${millions(r.volume)}, according to the Department of Finance sales file.${delta === null ? '' : ` That is ${delta === 0 ? 'level with' : `${Math.abs(delta)}% ${delta > 0 ? 'more' : 'fewer'} than`} the month before.`}`,
+        `The median price was $${Number(r.median_price || 0).toLocaleString('en-US')}${r.median_ppsf ? `, and the median price per square foot was $${r.median_ppsf.toLocaleString('en-US')}` : ''}.`,
+        r.top[0] ? `The largest sale was ${titleCase(r.top[0].address)}${r.top[0].neighborhood ? ` in ${titleCase(r.top[0].neighborhood)}` : ''}, ${/^[aeiou]/i.test(r.top[0].type) ? 'an' : 'a'} ${r.top[0].type}, at $${r.top[0].price.toLocaleString('en-US')}.` : '',
+        r.neighborhoods.length ? `Most active neighborhoods: ${r.neighborhoods.slice(0, 4).map((x) => `${titleCase(x.name)} (${x.sales})`).join(', ')}.` : '',
+        'Counts cover apartment, mixed-use, retail, office, industrial and hotel buildings and development sites priced above $250,000. Co-op and condo units and small houses are left out.'].filter(Boolean).join('\n\n');
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'report', ?, '')").run(`${b.name} building sales, ${monthName(r.month)}: ${r.sales} sales totaling ${millions(r.volume)}`, body, `${CFG.baseUrl}/nyc/${b.slug}`, ref); added++;
+    } catch (e) { console.error('[borough report]', b.slug, e.message); }
+  }
+  return added;
+}
 
 // --- lender directory and loan requests
 const jl = (s) => { try { return JSON.parse(s); } catch { return []; } };
@@ -1146,6 +1420,42 @@ route('DELETE', '/api/forum/posts/(\\d+)', (ctx, id) => {
 });
 route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx); q('UPDATE topics SET pinned=? WHERE id=?').run((await readJson(ctx.req)).pinned ? 1 : 0, Number(id)); return { ok: true }; });
 route('GET', '/api/news', () => ({ news: q('SELECT * FROM news ORDER BY id DESC LIMIT 100').all() }));
+route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: q('SELECT * FROM news WHERE id=?').get(Number(id)) || bad('That article was not found.', 404) }));
+// Sales news is written from deeds recorded with the city. Companies are named as recorded; private individuals are not named.
+const millions = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : `$${Math.round(v / 1e3)}K`);
+const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv)\b/g, (m) => m.toUpperCase());
+function saleArticle(x) {
+  const who = (names, word) => { const cos = names.filter(nyc.isEntity); return cos.length ? titleCase(cos.slice(0, 2).join(' and ')) : `a private ${word}`; };
+  const addr = titleCase(x.address), buyer = who(x.buyers, 'buyer'), seller = who(x.sellers, 'seller'), boro = x.borough === 'Bronx' ? 'the Bronx' : x.borough, an = /^[aeiou]/i.test(x.type) ? 'an' : 'a';
+  const change = x.prior && x.prior.price && x.prior.year ? (x.price - x.prior.price) / x.prior.price : null;
+  const moved = change === null || Math.abs(change) < 0.03 || change > 9 || change < -0.9 ? '' : change >= 1 ? `, ${(x.price / x.prior.price).toFixed(1)}x its ${x.prior.year} price` : `, ${change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}% since ${x.prior.year}`;
+  const facts = [x.units ? `${x.units} ${x.units === 1 ? 'unit' : 'units'}` : '', x.sqft ? `${x.sqft.toLocaleString('en-US')} square feet` : '', x.year ? `built in ${x.year}` : ''].filter(Boolean);
+  const when = new Date(`${x.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const at = x.type === 'property' ? '' : ` ${x.type}`;
+  return {
+    title: line(`${addr}${at} in ${boro} sells for ${millions(x.price)}${moved}`, 160),
+    body: [`${buyer.charAt(0).toUpperCase()}${buyer.slice(1)} bought ${addr} in ${boro} from ${seller} for $${x.price.toLocaleString('en-US')}, according to a deed recorded with the New York City Department of Finance on ${when}.`,
+      x.type !== 'property' || facts.length ? `City records describe the property as ${an} ${x.type}${facts.length ? ` with ${facts.join(', ')}` : ''}.` : '',
+      x.prior && x.prior.price && x.prior.year ? `It last changed hands in ${x.prior.year} for $${x.prior.price.toLocaleString('en-US')}.` : '',
+      'Figures are taken from city records as filed. A recorded price can reflect a transfer that was not an open-market sale.'].filter(Boolean).join('\n\n'),
+  };
+}
+let newsBusy = false;
+async function refreshSalesNews() {
+  if (newsBusy || !CFG.nycData || !CFG.autoNews) return 0; newsBusy = true; let added = 0;
+  try {
+    const sales = await nyc.recentSales({ min: CFG.newsMinPrice });
+    for (const x of sales.reverse()) {
+      if (q("SELECT 1 FROM news WHERE ref=? OR (kind='sale' AND bbl=? AND created_at > datetime('now','-60 days'))").get(x.doc_id, x.bbl)) continue;
+      const a = saleArticle(x);
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'sale', ?, ?)").run(a.title, a.body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(x.doc_id)}`, x.doc_id, x.bbl); added++;
+    }
+    q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('salesnews', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ ran_at: new Date().toISOString(), added }));
+  } catch (e) { console.error('[sales news]', e.message); } finally { newsBusy = false; }
+  return added;
+}
+function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
+route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() }; });
 route('POST', '/api/admin/news', async (ctx) => {
   needAdmin(ctx); const b = await readJson(ctx.req), title = line(b.title, 160), body = str(b.body, 8000);
   let url = line(b.url, 300); if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
@@ -1195,7 +1505,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 const SECURITY = {
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
   ...(CFG.prod ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 // Plain HTML for search engines and link previews. The browser app replaces it once it loads.
 const h = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1206,6 +1516,21 @@ function dealList(rows) {
 }
 function prerender(pathname) {
   let m;
+  if (pathname === '/news') {
+    const rows = q('SELECT id, title, created_at FROM news ORDER BY id DESC LIMIT 60').all();
+    return { title: `New York City building sales and market news | ${CFG.siteName}`, desc: 'Recorded building sales across New York City, written from city deed records, and market news.',
+      html: `<h1>News</h1><ul>${rows.map((r) => `<li><a href="/news/${r.id}">${h(r.title)}</a></li>`).join('')}</ul>` };
+  }
+  if ((m = pathname.match(/^\/news\/(\d+)$/))) {
+    const r = q('SELECT * FROM news WHERE id=?').get(Number(m[1])); if (!r) return null;
+    return { title: `${r.title} | ${CFG.siteName}`, desc: String(r.body).split('\n')[0].slice(0, 155), html: `<h1>${h(r.title)}</h1>${String(r.body).split(/\n+/).map((p) => `<p>${h(p)}</p>`).join('')}` };
+  }
+  if ((m = pathname.match(/^\/nyc\/([a-z-]+)$/)) && boroBy(m[1])) {
+    const b = boroBy(m[1]), rows = q("SELECT id, title FROM news WHERE kind IN ('sale','report') AND (bbl LIKE ? OR ref LIKE ?) ORDER BY id DESC LIMIT 30").all(`${b.code}%`, `report:${b.code}:%`);
+    return { title: `${b.name} off-market deals, building sales and prices | ${CFG.siteName}`, desc: `Off-market buildings for sale in ${b.name}, recorded building sales, prices and a monthly sales report.`,
+      html: `<h1>${h(b.name)}</h1><h2>Off-market deals</h2>${dealList(boroDeals(b))}<h2>Recorded sales</h2><ul>${rows.map((r) => `<li><a href="/news/${r.id}">${h(r.title)}</a></li>`).join('')}</ul>` };
+  }
+  if (pathname === '/data') return { title: `New York City property data | ${CFG.siteName}`, desc: 'Property records, owner and lender rankings and unused development rights for every lot in New York City.', html: '<h1>Data</h1><p>Property records, the most active lenders, buyers and sellers, and unused development rights for every lot in New York City, read from city records.</p>' };
   if (pathname === '/' || pathname === '/deals') {
     return { title: `${CFG.siteName}: off-market real estate deals`, desc: CFG.tagline,
       html: `<h1>${pathname === '/' ? 'Deals that never reach the open market.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
@@ -1228,7 +1553,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news)$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
 function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
@@ -1237,7 +1562,8 @@ function serveStatic(req, res, pathname) {
     file = path.join(STATIC, 'index.html');
     const deal = pathname.match(/^\/deals\/(\d+)$/);
     // Unknown pages, and deals that are not public, answer 404 so search engines drop them; the app still loads for signed-in members.
-    if (!APP_ROUTES.test(pathname) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
+    const article = pathname.match(/^\/news\/(\d+)$/);
+    if (!APP_ROUTES.test(pathname) || (article && !q('SELECT 1 FROM news WHERE id=?').get(Number(article[1]))) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
   }
   const ext = path.extname(file);
   let body = fs.readFileSync(file);
@@ -1276,14 +1602,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.pathname === '/sitemap.xml') {
         const live = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
-        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/pricing', ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
+        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/data', '/pricing', ...BOROUGHS.map((b) => `/nyc/${b.slug}`), ...q('SELECT id FROM news ORDER BY id DESC LIMIT 500').all().map((r) => `/news/${r.id}`), ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
         res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/xml; charset=utf-8' });
         return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((p) => `<url><loc>${CFG.baseUrl}${p}</loc></url>`).join('\n')}\n</urlset>\n`);
       }
       let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { bad('Not found.', 404); }
       return serveStatic(req, res, pathname);
     }
-    if (!['GET', 'HEAD'].includes(req.method) && url.pathname !== '/api/billing/webhook' && req.headers.origin) {
+    if (!['GET', 'HEAD'].includes(req.method) && url.pathname !== '/api/billing/webhook' && url.pathname !== '/api/whatsapp/webhook' && req.headers.origin) {
       let host = ''; try { host = new URL(req.headers.origin).host; } catch { /* ignore */ }
       let site = ''; try { site = new URL(CFG.baseUrl).host; } catch { /* ignore */ }
       if (host !== req.headers.host && host !== site) bad('Request blocked.', 403);
@@ -1330,9 +1656,12 @@ if (require.main === module) {
     q("DELETE FROM sessions WHERE expires_at < datetime('now')").run(); q("DELETE FROM tokens WHERE expires_at < datetime('now')").run();
     q("DELETE FROM nyc_cache WHERE fetched_at < datetime('now','-30 days')").run(); q("DELETE FROM nyc_views WHERE day < date('now','-2 days')").run();
     try { expireListings(); } catch (e) { console.error(e); }
+    try { broadcastDeals(); } catch (e) { console.error(e); }
     sendDigests().catch((e) => console.error(e));
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
+    if (salesNewsDue()) refreshSalesNews().then(() => refreshBoroughReports()).catch((e) => console.error(e));
+    checkWatches().catch((e) => console.error('[watch]', e.message));
   };
   hourly(); setInterval(hourly, 3600000).unref();
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
@@ -1340,4 +1669,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };

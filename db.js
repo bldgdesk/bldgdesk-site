@@ -134,6 +134,25 @@ function open(dataDir) {
   addCol('users', 'all_cash', 'INTEGER NOT NULL DEFAULT 0'); addCol('users', 'buyer_profile', "TEXT DEFAULT ''");
   addCol('users', 'pof_verified', 'INTEGER NOT NULL DEFAULT 0'); addCol('users', 'ref_code', "TEXT DEFAULT ''");
   addCol('users', 'referred_by', 'INTEGER'); addCol('users', 'last_digest_at', 'TEXT');
+  addCol('saved_props', 'snapshot', "TEXT DEFAULT ''"); addCol('saved_props', 'checked_at', 'TEXT');
+  addCol('news', 'kind', "TEXT DEFAULT ''"); addCol('news', 'ref', "TEXT DEFAULT ''"); addCol('news', 'bbl', "TEXT DEFAULT ''");
+  db.exec("CREATE INDEX IF NOT EXISTS news_ref ON news(ref)");
+  addCol('users', 'wa_phone', "TEXT DEFAULT ''"); addCol('users', 'wa_optin_at', 'TEXT'); addCol('users', 'wa_last_in', 'TEXT');
+  addCol('users', 'wa_code', "TEXT DEFAULT ''"); addCol('users', 'wa_code_at', 'TEXT');
+  db.exec(`
+  CREATE TABLE IF NOT EXISTS wa_messages (
+    id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, phone TEXT NOT NULL, direction TEXT NOT NULL,
+    body TEXT NOT NULL, wa_id TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS wa_messages_user ON wa_messages(user_id, id);
+  CREATE TABLE IF NOT EXISTS wa_requests (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  `);
+  addCol('users', 'deal_emails', 'INTEGER NOT NULL DEFAULT 1'); addCol('users', 'unsub_key', "TEXT DEFAULT ''");
+  // Deals that were already live when this column arrived are marked as announced, so members are not emailed about old deals.
+  if (addCol('listings', 'broadcast_at', 'TEXT')) db.exec("UPDATE listings SET broadcast_at=datetime('now') WHERE published_at IS NOT NULL");
   addCol('listings', 'fee_terms', "TEXT DEFAULT ''"); addCol('listings', 'coop', "TEXT DEFAULT ''");
   addCol('listings', 'lister_capacity', "TEXT DEFAULT ''"); addCol('listings', 'owner_of_record', "TEXT DEFAULT ''");
   addCol('listings', 'seller_verified', 'INTEGER NOT NULL DEFAULT 0'); addCol('listings', 'agreement_at', 'TEXT');
