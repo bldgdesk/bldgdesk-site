@@ -509,7 +509,7 @@ async function dashboard() {
   const raw = new URLSearchParams(location.search).get('tab') || ({ lender: 'loans' }[S.me.role] || 'deals');
   // Five sections. Older links to a single list (?tab=watch and so on) open the section that now holds it.
   const sellerFirst = ['seller', 'broker'].includes(S.me.role);
-  const groups = { deals: sellerFirst ? ['mine', 'rooms', 'watch'] : ['watch', 'rooms', 'mine'], inbox: ['alerts', 'messages', 'offers'] };
+  const groups = { deals: sellerFirst ? ['mine', 'offers', 'rooms', 'watch'] : ['rooms', 'offers', 'watch', 'mine'], inbox: ['alerts', 'messages'] };
   const titles = { watch: 'Watchlist', rooms: 'Deal rooms', mine: 'My deals', alerts: 'Alerts', messages: 'Messages', offers: '' };
   const group = Object.keys(groups).find((g) => groups[g].includes(raw)) || raw;
   const tabs = [['deals', 'Deals'], ['boxes', 'Buy boxes'], ['inbox', `Inbox${S.unread ? ` (${S.unread})` : ''}`], ['loans', 'Loans'], ['account', 'Account']].concat(S.me.role === 'admin' ? [['admin', 'Admin']] : []);
