@@ -29,10 +29,47 @@
 #feeds .list{max-width:760px}
 #feeds .list+p,#feeds .scroll+p{margin-top:16px}
 
+/* Prompts: one quiet dialog, ruled like the rest of the page */
+dialog.prompt{width:min(520px,calc(100vw - 32px));padding:28px 28px 24px;border:1px solid var(--ink,#111);background:var(--paper,#fff);color:inherit}
+dialog.prompt::backdrop{background:rgba(17,17,17,.45)}
+dialog.prompt h2{margin:0 0 10px;padding-right:56px}
+dialog.prompt p{margin:0 0 16px;max-width:none}
+dialog.prompt ol{margin:0 0 18px;padding-left:20px} dialog.prompt li{margin:0 0 8px}
+dialog.prompt .row{margin:0 0 14px}
+dialog.prompt p:last-child,dialog.prompt .row:last-child{margin-bottom:0}
+dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:var(--muted)}
+
+/* Data page tiles and news articles */
+.lede{font-size:1.125rem;max-width:60ch;margin:0 0 24px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0;border-top:1px solid var(--rule-strong,#111);margin:0 0 24px}
+.tile{display:block;padding:18px 20px 20px 0;border-bottom:1px solid var(--rule);text-decoration:none;color:inherit}
+.tile b{display:block;font-size:1.0625rem;margin-bottom:6px;color:var(--brand)}
+.tile span{display:block;color:var(--muted);font-size:.9375rem;max-width:44ch}
+.tile:hover b{text-decoration:underline}
+.story{max-width:68ch;margin-bottom:28px} .story h1{margin-bottom:8px} .story p{margin:0 0 14px}
+.msg h2{font-size:1.0625rem;margin:0 0 2px} .msg h2 a{color:inherit;text-decoration:none} .msg h2 a:hover{text-decoration:underline} .msg h2+time{margin-left:0}
+
+/* Borough pages, score and the map */
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 40px;margin:8px 0 20px} .cols h3{margin-bottom:6px}
+.boros{margin:0 0 28px}
+.scoreline{margin:0 0 12px} .score{font-size:1.75rem;line-height:1;margin-right:4px} .score.s-high{color:var(--stamp,#a11)}
+.mapwrap{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:20px;margin:16px 0 24px}
+.map{position:relative;height:560px;overflow:hidden;border:1px solid var(--rule-strong);background:var(--wash);touch-action:none;cursor:grab;user-select:none}
+.map.dragging{cursor:grabbing}
+.tiles-layer{position:absolute;inset:0}
+.tile-img{position:absolute;width:256px;height:256px;max-width:none;pointer-events:none}
+.pin{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;padding:0;border:2px solid #fff;border-radius:50%;background:var(--brand);cursor:pointer;box-shadow:0 0 0 1px var(--brand-deep)}
+.pin:hover,.pin.on{background:var(--stamp,#a11);box-shadow:0 0 0 1px #000;z-index:2}
+.mapctl{position:absolute;top:10px;left:10px;display:flex;flex-direction:column;z-index:3}
+.mapctl button{width:34px;height:34px;border:1px solid var(--rule-strong);background:var(--paper);font-size:1.125rem;line-height:1;cursor:pointer} .mapctl button+button{border-top:0}
+.mapcredit{position:absolute;right:0;bottom:0;padding:2px 6px;background:rgba(255,255,255,.85);font-size:.6875rem;z-index:3}
+.mapside h3{margin:0 0 6px}
+
 @media screen and (max-width:860px){
+  .mapwrap{grid-template-columns:1fr} .map{height:420px}
   .statemap{gap:2px;margin-bottom:28px}
   .statemap .st{font-size:.6875rem}
   .statemap .st span{display:none}
   .share .linkbtn,.share a{padding:8px 0}
 }
-@media print{.share,.analyst,#feeds,.statemap{display:none}}
+@media print{.share,.analyst,#feeds,.statemap,dialog.prompt,.mapwrap{display:none}}

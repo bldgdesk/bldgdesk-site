@@ -7,7 +7,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (n) => (n == null ? '—' : '$' + Number(n).toLocaleString('en-US'));
-const short = (n) => (n == null ? '—' : n >= 1e6 ? '$' + (n / 1e6).toFixed(2) + 'M' : '$' + Math.round(n / 1e3) + 'K');
+const short = (n) => (n == null ? '—' : n >= 1e9 ? '$' + (n / 1e9).toFixed(2) + 'B' : n >= 1e6 ? '$' + (n / 1e6).toFixed(2) + 'M' : '$' + Math.round(n / 1e3) + 'K');
 const pct = (n) => (n == null ? '—' : Number(n).toFixed(2) + '%');
 const plural = (n, one, many) => `${Number(n || 0).toLocaleString('en-US')} ${Number(n) === 1 ? one : many}`;
 // Reads figures as people type them: "$12,500,000", "9.2M", "750k", "5 million", "18 units". Returns null for blank and NaN when unreadable.
@@ -74,9 +74,9 @@ const opts = (arr, sel, any) => (any ? `<option value="">${any}</option>` : '') 
 
 function nav() {
   const here = location.pathname;
-  const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/property' && (here === '/air-rights' || here === '/rankings'));
+  const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/data' && (here.startsWith('/property') || here.startsWith('/nyc/') || ['/air-rights', '/rankings', '/distressed', '/lender-match', '/map'].includes(here)));
   const a = (href, text) => `<a href="${href}"${cur(href) ? ' aria-current="page"' : ''}>${text}</a>`;
-  $('#nav').innerHTML = a('/deals', 'Deals') + a('/markets', 'Markets') + (S.cfg.nycData ? a('/property', 'NYC records') : '') + a('/lenders', 'Lenders') + a('/list', 'List a deal') + a('/pricing', 'Pricing') +
+  $('#nav').innerHTML = a('/deals', 'Deals') + a('/markets', 'Markets') + (S.cfg.nycData ? a('/data', 'Data') : '') + a('/lenders', 'Lenders') + a('/list', 'List a deal') + a('/pricing', 'Pricing') +
     (S.me
       ? (S.me.role === 'admin' ? a('/admin', 'Admin') : '') + `<a href="/dashboard"${cur('/dashboard') ? ' aria-current="page"' : ''}>Dashboard${S.unread ? `<span class="dot" aria-label="${plural(S.unread, 'unread alert', 'unread alerts')}">${S.unread}</span>` : ''}</a><button class="linkbtn" id="logout">Sign out</button>`
       : a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
@@ -102,6 +102,44 @@ main.addEventListener('click', (e) => {
   if (tr && !e.target.closest('a,button,input,select')) go(tr.dataset.href);
 });
 
+// ------------------------------------------------------------ photo stamp
+// Every photo is stamped with the logo in its lower right corner before it leaves the browser, so the copy the site stores and shows is always the stamped one.
+// Large photos are also brought down to 2,400 pixels on the long side.
+let stampLogo = null;
+const stampImage = () => stampLogo || (stampLogo = new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => { stampLogo = null; rej(new Error('the logo could not be loaded. Try again.')); }; i.src = '/logo-stamp.svg'; }));
+async function stampPhoto(file) {
+  let bmp; try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { throw new Error('this photo could not be read. Use a JPG, PNG or WebP.'); }
+  const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height)), w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(bmp, 0, 0, w, h);
+  const logo = await stampImage(), lw = Math.round(Math.min(Math.max(w * 0.24, 130), 520, w * 0.6)), lh = Math.round(lw * 48 / 195.05), m = Math.round(Math.max(8, w * 0.025));
+  g.globalAlpha = 0.94; g.drawImage(logo, w - lw - m, h - lh - m, lw, lh); g.globalAlpha = 1;
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.88));
+  if (!blob) throw new Error('this photo could not be prepared. Try another.');
+  return blob;
+}
+
+// ------------------------------------------------------------ prompts
+// One small dialog at a time, each shown once per browser. Closing it, pressing Escape or following a link inside it all dismiss it.
+function prompt(key, html) {
+  if (store.get(key) || document.querySelector('dialog.prompt') || typeof HTMLDialogElement === 'undefined') return;
+  store.set(key, '1');
+  const d = document.createElement('dialog'); d.className = 'prompt'; d.setAttribute('aria-labelledby', 'prompt-h');
+  d.innerHTML = `<button type="button" class="linkbtn x" aria-label="Close">Close</button>${html}`;
+  d.addEventListener('click', (e) => { if (e.target === d || e.target.closest('a, button')) d.close(); });
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d); d.showModal();
+}
+// A visitor who is not signed in sees this once, after they have shown interest: a second deal or a third news article.
+function joinPrompt(counter, after) {
+  if (S.me) return;
+  const n = Number(store.get(counter) || 0) + 1; store.set(counter, String(n));
+  if (n >= after) prompt('joinPrompt', `<h2 id="prompt-h">Get off-market deals that fit what you buy</h2><p>Create a free account and tell us what you buy. New deals that fit reach you first${S.cfg.whatsapp ? ', by email or WhatsApp' : ', by email'}, before they open to everyone.</p><div class="row"><a class="btn" href="/signup">Create a free account</a><button type="button" class="btn ghost">Not now</button></div><p class="small muted">Already a member? <a href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a></p>`);
+}
+function welcomePrompt() {
+  prompt(`welcome:${S.me.id}`, `<h2 id="prompt-h">Welcome to ${esc(S.cfg.siteName)}</h2><p>${S.cfg.whatsapp ? 'Two steps' : 'One step'} and deals start coming to you:</p><ol><li><b>Set up a buy box.</b> Say what you buy and you hear about matching deals first. Without one you hear about every deal, later.</li>${S.cfg.whatsapp ? '<li><b>Connect WhatsApp.</b> Get deals there and message our assistant about calls and tours.</li>' : ''}</ol><div class="row"><button type="button" class="btn">Set up my buy box</button>${S.cfg.whatsapp ? '<a class="btn ghost" href="/dashboard?tab=account">Connect WhatsApp</a>' : ''}</div>`);
+}
+
 // ------------------------------------------------------------ pages
 async function home() {
   const { listings, total } = await api('GET', '/api/listings?per=8');
@@ -109,8 +147,10 @@ async function home() {
   <section class="hero">
     <div><h1>Off-market buildings, on one desk.</h1></div>
     <div><p>Deals that never reach the open market, offered by owners and their brokers. Browse what is on the desk, sign one confidentiality agreement per deal, and open its deal room.</p>
-      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div></div>
+      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div>
+      ${S.cfg.nycData ? '<p class="small muted">Backed by market intelligence on every lot in New York City: owners, debt, violations and recorded sales. <a href="/data">See the data</a></p>' : ''}</div>
   </section>
+  ${S.cfg.nycData ? `<p class="share boros"><span class="muted">New York City</span>${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p>` : ''}
   ${total ? tape(listings, 'Latest deals') : '<div class="empty"><h3>Nothing is on the desk yet</h3><p class="muted">The first deals are being reviewed. Save a buy box to be told when one that fits you is listed, or list a deal of your own.</p><div class="row"><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a class="btn ghost" href="/list">List a deal</a></div></div>'}
   ${total > listings.length ? `<p class="pager"><span class="muted small">Showing ${listings.length} of ${total}</span><a href="/deals">See every deal</a></p>` : ''}
   <ol class="steps">
@@ -186,6 +226,7 @@ const ndaText = () => { const site = esc(S.cfg.siteName), fee = esc(String(S.cfg
 <p>12. <b>General.</b> New York law governs this agreement, and disputes will be heard in the state or federal courts in New York County. Buyer agrees that typing its name and submitting this form is its signature, recorded with the date, time and network address, and has the same effect as a signature on paper.</p>`; };
 
 async function deal(id) {
+  joinPrompt('dealViews', 2);
   let l;
   try { l = (await api('GET', `/api/listings/${id}`)).listing; }
   catch (e) {
@@ -251,7 +292,7 @@ function dealExtras(l) {
   let html = '';
   if (l.status === 'live' && !l.early) {
     const url = `${location.origin}/deals/${l.id}`, text = `${l.title}, ${l.city}, ${l.state} (${l.deal_no})`;
-    html += `<p class="share small"><span class="muted">Share this deal</span><a href="https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(text)}&body=${encodeURIComponent(url)}">Email</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button></p>`;
+    html += `<p class="share small"><span class="muted">Share this deal</span><a href="https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(text)}&body=${encodeURIComponent(url)}">Email</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button>${S.me && (S.me.role === 'admin' || l.access.owner) ? `<button type="button" class="linkbtn" id="copypost" data-post="${esc(`New on ${S.cfg.siteName}\n${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, money(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n\n${String(l.summary || '').slice(0, 280)}\n\nDetails and documents after a short confidentiality agreement:\n${url}`)}">Copy group post</button>` : ''}</p>`;
   }
   if (S.cfg.analyst) {
     const pro = S.me && (S.me.plan === 'pro' || S.me.role === 'admin');
@@ -261,6 +302,7 @@ function dealExtras(l) {
   }
   if (!html) return;
   room.insertAdjacentHTML('afterend', html);
+  const gp = $('#copypost'); if (gp) gp.onclick = async () => { try { await navigator.clipboard.writeText(gp.dataset.post); toast('Post copied. Paste it into your WhatsApp group.'); } catch { toast(gp.dataset.post); } };
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
   const f = $('#askf'); if (f) onSubmit(f, async (o) => { const out = $('#askout'); out.textContent = 'Working on it. This takes a few seconds.'; try { out.textContent = (await api('POST', `/api/listings/${l.id}/analyst`, o)).answer; } catch (e) { out.textContent = ''; throw e; } });
 }
@@ -390,7 +432,7 @@ async function listDeal(id) {
     </div></fieldset>
     <p><button class="btn" type="submit">${id ? 'Save changes' : 'Save and add files'}</button></p>
   </form>
-  ${id ? `<fieldset class="form" id="files-step"><legend>Photos</legend><p class="hint">Shown to everyone. Avoid photos that give away the address. JPG, PNG or WebP, up to 12, 25 MB each.</p><div id="ph"></div><label for="phin">Add photos</label><input type="file" id="phin" accept="image/jpeg,image/png,image/webp" multiple></fieldset>
+  ${id ? `<fieldset class="form" id="files-step"><legend>Photos</legend><p class="hint">Shown to everyone. Avoid photos that give away the address. Each photo is stamped with the ${esc(S.cfg.siteName)} logo in its lower right corner when you add it. JPG, PNG or WebP, up to 12, 25 MB each.</p><div id="ph"></div><label for="phin">Add photos</label><input type="file" id="phin" accept="image/jpeg,image/png,image/webp" multiple></fieldset>
   <fieldset class="form"><legend>Deal room documents</legend><p class="hint">Offering memorandum, rent roll, trailing-12 statement. PDF, Excel, Word or CSV, up to 15, 25 MB each.</p><div id="dc"></div><label for="dcin">Add documents</label><input type="file" id="dcin" accept=".pdf,.xlsx,.xls,.docx,.csv" multiple></fieldset>
   <fieldset class="form"><legend>Status</legend>
     <p>${l.match_count ? `<b>${l.match_count}</b> ${l.match_count === 1 ? 'buyer has' : 'buyers have'} a buy box this deal fits. They are alerted first when it goes live${c.earlyHours ? `, ${c.earlyHours} hours before it opens to everyone` : ''}.` : 'When it goes live, every member can see it and any buyer whose buy box it fits is alerted.'}</p>
@@ -413,14 +455,17 @@ async function listDeal(id) {
   const reloadFiles = async () => drawFiles((await api('GET', `/api/listings/${id}`)).listing);
   drawFiles(l);
   const up = (input, kind) => { input.onchange = async () => {
+    const send = async (f) => {
+      let body = f, type = f.type || 'application/octet-stream', name = f.name;
+      if (kind === 'photo') { body = await stampPhoto(f); type = 'image/jpeg'; name = `${f.name.replace(/\.[^.]*$/, '')}.jpg`; }
+      const r = await fetch(`/api/listings/${id}/files?kind=${kind}&name=${encodeURIComponent(name)}`, { method: 'PUT', headers: { 'Content-Type': type }, body });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'the upload failed.');
+    };
     let failed = '';
     for (const f of input.files) {
       if (f.size > 25 * 1024 * 1024) { failed = `${f.name} is larger than 25 MB, so it was not uploaded.`; continue; }
       toast(`Uploading ${f.name}`);
-      try {
-        const r = await fetch(`/api/listings/${id}/files?kind=${kind}&name=${encodeURIComponent(f.name)}`, { method: 'PUT', headers: { 'Content-Type': f.type || 'application/octet-stream' }, body: f });
-        if (!r.ok) failed = `${f.name}: ${(await r.json().catch(() => ({}))).error || 'the upload failed.'}`;
-      } catch { failed = `${f.name}: the upload was interrupted. Try again.`; }
+      try { await send(f); } catch (e) { failed = `${f.name}: ${e instanceof TypeError ? 'the upload was interrupted. Try again.' : e.message}`; }
     }
     input.value = ''; await reloadFiles();
     toast(failed || 'Files added', !!failed);
@@ -453,7 +498,7 @@ async function dashboard() {
   } else if (tab === 'boxes') {
     const { criteria } = await api('GET', '/api/criteria');
     const chk = (name, arr) => arr.map((a) => { const [v, t] = Array.isArray(a) ? a : [a, a]; return `<label class="check"><input type="checkbox" data-multi="1" name="${name}" value="${esc(v)}"><span>${esc(t)}</span></label>`; }).join('');
-    const welcome = new URLSearchParams(location.search).get('welcome');
+    const welcome = new URLSearchParams(location.search).get('welcome'); if (welcome) welcomePrompt();
     pane.innerHTML = `${welcome ? '<p class="note info">Welcome. Set up a buy box so we can match new deals to you the moment they are listed.</p>' : ''}${criteria.length ? `<div class="scroll"><table class="list"><thead><tr><th>Buy box</th><th>Looking for</th><th>Alerts</th><th></th></tr></thead><tbody>${criteria.map((b) => `<tr><td>${esc(b.name)}</td>
       <td class="small">${[b.asset_types.join(', ') || 'Any type', b.states.join(', ') || 'Any state', b.deal_types.map((d) => c.dealTypes[d]).join(', '), b.price_min != null || b.price_max != null ? `${b.price_min != null ? short(b.price_min) : 'Any'} to ${b.price_max != null ? short(b.price_max) : 'any'}` : '', b.units_min ? `${b.units_min}+ units` : '', b.cap_min ? `${b.cap_min}%+ cap` : ''].filter(Boolean).map(esc).join('; ')}</td>
       <td>${b.alerts ? 'On' : 'Off'} <button class="linkbtn small" data-togbox="${b.id}">${b.alerts ? 'Turn off' : 'Turn on'}</button></td><td class="acts"><button class="linkbtn" data-delbox="${b.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">A buy box tells us what you buy. We alert you here and by email when a matching deal goes live.</p>'}
@@ -520,16 +565,26 @@ async function dashboard() {
       <div><label for="ap">Phone</label><input id="ap" name="phone" value="${esc(u.phone)}"></div><div><label for="ae">Email</label><input id="ae" value="${esc(u.email)}" disabled>${c.requireVerified ? `<div class="hint">${u.email_verified ? 'Confirmed' : 'Not confirmed yet'}</div>` : ''}</div>
       <div class="full"><label for="bp">About you as a buyer</label><textarea id="bp" name="buyer_profile" maxlength="1500" placeholder="What you buy, recent purchases, source of capital">${esc(u.buyer_profile)}</textarea><div class="hint">Sellers see this when you sign for their deal.${u.pof_verified ? ' Your proof of funds is verified.' : ` To be marked "Funds verified", send proof of funds to ${contact}.`}</div></div>
       <div class="full"><label class="check"><input type="checkbox" name="all_cash" ${u.all_cash ? 'checked' : ''}><span>I can close all cash</span></label></div>
+      ${c.dealEmails ? `<div class="full"><label class="check"><input type="checkbox" name="deal_emails" ${u.deal_emails ? 'checked' : ''}><span>Email me new deals</span></label><div class="hint">With no buy box you hear about every new deal. Once you set up a buy box, you hear only about deals that fit it, and you hear first.</div></div>` : ''}
     </div>
     <fieldset><legend>Change password</legend><div class="grid">
       <div><label for="a1">Current password</label><input id="a1" name="current_password" type="password" autocomplete="current-password"></div>
       <div><label for="a2">New password</label><input id="a2" name="new_password" type="password" autocomplete="new-password"><div class="hint">At least 10 characters. Changing it signs you out everywhere else.</div></div>
     </div></fieldset><p><button class="btn" type="submit">Save changes</button></p></form>
+    ${c.whatsapp ? `<fieldset class="form"><legend>WhatsApp</legend><div id="wabox">${u.whatsapp
+      ? `<p>Connected to the number ending ${esc(u.whatsapp_ending)}. ${u.whatsapp_deals ? 'New deals arrive on WhatsApp, and you can message the assistant there about deals, agreements, offers, calls and tours.' : 'New deals on WhatsApp are off. Send START in the chat to turn them back on.'}</p><p><button class="btn ghost" type="button" id="waoff">Disconnect WhatsApp</button></p>`
+      : `<p class="muted">Get every new deal on WhatsApp and message the ${esc(c.siteName)} assistant about deals, your agreements and offers, or to set up a call or tour with a seller.</p><p><button class="btn ghost" type="button" id="waon">Connect WhatsApp</button></p><p class="muted small">By connecting you agree to receive ${esc(c.siteName)} messages on WhatsApp. The assistant is automated; type TEAM there for a person and STOP to turn it off.</p>`}</div></fieldset>` : ''}
     <fieldset class="form"><legend>Two-step sign-in</legend><div id="tw">${u.totp_enabled
       ? '<p>Two-step sign-in is on. You enter a code from your authenticator app each time you sign in.</p><form id="twoff" class="form row"><div><label for="twp">Password</label><input id="twp" name="password" type="password" required></div><button class="btn ghost" type="submit">Turn off two-step sign-in</button></form>'
       : `<p class="muted">Add a second step at sign-in using an authenticator app such as Google Authenticator, 1Password or Authy. If you lose the phone, write to ${contact} and we will turn it off after confirming who you are.</p><form id="twsetup" class="form row"><div><label for="twpw">Your password</label><input id="twpw" name="password" type="password" autocomplete="current-password" required></div><button class="btn ghost" type="submit">Set up two-step sign-in</button></form>`}</div></fieldset>
     <fieldset class="form"><legend>Invite someone</legend><p class="muted">Share your link. ${S.referrals} ${S.referrals === 1 ? 'person has' : 'people have'} joined through it.</p><input readonly value="${esc(link)}" aria-label="Your invitation link"></fieldset>`;
-    onSubmit($('#af'), async (o) => { S.me = (await api('PATCH', '/api/me', o)).user; toast('Changes saved'); render(); });
+    onSubmit($('#af'), async (o) => { o.deal_emails = !!o.deal_emails; S.me = (await api('PATCH', '/api/me', o)).user; toast('Changes saved'); render(); });
+    const waon = $('#waon'); if (waon) waon.onclick = () => act(waon, async () => {
+      const r = await api('POST', '/api/me/whatsapp/code');
+      $('#wabox').innerHTML = `<p><b>One step left.</b> Open WhatsApp with the button below and send the message that is already typed in: <b>JOIN ${esc(r.code)}</b>. That proves the number is yours. The code works for ${r.minutes} minutes.</p><p><a class="btn" href="${esc(r.link)}" target="_blank" rel="noopener">Open WhatsApp</a> <button class="linkbtn" type="button" id="wadone">I sent it</button></p>`;
+      $('#wadone').onclick = async () => { await refreshMe(); if (S.me.whatsapp) { toast('WhatsApp connected'); render(); } else toast('Not connected yet. Send the JOIN message in WhatsApp, then press this again.', true); };
+    });
+    const waoff = $('#waoff'); if (waoff) waoff.onclick = () => act(waoff, async () => { if (!confirm('Disconnect WhatsApp from this account?')) return; S.me = (await api('DELETE', '/api/me/whatsapp')).user; toast('WhatsApp disconnected'); render(); });
     const po = $('#portal'); if (po) po.onclick = async () => { try { location.href = (await api('POST', '/api/billing/portal')).url; } catch (e) { toast(e.message, true); } };
     const on = $('#twsetup'); if (on) onSubmit(on, async (o) => {
       const r = await api('POST', '/api/me/totp/setup', o);
@@ -543,6 +598,15 @@ async function dashboard() {
 
 // ------------------------------------------------------------ admin
 // Admin: whether each outside data source answered at the last hourly check.
+function waBox(w) {
+  if (!w) return '';
+  if (!w.on) return '<fieldset><legend>WhatsApp</legend><p class="muted">Not set up. Add the five WHATSAPP settings on the host to turn it on.</p></fieldset>';
+  const open = w.requests.filter((r) => r.status === 'open');
+  return `<fieldset><legend>WhatsApp</legend><p class="muted">${plural(w.connected, 'member', 'members')} connected. Assistant: ${w.assistant ? 'on' : 'off (add ANTHROPIC_API_KEY); messages are passed to you instead'}. New-deal template: ${w.template ? 'set' : 'not set, so deals reach only members who wrote in the last day'}.</p>
+    ${open.length ? `<div class="scroll"><table class="list narrow"><thead><tr><th>Member</th><th>Request</th><th>Detail</th><th></th></tr></thead><tbody>${open.map((r) => `<tr><td>${esc(r.name)}<div class="muted small">${esc(r.email)}</div></td><td>${r.kind === 'team' ? 'Wants a person' : `${esc(r.kind)} on ${esc(r.title || '')}`}<div class="muted small">${when(r.created_at)}</div></td><td class="small">${esc(r.detail)}</td><td class="acts"><button class="btn ghost sm" data-wadone="${r.id}">Done</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted small">No open requests.</p>'}
+    <details><summary>Recent messages</summary><div class="scroll"><table class="list narrow"><tbody>${w.messages.map((m) => `<tr><td class="nowrap small">${when(m.created_at)}</td><td class="small">${m.direction === 'in' ? esc(m.name || 'Unknown number') : 'Assistant'}</td><td class="small pre">${esc(m.body)}</td></tr>`).join('') || '<tr><td class="muted">None yet.</td></tr>'}</tbody></table></div></details></fieldset>`;
+}
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-wadone]'); if (b) act(b, async () => { await api('POST', `/api/admin/whatsapp/requests/${b.dataset.wadone}`); toast('Marked done'); render(); }); });
 function feedsBox(f) {
   if (!f) return '';
   const line = (l) => { const ok = l.startsWith('ok'), [name, ...rest] = l.slice(6).split(':'); return `<tr><td>${esc(name)}</td><td><span class="tag ${ok ? 'live' : 'stamp'}">${ok ? 'Answering' : 'Not answering'}</span></td><td class="small">${esc(rest.join(':').trim())}</td></tr>`; };
@@ -555,9 +619,9 @@ document.addEventListener('submit', (e) => { if (e.target.id !== 'afind') return
 document.addEventListener('click', (e) => { const b = e.target.closest('#feedcheck'); if (b) act(b, async () => { $('#feeds').innerHTML = feedsBox(await api('POST', '/api/admin/feeds/check')); toast('Feeds checked'); }); });
 async function admin() {
   if (needLogin()) return;
-  const find = new URLSearchParams(location.search).get('q') || '', d = await api('GET', `/api/admin/overview${find ? `?q=${encodeURIComponent(find)}` : ''}`), s = d.stats, feeds = await api('GET', '/api/admin/feeds').catch(() => null);
+  const find = new URLSearchParams(location.search).get('q') || '', d = await api('GET', `/api/admin/overview${find ? `?q=${encodeURIComponent(find)}` : ''}`), s = d.stats, feeds = await api('GET', '/api/admin/feeds').catch(() => null), wap = await api('GET', '/api/admin/whatsapp').catch(() => null);
   const pending = d.listings.filter((l) => l.status === 'pending'), cap = { owner: 'the owner', agent: 'an authorized representative', broker: 'the listing broker' };
-  main.innerHTML = `<h1>Admin</h1><div id="feeds">${feedsBox(feeds)}</div>
+  main.innerHTML = `<h1>Admin</h1><div id="feeds">${feedsBox(feeds)}</div>${waBox(wap)}
   <div class="stats"><div><b>${s.pending}</b>In review</div><div><b>${s.live}</b>Live deals</div><div><b>${s.users}</b>Accounts</div><div><b>${s.pro}</b>Pro members</div><div><b>${s.ndas}</b>Agreements signed</div><div><b>${s.offers}</b>Offers</div></div>
   <p class="muted small">Last 7 days: ${plural(s.week_deals, 'deal', 'deals')} went live, ${plural(s.week_users, 'account', 'accounts')} created, ${plural(s.week_ndas, 'agreement', 'agreements')} signed, ${plural(s.week_offers, 'offer', 'offers')}. ${plural(s.boxes, 'buy box', 'buy boxes')} saved. ${s.signed_14d} of ${plural(s.live, 'live deal', 'live deals')} had an agreement signed within 14 days. ${s.users ? Math.round(s.pro / s.users * 100) : 0}% of accounts are Pro. <a href="/news">Post a news item</a></p>
   <h2>Waiting for review</h2>
@@ -637,6 +701,10 @@ async function reset() {
 }
 async function verify() {
   try { await api('POST', '/api/auth/verify', { token: new URLSearchParams(location.search).get('token') || '' }); await refreshMe(); main.innerHTML = '<h1>Email confirmed</h1><p><a class="btn" href="/deals">Browse deals</a></p>'; }
+  catch (e) { main.innerHTML = `<h1>That link did not work</h1><p class="muted">${esc(e.message)}</p>`; }
+}
+async function unsubscribePage() {
+  try { await api('GET', `/api/unsubscribe${location.search}`); if (S.me) await refreshMe(); main.innerHTML = '<h1>New-deal emails are off</h1><p class="muted">You will no longer get an email for every new deal. If you set up a buy box, alerts for deals that fit it still arrive, along with messages about your own deals and offers.</p><p><a class="btn" href="/deals">Browse deals</a> <a href="/dashboard?tab=account">Turn them back on</a></p>'; }
   catch (e) { main.innerHTML = `<h1>That link did not work</h1><p class="muted">${esc(e.message)}</p>`; }
 }
 const STATE_NAMES = { AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut', DE: 'Delaware', DC: 'Washington, D.C.', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming' };
@@ -721,7 +789,7 @@ async function propertySearch() {
 async function savedProps() {
   const box = $('#savedprops'); if (!box) return;
   const { saved } = await api('GET', '/api/saved-properties'); if (!saved.length) { box.innerHTML = ''; return; }
-  box.innerHTML = `<h2>Your saved properties</h2><div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Borough</th><th>Owner of record</th><th>Saved</th><th></th></tr></thead><tbody>${saved.map((p) => `<tr><td><a href="/property/${esc(p.bbl)}${p.bin ? `?bin=${esc(p.bin)}` : ''}">${esc(p.address || p.bbl)}</a></td><td>${esc(p.borough)}</td><td class="small">${esc(p.owner) || '—'}</td><td class="nowrap small">${day(p.created_at)}</td><td class="acts"><button class="btn quiet sm" data-unsave="${esc(p.bbl)}">Remove</button></td></tr>`).join('')}</tbody></table></div><p><button class="btn ghost sm" id="propcsv" type="button">Download as a spreadsheet file</button></p>`;
+  box.innerHTML = `<h2>Your saved properties</h2><p class="muted small">Each is checked against city records daily. You get an alert when a new deed, mortgage, permit or violation is recorded.</p><div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Borough</th><th>Owner of record</th><th>Saved</th><th></th></tr></thead><tbody>${saved.map((p) => `<tr><td><a href="/property/${esc(p.bbl)}${p.bin ? `?bin=${esc(p.bin)}` : ''}">${esc(p.address || p.bbl)}</a></td><td>${esc(p.borough)}</td><td class="small">${esc(p.owner) || '—'}</td><td class="nowrap small">${day(p.created_at)}</td><td class="acts"><button class="btn quiet sm" data-unsave="${esc(p.bbl)}">Remove</button></td></tr>`).join('')}</tbody></table></div><p><button class="btn ghost sm" id="propcsv" type="button">Download as a spreadsheet file</button></p>`;
   $$('[data-unsave]', box).forEach((b) => { b.onclick = () => act(b, async () => { await api('DELETE', `/api/saved-properties/${b.dataset.unsave}`); toast('Removed from your list'); savedProps(); }); });
   $('#propcsv').onclick = () => {
     const cell = (v) => { let t = String(v ?? ''); if (/^[=+\-@]/.test(t)) t = `'${t}`; return `"${t.replace(/"/g, '""')}"`; }; // a leading quote stops a spreadsheet from running a cell as a formula
@@ -746,6 +814,7 @@ async function propertyReport(bbl) {
   ${L ? `<dl class="facts"><div><dt>Owner of record</dt><dd>${esc(L.owner) || '—'}</dd></div><div><dt>Last sale</dt><dd>${r.last_sale ? `${money(r.last_sale.amount)}` : '—'}${r.last_sale ? `<div class="small muted">${dt(r.last_sale.date)}</div>` : ''}</dd></div><div><dt>Held</dt><dd>${years != null ? `${years} ${years === 1 ? 'year' : 'years'}` : '—'}</dd></div><div><dt>Assessed value</dt><dd>${money(L.assess_total)}</dd></div>
     <div><dt>Building class</dt><dd>${esc(L.bldgclass) || '—'}</dd></div><div><dt>Units</dt><dd>${L.units_total ?? '—'}${L.units_res != null ? ` (${L.units_res} residential)` : ''}</dd></div><div><dt>Building area</dt><dd>${sf(L.bldgarea)}</dd></div><div><dt>Built</dt><dd>${L.yearbuilt || '—'}${L.yearalter ? `, altered ${L.yearalter}` : ''}</dd></div></dl>
   ${L ? `<p class="row"><button class="btn ghost sm" type="button" id="saveprop">Save to my list</button><a class="small" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${L.address}, ${L.borough}, NY ${L.zip}`)}">Open in Google Maps</a></p>` : ''}
+  ${r.motivation ? `<fieldset><legend>Seller signals score</legend><p class="scoreline"><b class="score s-${r.motivation.level.toLowerCase()}">${r.motivation.score}</b> out of 100 <span class="tag ${r.motivation.level === 'High' ? 'stamp' : 'quiet'}">${r.motivation.level}</span></p>${r.motivation.reasons.length ? `<table class="list narrow"><tbody>${r.motivation.reasons.map((x) => `<tr><td class="right nowrap">+${x.points}</td><td class="small">${esc(x.text)}</td></tr>`).join('')}</tbody></table>` : ''}<p class="muted small">The score adds up public-record facts that often go with an owner who may sell. It is not a prediction and says nothing about the owner's plans.</p></fieldset>` : ''}
   ${r.signals ? `<fieldset><legend>Signals</legend>${r.signals.length ? `<p class="muted small">Public-record facts that often go with an owner who may sell. Each is a fact from this report, not a judgment about the owner.</p><dl class="kv">${r.signals.map((x) => `<dt>${esc(x.label)}</dt><dd class="small">${esc(x.detail)}</dd>`).join('')}</dl>` : '<p class="muted">None of the signals we check for appear on this lot: no tax lien sale listing, no open class C housing violations, no unpaid Environmental Control Board penalties, fewer than three active Buildings Department violations, and an owner of under 20 years.</p>'}</fieldset>` : ''}
   ${L && L.community_district !== undefined ? `<fieldset><legend>Location</legend><dl class="kv"><dt>Community district</dt><dd>${esc(L.community_district) || '—'}</dd><dt>City Council district</dt><dd>${esc(L.council) || '—'}</dd><dt>School district</dt><dd>${esc(L.school_district) || '—'}</dd><dt>Police precinct</dt><dd>${esc(L.precinct) || '—'}</dd><dt>Flood zone</dt><dd>${L.flood_2007 || L.flood_2015 ? `In the 1% annual chance floodplain on the ${[L.flood_2007 && '2007 flood insurance map', L.flood_2015 && '2015 preliminary map'].filter(Boolean).join(' and the ')}` : 'Not flagged on the 2007 flood insurance map or the 2015 preliminary map'} <span class="muted small">(city tax-lot file; confirm with a flood determination)</span></dd></dl></fieldset>` : ''}
   <fieldset><legend>Development</legend><dl class="kv"><dt>Zoning</dt><dd>${esc(L.zoning) || '—'}${L.overlay ? `, overlay ${esc(L.overlay)}` : ''}</dd><dt>Lot area</dt><dd>${sf(L.lotarea)}</dd><dt>Floors</dt><dd>${L.floors ?? '—'}</dd>
@@ -775,7 +844,7 @@ async function rankingsPage() {
   const r = await api('GET', '/api/nyc/rankings');
   if (r.building) { main.innerHTML = '<h1>Most active lenders, buyers and sellers</h1><div class="empty"><h3>The lists are being built</h3><p class="muted">The first build reads a year of recorded mortgages and deeds and takes a minute or two. Reload this page shortly.</p></div>'; return; }
   const tab = (id, title, rows, what) => `<h2 id="${id}">${title}</h2><div class="scroll"><table class="list"><thead><tr><th>#</th><th>Name on the record</th><th class="right">${what}</th><th class="right">Total recorded</th><th>Latest</th></tr></thead><tbody>${rows.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.name)}</td><td class="right">${x.count}</td><td class="right">${money(x.volume)}</td><td class="nowrap small">${day(x.last + ' 00:00:00')}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nothing recorded in this period.</td></tr>'}</tbody></table></div>`;
-  main.innerHTML = `<p class="muted small"><a href="/property">NYC records</a> / Rankings</p><h1>Most active lenders, buyers and sellers</h1>
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Rankings</p><h1>Most active lenders, buyers and sellers</h1>
   <p class="muted">New York City, from the ${r.mtge_docs.toLocaleString('en-US')} most recent mortgages and ${r.deed_docs.toLocaleString('en-US')} most recent deeds of ${money(r.min)} or more recorded in the city register since ${day((r.mtge_from < r.deed_from ? r.mtge_from : r.deed_from) + ' 00:00:00')}. "Total recorded" is the sum of the document amounts each name appears on; a document with two names counts in full for both. Names are shown as recorded, so one firm can appear under several spellings or lending entities. Rebuilt daily; last built ${when(r.built_at.slice(0, 19).replace('T', ' '))}.</p>
   <p class="small"><a href="#rk-l">Lenders</a> <span class="muted">·</span> <a href="#rk-b">Buyers</a> <span class="muted">·</span> <a href="#rk-s">Sellers</a></p>
   ${tab('rk-l', 'Lenders', r.lenders, 'Mortgages')}${tab('rk-b', 'Buyers', r.buyers, 'Purchases')}${tab('rk-s', 'Sellers', r.sellers, 'Sales')}
@@ -876,12 +945,156 @@ async function forumTopic(id) {
   const pin = $('#pin'); if (pin) pin.onclick = async () => { await api('POST', `/api/admin/forum/${id}/pin`, { pinned: !t.pinned }); render(); };
   $$('[data-delpost]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this reply?')) return; await api('DELETE', `/api/forum/posts/${b.dataset.delpost}`); toast('Reply deleted'); render(); }); });
 }
+const newsBody = (n) => String(n.body).split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('');
+const newsFoot = (n) => `<p class="small">${n.bbl && S.cfg.nycData ? `<a href="/property/${esc(n.bbl)}">See the property record</a>` : ''}${n.url ? `${n.bbl ? ' <span class="muted">|</span> ' : ''}<a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">${n.kind === 'sale' ? 'The recorded deed' : 'Read the source'}</a>` : ''}</p>`;
 async function newsPage() {
   const { news } = await api('GET', '/api/news'), admin = S.me?.role === 'admin';
-  main.innerHTML = `<h1>News</h1>${news.length ? news.map((n) => `<article class="msg"><h2>${esc(n.title)}</h2><time>${day(n.created_at)}</time>${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(n.body)}</p>${n.url ? `<p><a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">Read the source</a></p>` : ''}</article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Market notes from our team will appear here.</p><a href="/deals">Browse deals</a></div>'}
-  ${admin ? `<form id="nf" class="form"><fieldset><legend>Post a news item</legend><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required></div><div><label for="n2">Text</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to the source</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Post news item</button></p></div></fieldset></form>` : ''}`;
+  main.innerHTML = `<h1>News</h1><p class="muted">Building sales across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city deed records.</p>
+  ${news.length ? news.map((n) => `<article class="msg"><h2><a href="/news/${n.id}">${esc(n.title)}</a></h2><time>${day(n.created_at)}</time>${n.kind === 'sale' ? ` <span class="muted small">${esc(S.cfg.siteName)} Research</span>` : ''}${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(String(n.body).split(/\n+/)[0])}</p></article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Recorded sales appear here each day.</p></div>'}
+  ${admin ? `<p><button class="btn ghost sm" type="button" id="newsref">Fetch new recorded sales now</button></p><form id="nf" class="form"><fieldset><legend>Post a news item</legend><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required></div><div><label for="n2">Text</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to the source</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Post news</button></p></div></fieldset></form>` : ''}`;
   const nf = $('#nf'); if (nf) onSubmit(nf, async (o) => { await api('POST', '/api/admin/news', o); toast('Posted'); render(); });
+  const nr = $('#newsref'); if (nr) nr.onclick = () => act(nr, async () => { const r = await api('POST', '/api/admin/news/refresh'); toast(r.added ? `${plural(r.added, 'article', 'articles')} added` : 'No new sales to add'); render(); });
   $$('[data-delnews]').forEach((b) => { b.onclick = async () => { await api('DELETE', `/api/admin/news/${b.dataset.delnews}`); render(); }; });
+}
+async function newsItem(id) {
+  let n; try { n = (await api('GET', `/api/news/${id}`)).item; } catch { main.innerHTML = '<div class="empty"><h1>Article not found</h1><p><a href="/news">All news</a></p></div>'; return; }
+  document.title = `${n.title} | ${S.cfg.siteName}`; joinPrompt('newsViews', 3);
+  main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${n.kind === 'sale' ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p>${newsBody(n)}${newsFoot(n)}</article>
+  ${S.me ? '' : `<div class="note info"><b>Buying in New York?</b> Off-market buildings are listed on ${esc(S.cfg.siteName)} before they reach the open market. <a href="/signup">Create a free account</a> to see them.</div>`}`;
+}
+async function dataPage() {
+  const tile = (href, title, text) => `<a class="tile" href="${href}"><b>${title}</b><span>${text}</span></a>`;
+  main.innerHTML = `<h1>Data</h1><p class="lede">Market intelligence on every lot in New York City, read live from city and state records.</p>
+  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.')}
+  ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.')}
+  ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
+  ${tile('/lender-match', 'Find a lender', 'Lenders ranked by the loans they have recorded on property like yours, with the loans that prove it.')}
+  ${tile('/distressed', 'Distressed buildings', 'Buildings on the latest city tax lien sale list, by borough.')}
+  ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}
+  ${tile('/news', 'Recorded sales', 'Building sales as they are recorded, written up each day.')}</div>
+  <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
+  <p class="muted small">Sources: NYC Department of Finance (ACRIS, rolling sales, lien sale lists), City Planning (PLUTO), Buildings, Housing Preservation and Development, and the New York Department of State.</p>`;
+}
+
+// ------------------------------------------------------------ data pages: boroughs, distressed list, lender match, map
+const BOROS = [['3', 'Brooklyn', 'brooklyn', 40.65, -73.95, 12], ['4', 'Queens', 'queens', 40.728, -73.795, 11], ['1', 'Manhattan', 'manhattan', 40.776, -73.971, 12], ['2', 'The Bronx', 'bronx', 40.845, -73.865, 12], ['5', 'Staten Island', 'staten-island', 40.58, -74.15, 11]];
+const GROUP_NAMES = { multifamily: 'Apartment buildings', 'mixed-use': 'Mixed-use buildings', retail: 'Retail', office: 'Office', industrial: 'Industrial and warehouse', hotel: 'Hotels', land: 'Development sites', other: 'Other' };
+const boroOpts = (sel) => BOROS.map(([c, nm]) => `<option value="${c}"${String(sel) === c ? ' selected' : ''}>${nm}</option>`).join('');
+const ym = (m) => new Date(`${m}-15T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+const proNote = (shown, total, what) => `<p class="note info">Showing ${shown} of ${Number(total).toLocaleString('en-US')} ${what}. <a href="/pricing">Pro</a> shows all of them.</p>`;
+const lotLink = (x) => (x.bbl ? `<a href="/property/${esc(x.bbl)}">${esc(x.address || x.bbl)}</a>` : esc(x.address || ''));
+
+async function boroughPage(slug) {
+  let d; try { d = await api('GET', `/api/nyc/borough/${slug}`); } catch (e) { main.innerHTML = `<div class="empty"><h1>Borough not found</h1><p class="muted">${esc(e.message)}</p></div>`; return; }
+  const s = d.sales, r = s && s.report; document.title = `${d.borough} off-market deals, sales and prices | ${S.cfg.siteName}`;
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / New York City</p><h1>${esc(d.borough)}</h1>
+  <p class="share small">${d.boroughs.map((b) => (b.slug === d.slug ? `<b>${esc(b.name)}</b>` : `<a href="/nyc/${b.slug}">${esc(b.name)}</a>`)).join('')}</p>
+  <h2>Off-market deals</h2>${d.deals.length ? tape(d.deals) : `<div class="empty"><h3>No ${esc(d.borough)} deals are listed yet</h3><p class="muted">Save a buy box and you hear first when one is.</p><div class="row"><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a class="btn ghost" href="/list">List a deal</a></div></div>`}
+  ${r ? `<h2>Monthly report: ${ym(r.month)}</h2>
+  <div class="stats"><div><b>${r.sales.toLocaleString('en-US')}</b>Building sales</div><div><b>${short(r.volume)}</b>Total volume</div><div><b>${short(r.median_price)}</b>Median price</div><div><b>${r.median_ppsf ? `$${r.median_ppsf.toLocaleString('en-US')}` : '—'}</b>Median price per sq ft</div></div>
+  ${r.previous ? `<p class="muted small">The month before: ${plural(r.previous.sales, 'sale', 'sales')}, ${short(r.previous.volume)}, median ${short(r.previous.median_price)}.</p>` : ''}
+  <div class="cols"><div><h3>By kind of building</h3><table class="list narrow"><tbody>${r.by_type.map((t) => `<tr><td>${esc(GROUP_NAMES[t.group] || t.group)}</td><td class="right">${t.sales}</td></tr>`).join('')}</tbody></table></div>
+  <div><h3>Most active neighborhoods</h3><table class="list narrow"><tbody>${r.neighborhoods.map((t) => `<tr><td>${esc(titleCase(t.name))}</td><td class="right">${t.sales}</td></tr>`).join('')}</tbody></table></div></div>
+  <h3>Largest sales of the month</h3><div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Neighborhood</th><th>Kind</th><th>Date</th><th class="right">Price</th></tr></thead><tbody>${r.top.map((x) => `<tr><td>${S.me ? lotLink({ ...x, address: titleCase(x.address) }) : esc(titleCase(x.address))}</td><td>${esc(titleCase(x.neighborhood))}</td><td>${esc(x.type)}</td><td class="nowrap">${esc(x.date)}</td><td class="right">${money(x.price)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${s ? `<h2>Sales and prices, past year</h2><div class="scroll"><table class="list"><thead><tr><th>Month</th><th class="right">Sales</th><th class="right">Volume</th><th class="right">Median price</th><th class="right">Median per sq ft</th></tr></thead><tbody>${s.months.map((m) => `<tr><td>${ym(m.month)}${r && m.month > r.month ? ' <span class="muted small">(still being recorded)</span>' : ''}</td><td class="right">${m.sales.toLocaleString('en-US')}</td><td class="right">${short(m.volume)}</td><td class="right">${short(m.median_price)}</td><td class="right">${m.median_ppsf ? `$${m.median_ppsf.toLocaleString('en-US')}` : '—'}</td></tr>`).join('')}</tbody></table></div>
+  <p class="muted small">From the Department of Finance sales file. Apartment, mixed-use, retail, office, industrial and hotel buildings and development sites priced above $250,000. Co-op and condo units and small houses are left out. Sales take weeks to be recorded, so recent months grow.</p>` : '<p class="muted">Sales figures are not available right now. Try again shortly.</p>'}
+  ${d.news.length ? `<h2>Recorded sales</h2>${d.news.map((n) => `<article class="msg"><h2><a href="/news/${n.id}">${esc(n.title)}</a></h2><time>${day(n.created_at)}</time></article>`).join('')}` : ''}
+  <p class="pager"><a href="/distressed?borough=${BOROS.find((b) => b[2] === d.slug)[0]}">Tax lien list</a><a href="/lender-match?borough=${BOROS.find((b) => b[2] === d.slug)[0]}">Find a lender</a><a href="/map?borough=${BOROS.find((b) => b[2] === d.slug)[0]}">Map</a></p>`;
+}
+const titleCase = (t) => String(t || '').toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase());
+
+async function distressedPage() {
+  if (needLogin()) return;
+  const b = new URLSearchParams(location.search).get('borough') || '3';
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Distressed</p><h1>Buildings on the tax lien sale list</h1><p class="muted">Lots on the city's most recent lien sale list, largest buildings first. A listing means unpaid property tax or water charges at that date; many owners pay before the sale. One- and two-family houses and condo units are left out.</p>
+  <form id="df" class="filters"><div><label for="db">Borough</label><select id="db" name="borough">${boroOpts(b)}</select></div><div><button class="btn" type="submit">Show</button></div></form><div id="dr"><p class="muted">Loading.</p></div>`;
+  $('#df').onsubmit = (e) => { e.preventDefault(); go(`/distressed?borough=${$('#db').value}`); };
+  try {
+    const d = await api('GET', `/api/nyc/distressed?borough=${encodeURIComponent(b)}`);
+    $('#dr').innerHTML = d.lots.length ? `${d.full ? '' : proNote(d.lots.length, d.total, 'buildings')}<p class="muted small">${esc(d.borough)}, list dated ${esc(d.month)}. ${plural(d.total, 'building', 'buildings')}. <a href="/map?borough=${esc(b)}&layer=liens">See them on the map</a></p>
+    <div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Kind</th><th class="right">Units</th><th class="right">Sq ft</th><th>Owner of record</th><th>Debt</th></tr></thead><tbody>${d.lots.map((x) => `<tr><td>${lotLink({ ...x, address: titleCase(x.address) })}</td><td>${esc(x.type)}</td><td class="right">${x.units ?? '—'}</td><td class="right">${x.sqft ? x.sqft.toLocaleString('en-US') : '—'}</td><td class="small">${esc(titleCase(x.owner)) || '—'}</td><td class="small">${x.water_only ? 'Water and sewer only' : 'Property tax or other'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>No buildings on the current list</h3><p class="muted">The city publishes lien sale lists a few times a year.</p></div>';
+  } catch (e) { $('#dr').innerHTML = `<p class="note">${esc(e.message)}</p>`; }
+}
+
+async function lenderMatchPage() {
+  if (needLogin()) return;
+  const p = new URLSearchParams(location.search), g = (k) => p.get(k) || '';
+  const bands = [['a', 'Under $2M'], ['b', '$2M to $5M'], ['c', '$5M to $15M'], ['d', '$15M to $50M'], ['e', '$50M and up']], groups = Object.entries(GROUP_NAMES).filter(([k]) => k !== 'other');
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Find a lender</p><h1>Who lends on deals like yours</h1><p class="muted">Lenders ranked by the mortgages they have recorded in the past two years on comparable property: the same borough, the same kind of building and the same size of loan. Each comes with the loans that prove it.</p>
+  <form id="lm" class="filters"><div><label for="l1">Borough</label><select id="l1" name="borough">${boroOpts(g('borough') || '3')}</select></div>
+  <div><label for="l2">Kind of property</label><select id="l2" name="group">${groups.map(([k, t]) => `<option value="${k}"${g('group') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></div>
+  <div><label for="l3">Loan size</label><select id="l3" name="band">${bands.map(([k, t]) => `<option value="${k}"${(g('band') || 'b') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></div><div><button class="btn" type="submit">Find lenders</button></div></form><div id="lr"></div>`;
+  $('#lm').onsubmit = (e) => { e.preventDefault(); go(`/lender-match?${new URLSearchParams(new FormData(e.target))}`); };
+  if (!g('group')) return;
+  $('#lr').innerHTML = '<p class="muted">Reading recorded mortgages. The first search for a combination takes up to a minute.</p>';
+  try {
+    const d = await api('GET', `/api/nyc/lender-match?${p}`);
+    $('#lr').innerHTML = d.lenders.length ? `${d.full ? '' : proNote(d.lenders.length, d.total_lenders, 'lenders')}<p class="muted small">${plural(d.matched, 'matching mortgage', 'matching mortgages')} recorded since ${esc(d.since)} in ${esc(d.borough)}, ${esc(d.band.toLowerCase())}.</p>
+    <div class="scroll"><table class="list"><thead><tr><th>Lender</th><th class="right">Loans</th><th class="right">Total lent</th><th>Latest</th><th>Recent loans</th></tr></thead><tbody>${d.lenders.map((l) => `<tr><td>${esc(titleCase(l.name))}</td><td class="right">${l.loans}</td><td class="right">${short(l.volume)}</td><td class="nowrap">${esc(l.last)}</td><td class="small">${l.examples.map((x) => `${lotLink({ ...x, address: titleCase(x.address) })}, ${short(x.amount)}, <a href="${esc(x.url)}" target="_blank" rel="noopener nofollow">${esc(x.date)}</a>`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>
+    <p class="muted small">From mortgages recorded with the Department of Finance. A recorded amount can include refinanced debt, and a loan can cover more than one lot. To ask lenders for a quote, <a href="/lenders">post a loan request</a>.</p>` : '<div class="empty"><h3>No recorded loans matched</h3><p class="muted">Try a wider loan size or another kind of property.</p></div>';
+  } catch (e) { $('#lr').innerHTML = `<p class="note">${esc(e.message)}</p>`; }
+}
+
+// A small map drawn from OpenStreetMap tiles: drag to move, buttons to zoom, markers that open a note beside the map.
+function tileMap(el, start, onSettle) {
+  const T = 256, st = { ...start }; let pts = [], drag = null, timer = null;
+  const px = (lat, lng, z) => { const s = T * 2 ** z, r = lat * Math.PI / 180; return [(lng + 180) / 360 * s, (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * s]; };
+  const ll = (x, y, z) => { const s = T * 2 ** z; return [Math.atan(Math.sinh(Math.PI * (1 - 2 * y / s))) * 180 / Math.PI, x / s * 360 - 180]; };
+  const layer = document.createElement('div'); layer.className = 'tiles-layer'; el.append(layer);
+  const ctl = document.createElement('div'); ctl.className = 'mapctl'; ctl.innerHTML = '<button type="button" aria-label="Zoom in">+</button><button type="button" aria-label="Zoom out">&minus;</button>'; el.append(ctl);
+  const credit = document.createElement('div'); credit.className = 'mapcredit'; credit.innerHTML = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors'; el.append(credit);
+  const bounds = () => { const w = el.clientWidth, h = el.clientHeight, [cx, cy] = px(st.lat, st.lng, st.zoom), a = ll(cx - w / 2, cy + h / 2, st.zoom), b = ll(cx + w / 2, cy - h / 2, st.zoom); return { south: a[0], west: a[1], north: b[0], east: b[1], zoom: st.zoom }; };
+  function draw() {
+    const w = el.clientWidth, h = el.clientHeight, [cx, cy] = px(st.lat, st.lng, st.zoom), x0 = cx - w / 2, y0 = cy - h / 2, max = 2 ** st.zoom;
+    layer.textContent = '';
+    for (let tx = Math.floor(x0 / T); tx * T < x0 + w; tx++) for (let ty = Math.floor(y0 / T); ty * T < y0 + h; ty++) {
+      if (ty < 0 || ty >= max) continue; const img = new Image(T, T); img.alt = ''; img.draggable = false; img.className = 'tile-img'; img.onerror = () => img.remove();
+      img.style.left = `${Math.round(tx * T - x0)}px`; img.style.top = `${Math.round(ty * T - y0)}px`; img.src = `https://tile.openstreetmap.org/${st.zoom}/${((tx % max) + max) % max}/${ty}.png`; layer.append(img);
+    }
+    pts.forEach((p, i) => { const [x, y] = px(p.lat, p.lng, st.zoom), left = x - x0, top = y - y0; if (left < -10 || top < -10 || left > w + 10 || top > h + 10) return;
+      const m = document.createElement('button'); m.type = 'button'; m.className = 'pin'; m.dataset.i = i; m.setAttribute('aria-label', p.address || 'Building'); m.style.left = `${Math.round(left)}px`; m.style.top = `${Math.round(top)}px`; layer.append(m); });
+  }
+  const settle = () => { clearTimeout(timer); timer = setTimeout(() => onSettle && onSettle(bounds()), 350); };
+  el.addEventListener('pointerdown', (e) => { if (e.target.closest('button, a')) return; drag = { x: e.clientX, y: e.clientY, c: px(st.lat, st.lng, st.zoom) }; el.setPointerCapture(e.pointerId); el.classList.add('dragging'); });
+  el.addEventListener('pointermove', (e) => { if (!drag) return; const [la, ln] = ll(drag.c[0] - (e.clientX - drag.x), drag.c[1] - (e.clientY - drag.y), st.zoom); st.lat = la; st.lng = ln; draw(); });
+  const end = () => { if (!drag) return; drag = null; el.classList.remove('dragging'); settle(); };
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+  const zoomBy = (d) => { const z = Math.max(10, Math.min(18, st.zoom + d)); if (z === st.zoom) return; st.zoom = z; draw(); settle(); };
+  ctl.firstChild.onclick = () => zoomBy(1); ctl.lastChild.onclick = () => zoomBy(-1);
+  el.addEventListener('dblclick', (e) => { if (!e.target.closest('button, a')) zoomBy(1); });
+  window.addEventListener('resize', draw);
+  draw();
+  return { set(points) { pts = points; draw(); }, go(lat, lng, zoom) { Object.assign(st, { lat, lng, zoom }); draw(); settle(); }, bounds, point: (i) => pts[i] };
+}
+async function mapPage() {
+  if (needLogin()) return;
+  const p = new URLSearchParams(location.search), b = BOROS.find((x) => x[0] === (p.get('borough') || '3')) || BOROS[0], layer = ['lots', 'sales', 'liens'].includes(p.get('layer')) ? p.get('layer') : 'sales';
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Map</p><h1>Property map</h1>
+  <form id="mf" class="filters"><div><label for="m1">Borough</label><select id="m1" name="borough">${boroOpts(b[0])}</select></div>
+  <div><label for="m2">Show</label><select id="m2" name="layer">${[['sales', 'Recently recorded sales'], ['liens', 'Tax lien sale list'], ['lots', 'Largest buildings in view']].map(([k, t]) => `<option value="${k}"${layer === k ? ' selected' : ''}>${t}</option>`).join('')}</select></div><div><button class="btn" type="submit">Show</button></div></form>
+  <div class="mapwrap"><div id="map" class="map" tabindex="0" aria-label="Map of ${esc(b[1])}"></div><div id="mapside" class="mapside"><p class="muted" id="mapmsg">Loading.</p></div></div><div id="maplist"></div>`;
+  $('#mf').onsubmit = (e) => { e.preventDefault(); go(`/map?${new URLSearchParams(new FormData(e.target))}`); };
+  const side = $('#mapside'), list = $('#maplist');
+  const show = (pts, msg) => {
+    map.set(pts);
+    side.innerHTML = `<p class="muted">${msg}</p>`;
+    list.innerHTML = pts.length ? `<div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Detail</th></tr></thead><tbody>${pts.slice(0, 100).map((x) => `<tr><td>${lotLink({ ...x, address: titleCase(x.address) })}</td><td class="small">${esc(x.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '';
+  };
+  const load = async (bd) => {
+    try {
+      if (layer === 'lots') {
+        if (bd.zoom < 15) return show([], 'Zoom in to see the largest buildings in view.');
+        const d = await api('GET', `/api/nyc/map?layer=lots&borough=${b[0]}&south=${bd.south}&west=${bd.west}&north=${bd.north}&east=${bd.east}`);
+        return show(d.points, `${plural(d.points.length, 'building', 'buildings')} in view. Select a marker.`);
+      }
+      const d = await api('GET', `/api/nyc/map?layer=${layer}&borough=${b[0]}`);
+      show(d.points, d.points.length ? `${plural(d.points.length, layer === 'sales' ? 'recorded sale' : 'building', layer === 'sales' ? 'recorded sales' : 'buildings')}. Select a marker.` : (layer === 'sales' ? 'No recorded sales have been written up for this borough yet.' : 'Nothing on the current list.'));
+    } catch (e) { side.innerHTML = `<p class="note">${esc(e.message)}</p>`; }
+  };
+  const map = tileMap($('#map'), { lat: b[3], lng: b[4], zoom: layer === 'lots' ? 15 : b[5] }, (bd) => { if (layer === 'lots') load(bd); });
+  $('#map').addEventListener('click', (e) => { const pin = e.target.closest('.pin'); if (!pin) return; const x = map.point(Number(pin.dataset.i)); $$('.pin.on').forEach((n) => n.classList.remove('on')); pin.classList.add('on');
+    side.innerHTML = `<h3>${esc(titleCase(x.address) || 'Building')}</h3><p class="small">${esc(x.note || '')}</p><p><a class="btn ghost sm" href="/property/${esc(x.bbl)}">Property record</a>${x.news ? ` <a href="/news/${x.news}">Article</a>` : ''}</p>`; });
+  load(map.bounds());
 }
 
 // ------------------------------------------------------------ lenders
@@ -914,8 +1127,8 @@ const routes = [
   [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
-  [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage],
-  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/verify$/, verify], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
+  [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
+  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/verify$/, verify], [/^\/unsubscribe$/, unsubscribePage], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
 ];
 async function refreshMe() { const m = await api('GET', '/api/me'); S.me = m.user; S.unread = m.unread; S.referrals = m.referrals; }
 async function render() {
