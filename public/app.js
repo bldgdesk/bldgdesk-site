@@ -488,12 +488,18 @@ async function listDeal(id) {
 // ------------------------------------------------------------ dashboard
 async function dashboard() {
   if (needLogin()) return;
-  const tab = new URLSearchParams(location.search).get('tab') || ({ seller: 'mine', broker: 'mine', lender: 'loans' }[S.me.role] || 'watch');
-  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['account', 'Account']].concat(S.me.role === 'admin' ? [['admin', 'Admin']] : []);
-  main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="${k === 'admin' ? '/admin' : `/dashboard?tab=${k}`}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
-  const pane = $('#pane'), c = S.cfg;
+  const raw = new URLSearchParams(location.search).get('tab') || ({ lender: 'loans' }[S.me.role] || 'deals');
+  // Five sections. Older links to a single list (?tab=watch and so on) open the section that now holds it.
+  const sellerFirst = ['seller', 'broker'].includes(S.me.role);
+  const groups = { deals: sellerFirst ? ['mine', 'rooms', 'watch'] : ['watch', 'rooms', 'mine'], inbox: ['alerts', 'messages', 'offers'] };
+  const titles = { watch: 'Watchlist', rooms: 'Deal rooms', mine: 'My deals', alerts: 'Alerts', messages: 'Messages', offers: '' };
+  const group = Object.keys(groups).find((g) => groups[g].includes(raw)) || raw;
+  const tabs = [['deals', 'Deals'], ['boxes', 'Buy boxes'], ['inbox', `Inbox${S.unread ? ` (${S.unread})` : ''}`], ['loans', 'Loans'], ['account', 'Account']].concat(S.me.role === 'admin' ? [['admin', 'Admin']] : []);
+  main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="${k === 'admin' ? '/admin' : `/dashboard?tab=${k}`}"${k === group ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
+  const c = S.cfg; let dashData;
+  const show = async (tab, pane) => {
   if (tab === 'watch' || tab === 'rooms' || tab === 'mine') {
-    const d = await api('GET', '/api/dashboard');
+    const d = await (dashData ||= api('GET', '/api/dashboard'));
     if (tab === 'watch') pane.innerHTML = d.watchlist.length ? tape(d.watchlist) : '<div class="empty"><h3>Nothing saved yet</h3><p class="muted">Open a deal and choose "Save to watchlist".</p><a class="btn" href="/deals">Browse deals</a></div>';
     if (tab === 'rooms') pane.innerHTML = d.signed.length ? tape(d.signed, 'Deal rooms you have opened', { open: true }) : '<div class="empty"><h3>No deal rooms opened yet</h3><p class="muted">Sign the confidentiality agreement on a deal to open its room.</p></div>';
     if (tab === 'mine') pane.innerHTML = (d.mine.length ? `<div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Status</th><th class="right">Asking</th><th class="right">Views</th><th class="right">Agreements signed</th><th class="right">Offers</th><th></th></tr></thead><tbody>${d.mine.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${l.deal_no}, ${esc(l.city)}, ${l.state}</div>${l.review_note ? `<div class="small note">${esc(l.review_note)}</div>` : ''}</td><td>${tag(l.status)}</td><td class="right">${short(l.price)}</td><td class="right">${l.views}</td><td class="right">${l.nda_count}</td><td class="right">${l.offer_count}</td><td><a class="btn ghost sm" href="/list/${l.id}">Edit</a></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>You have not listed a deal</h3><p class="muted">Listing a deal is free. We review each one before it goes live.</p></div>') + '<p><a class="btn" href="/list">List a deal</a></p>';
@@ -583,6 +589,12 @@ async function dashboard() {
     });
     const off = $('#twoff'); if (off) onSubmit(off, async (o) => { await api('POST', '/api/me/totp/disable', o); await refreshMe(); toast('Two-step sign-in is off'); render(); });
   }
+  };
+  if (groups[group]) {
+    $('#pane').innerHTML = groups[group].map((k) => `<section class="dsec" id="sec-${k}">${titles[k] ? `<h2>${titles[k]}</h2>` : ''}<div></div></section>`).join('');
+    for (const k of groups[group]) await show(k, $(`#sec-${k} > div`));
+    const want = raw !== group && $(`#sec-${raw}`); if (want) want.scrollIntoView();
+  } else await show(group, $('#pane'));
 }
 
 // ------------------------------------------------------------ admin

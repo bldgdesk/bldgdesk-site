@@ -82,3 +82,9 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
 .foot-in a.legal{margin-left:auto}
 @media screen and (max-width:860px){ .foot-in a.legal{margin-left:0} }
 #leads .msg input,#leads .msg textarea{width:100%;margin-bottom:8px}
+
+/* dashboard sections stacked under one tab */
+.dsec+.dsec{margin-top:40px;padding-top:28px;border-top:1px solid var(--rule)}
+.dsec>h2{margin-top:0}
+.dsec .empty{padding:0;border:0;text-align:left;margin:0} .dsec .empty h3{font-size:1rem;margin:0 0 4px} .dsec .empty .btn{margin-top:8px}
+.dsec>h2{margin-bottom:10px}
