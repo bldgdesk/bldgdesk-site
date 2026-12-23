@@ -293,6 +293,7 @@ function fullView(l, user) {
   const files = q('SELECT id, kind, name, size FROM files WHERE listing_id=? ORDER BY created_at').all(l.id);
   t.photos = files.filter((f) => f.kind === 'photo').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name }));
   t.doc_count = files.filter((f) => f.kind === 'doc').length;
+  if (a.owner || isAdmin(user)) t.sources = files.filter((f) => f.kind === 'source').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name, size: f.size }));
   t.access = a;
   t.watching = !!user && !!q('SELECT 1 FROM watchlist WHERE user_id=? AND listing_id=?').get(user.id, l.id);
   if (a.unlocked) {
@@ -345,7 +346,37 @@ function listingInput(b) {
     if (re.test(o.title)) bad('The public title includes the street address. Describe the deal without it, for example "24-unit walk-up near the train".', 400, { field: 'title' });
     if (re.test(o.summary)) bad('The public summary includes the street address. Remove it; buyers see the address after they sign.', 400, { field: 'summary' });
   }
+  // Nor may it name or give a way to reach the people behind the deal.
+  for (const f of ['title', 'summary']) {
+    const why = identifies(o[f], [o.owner_of_record, o.contact_name, o.contact_phone, o.contact_email]);
+    if (why) bad(`The public ${f} includes ${why}. Remove it; buyers see names and contact details only after they sign.`, 400, { field: f });
+  }
   return o;
+}
+// Says what in a piece of public text would identify a property or the people behind it, or '' when it is clean.
+// Used when a listing is saved and again on everything the WhatsApp assistant is about to send.
+const squash = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function identifies(text, names = []) {
+  const t = String(text || '');
+  if (/[\w.+-]+@[\w-]+\.[\w.-]+/.test(t)) return 'an email address';
+  if (/(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b/.test(t)) return 'a phone number';
+  const base = CFG.baseUrl.replace(/^https?:\/\//, '').replace(/^www\./, '');
+  for (const m of t.matchAll(/(?:https?:\/\/|www\.)[^\s]+/gi)) if (!m[0].replace(/^https?:\/\//, '').replace(/^www\./, '').startsWith(base)) return 'a web link';
+  const flat = ` ${squash(t)} `;
+  for (const n of names) { const k = squash(n); if (k.length >= 5 && flat.includes(` ${k} `)) return 'a name or contact detail'; }
+  return '';
+}
+// Everything about live deals that only opens after a confidentiality agreement is signed.
+function sealedWords(exceptOwner = 0) {
+  const out = [];
+  for (const l of q("SELECT l.address, l.owner_of_record, l.contact_name, l.contact_phone, l.contact_email, u.name, u.company, u.email, u.phone FROM listings l JOIN users u ON u.id=l.owner_id WHERE l.deleted_at IS NULL AND l.status IN ('live','under_contract','pending') AND l.owner_id != ?").all(exceptOwner)) {
+    out.push(String(l.address || '').split(',')[0], l.owner_of_record, l.contact_name, l.name, l.company);
+    const am = String(l.address || '').match(/^\s*(\d+[\w-]*)\s+(?:(?:n|s|e|w|north|south|east|west)\.?\s+)?([a-z0-9]+)/i); if (am) out.push(`${am[1]} ${am[2]}`);
+  }
+  return out;
+}
+function listerNotNamed(o, u) {
+  for (const f of ['title', 'summary']) if (identifies(o[f], [u.name, u.company])) bad(`The public ${f} includes your name or company. Remove it; buyers see who is behind a deal only after they sign.`, 400, { field: f });
 }
 function matches(c, l) {
   const arr = (s) => { try { return JSON.parse(s); } catch { return []; } };
@@ -543,12 +574,15 @@ route('POST', '/api/me/totp/disable', async (ctx) => {
 // and records their consent. New deals go to connected members; an assistant answers their questions and passes requests to sellers and the team.
 const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
 async function waSay(u, phone, body) { waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
+// Last check before anything about a deal leaves on WhatsApp: no address, name, phone, email or outside link, whatever produced the text.
+const waSealed = (text, u) => identifies(text, sealedWords(u ? u.id : 0)); // a lister may be told about their own deal
 const waWindowOpen = (u) => !!u.wa_last_in && u.wa_last_in > new Date(Date.now() - 23.5 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
 // Free text is only allowed within 24 hours of the member's last message; outside it WhatsApp requires the approved template.
 function waDeal(u, l, lead) {
   if (!wa.enabled() || !u.wa_phone || !u.wa_optin_at || u.disabled) return false;
   const facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`, l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ');
   const link = `${CFG.baseUrl}/deals/${l.id}`;
+  if (waSealed(`${l.title} ${facts}`, null)) { console.error('[whatsapp held] deal', l.id, 'public text identifies the property or seller'); return false; }
   if (waWindowOpen(u)) { waSay(u, u.wa_phone, `${lead}: ${l.title}\n${facts}\n${link}\n\nReply STOP to turn these off.`); return true; }
   if (!wa.hasTemplate()) return false;
   waOut(u.id, u.wa_phone, `[template] ${l.title} | ${facts} | ${link}`); wa.sendTemplate(u.wa_phone, [l.title, facts, link]); return true;
@@ -596,7 +630,7 @@ function waHandoff(u, reason) {
 }
 function waHistory(u) {
   // The newest messages, oldest first, merged so that turns alternate and the first is the member's.
-  const rows = q("SELECT direction, body FROM wa_messages WHERE user_id=? AND body NOT LIKE '[template]%' ORDER BY id DESC LIMIT 14").all(u.id).reverse(), out = [];
+  const rows = q("SELECT direction, body FROM wa_messages WHERE user_id=? AND direction IN ('in','out') AND body NOT LIKE '[template]%' ORDER BY id DESC LIMIT 14").all(u.id).reverse(), out = [];
   for (const r of rows) {
     const role = r.direction === 'in' ? 'user' : 'assistant', last = out[out.length - 1];
     if (!out.length && role !== 'user') continue;
@@ -633,6 +667,13 @@ async function waInbound(m) {
   if (!wa.assistantOn()) { waHandoff(u, text.slice(0, 200)); return waSay(u, phone, `Thanks. I've passed your message to the ${CFG.siteName} team. You can also see everything at ${CFG.baseUrl}/dashboard`); }
   let reply = '';
   try { reply = await wa.converse({ site: CFG.siteName, base: CFG.baseUrl, member: u.name, history: waHistory(u), runTool: (n, i) => waTool(u, n, i) }); } catch (e) { console.error('[whatsapp assistant]', e.message); }
+  const held = reply && waSealed(reply, u);
+  if (held) {
+    console.error('[whatsapp held] reply to user', u.id, 'contained', held);
+    q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'held', ?)").run(u.id, phone, str(reply, 4000));
+    waHandoff(u, `An assistant reply was held back because it contained ${held}. Read the chat and answer the member yourself.`);
+    return waSay(u, phone, `I can't share that here. Addresses, names and documents open in the deal room on ${CFG.siteName} after you sign the confidentiality agreement. I've asked the team to follow up. ${CFG.baseUrl}/deals`);
+  }
   return waSay(u, phone, reply || `Sorry, I could not answer that just now. Type TEAM for a person, or see ${CFG.baseUrl}/dashboard`);
 }
 route('GET', '/api/whatsapp/webhook', (ctx) => {
@@ -737,7 +778,7 @@ route('GET', '/api/listings/(\\d+)', (ctx, id) => {
 
 // --- list a deal
 route('POST', '/api/listings', async (ctx) => {
-  const u = needVerified(ctx), o = listingInput(await readJson(ctx.req));
+  const u = needVerified(ctx), o = listingInput(await readJson(ctx.req)); listerNotNamed(o, u);
   if (q("SELECT COUNT(*) c FROM listings WHERE owner_id=? AND deleted_at IS NULL AND status NOT IN ('sold','withdrawn')").get(u.id).c >= MAX_OPEN_DEALS && !isAdmin(u)) bad(`You can have up to ${MAX_OPEN_DEALS} open deals. Withdraw or delete one first.`);
   if (u.role === 'buyer') q("UPDATE users SET role='seller' WHERE id=?").run(u.id);
   const cols = Object.keys(o);
@@ -747,7 +788,7 @@ route('POST', '/api/listings', async (ctx) => {
 route('PATCH', '/api/listings/(\\d+)', async (ctx, id) => {
   const u = needUser(ctx), l = getListing(id);
   if (!access(l, u).owner) bad('You can only edit your own deals.', 403);
-  const o = listingInput(await readJson(ctx.req)), cols = Object.keys(o);
+  const o = listingInput(await readJson(ctx.req)), cols = Object.keys(o); listerNotNamed(o, q('SELECT * FROM users WHERE id=?').get(l.owner_id) || u);
   if (l.status === 'sold') bad('A sold deal cannot be changed.');
   // What a reviewer approved cannot be changed on a live deal without another review. Price and the numbers can.
   const REVIEWED = ['title', 'city', 'state', 'asset_type', 'deal_type', 'address', 'summary', 'details', 'contact_name', 'contact_phone', 'contact_email', 'owner_of_record', 'lister_capacity', 'is_portfolio'];
@@ -802,7 +843,8 @@ route('DELETE', '/api/listings/(\\d+)', (ctx, id) => {
 route('PUT', '/api/listings/(\\d+)/files', async (ctx, id) => {
   const u = needUser(ctx), l = getListing(id);
   if (!access(l, u).owner) bad('You can only add files to your own deals.', 403);
-  const kind = ctx.url.searchParams.get('kind') === 'photo' ? 'photo' : 'doc';
+  // 'source' is the original material a deal was written up from (a broker's offering memorandum, say). Only the lister and the team can open it.
+  const kq = ctx.url.searchParams.get('kind'), kind = kq === 'photo' ? 'photo' : kq === 'source' ? 'source' : 'doc';
   const mime = String(ctx.req.headers['content-type'] || '').split(';')[0].trim();
   if (!(kind === 'photo' ? PHOTO_MIME : DOC_MIME)[mime]) bad(kind === 'photo' ? 'Photos must be JPG, PNG or WebP.' : 'Documents must be PDF, Excel, Word or CSV.');
   const count = q('SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind=?').get(l.id, kind).c;
@@ -836,6 +878,7 @@ route('DELETE', '/api/files/([a-f0-9]{32})', (ctx, fid) => {
 route('GET', '/files/([a-f0-9]{32})', (ctx, fid) => {
   const f = q('SELECT * FROM files WHERE id=?').get(fid) || bad('File not found.', 404);
   const l = getListing(f.listing_id), a = visibleOrThrow(l, ctx.user);
+  if (f.kind === 'source' && !a.owner && !isAdmin(ctx.user)) bad('File not found.', 404);
   if (f.kind === 'doc' && !a.unlocked) bad('Sign the confidentiality agreement to open this document.', 403);
   const p = path.join(CFG.dataDir, 'uploads', fid);
   if (!fs.existsSync(p)) bad('File not found.', 404);
@@ -1560,7 +1603,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
 function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
@@ -1676,4 +1719,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
