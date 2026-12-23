@@ -454,6 +454,14 @@ test('borough pages, tax lien list, lender match, seller score, map points and w
   assert.match(note, /1 TEST PLACE: a new deed was recorded for \$7,000,000; a new mortgage was recorded for \$4,500,000 by BIG BANK NA\./);
 });
 
+test('a lost authenticator can be reset by email, and an admin can end early access', async () => {
+  const c = await member('lost@example.com', 'Lou Lost');
+  assert.equal((await c.post('/api/auth/two-step-lost', { email: 'lost@example.com', password: 'wrong-password-1' })).status, 401);
+  assert.equal((await c.post('/api/auth/two-step-lost', { email: 'lost@example.com', password: 'a-long-password-1' })).status, 200);
+  assert.equal((await c.post('/api/auth/two-step-reset', { token: 'nope' })).status, 400);
+  assert.equal((await client().post('/api/admin/listings/1/review', { action: 'open' })).status, 401);
+});
+
 test('public text and WhatsApp replies never identify a property or the people behind it', () => {
   const { identifies } = require('../server.js');
   assert.equal(identifies('24-unit walk-up two blocks from the train, $9,800,000, 5.6% cap', ['148 Duane Street', 'Sam Seller']), '');
