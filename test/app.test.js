@@ -155,12 +155,24 @@ test('messages and offers stay between the buyer and the seller', async () => {
   assert.equal((await buyer.post(`/api/listings/${dealId}/offers`, { price: 5 })).status, 409, 'far from asking needs confirming');
   assert.equal((await buyer.post(`/api/listings/${dealId}/offers`, { price: '9.6M', deposit: '$500k' })).data.replaced, true, 'a new offer replaces the open one and shorthand is read');
   const mine = (await buyer.get('/api/offers')).data.offers; assert.equal(mine.filter((o) => o.status === 'submitted').length, 1); assert.equal(mine[0].price, 9600000);
-  assert.equal((await seller.patch(`/api/offers/${mine[0].id}`, { status: 'countered' })).status, 400, 'a counter needs a price');
-  assert.equal((await seller.patch(`/api/offers/${mine[0].id}`, { status: 'countered', counter_price: '9.8M', counter_note: 'Best and final.' })).status, 200);
-  assert.equal((await buyer.patch(`/api/offers/${mine[0].id}`, { status: 'accepted' })).status, 200, 'the buyer can accept a counter');
+  const buyerId = mine[0].buyer_id;
+  assert.equal((await buyer.patch(`/api/offers/${mine[0].id}`, { status: 'accepted' })).status, 400, 'a buyer cannot accept their own offer');
+  assert.equal((await seller.post(`/api/listings/${dealId}/offers`, { buyer: buyerId })).status, 400, 'a counter needs a price');
+  assert.equal((await seller.post(`/api/listings/${dealId}/offers`, { buyer: buyerId, price: '9.8M', deposit: '600k', dd_days: 20, closing_days: 30, financing: 'All cash', notes: 'Best and final.' })).status, 200);
+  const neg = (await buyer.get(`/api/listings/${dealId}/negotiation`)).data;
+  const cards = neg.items.filter((x) => x.t === 'offer'), counter = cards[cards.length - 1];
+  assert.equal(cards.filter((x) => x.status === 'submitted').length, 1, 'only the newest offer is open');
+  assert.equal(cards[cards.length - 2].status, 'superseded', 'the offer a counter answers is kept, marked superseded');
+  assert.equal(counter.mine, false); assert.equal(counter.by, 'seller');
+  assert.ok(neg.items.some((x) => x.t === 'message'), 'messages and offers share one timeline');
+  assert.equal((await seller.patch(`/api/offers/${counter.id}`, { status: 'accepted' })).status, 400, 'the lister cannot accept their own counter');
+  assert.equal((await other.get(`/api/listings/${dealId}/negotiation`)).status, 403, 'a third party cannot read the negotiation');
+  assert.equal((await buyer.patch(`/api/offers/${counter.id}`, { status: 'accepted' })).status, 200, 'the buyer can accept a counter');
   assert.equal((await buyer.get(`/api/listings/${dealId}`)).data.listing.contact.phone, DEAL.contact_phone, 'contact details open once an offer is accepted');
-  assert.equal((await buyer.get(`/api/listings/${dealId}`)).data.listing.my_offer.price, 9800000);
-  assert.equal((await buyer.patch(`/api/offers/${offer.id}`, { status: 'accepted' })).status, 400, 'a buyer cannot accept their own offer');
+  const agreed = (await buyer.get(`/api/listings/${dealId}`)).data.listing.my_offer;
+  assert.equal(agreed.price, 9800000); assert.equal(agreed.dd_days, 20, 'the agreed terms are the counter\'s own terms'); assert.equal(agreed.deposit, 600000);
+  assert.equal((await buyer.post(`/api/listings/${dealId}/offers`, { price: 9700000 })).status, 400, 'no new offers once terms are agreed');
+  assert.equal((await buyer.patch(`/api/offers/${offer.id}`, { status: 'accepted' })).status, 400, 'a closed offer cannot be accepted');
   assert.equal((await seller.get(`/api/listings/${dealId}/ndas`)).data.ndas.length, 1);
   assert.equal((await buyer.get(`/api/listings/${dealId}/ndas`)).status, 403);
 });
@@ -460,6 +472,16 @@ test('a lost authenticator can be reset by email, and an admin can end early acc
   assert.equal((await c.post('/api/auth/two-step-lost', { email: 'lost@example.com', password: 'a-long-password-1' })).status, 200);
   assert.equal((await c.post('/api/auth/two-step-reset', { token: 'nope' })).status, 400);
   assert.equal((await client().post('/api/admin/listings/1/review', { action: 'open' })).status, 401);
+});
+
+test('an admin can erase a test account\'s activity', async () => {
+  const c = await member('tester@example.com', 'Terry Tester');
+  assert.equal((await c.post('/api/loan-requests', { loan_type: 'Bridge', asset_type: 'Multifamily', state: 'NY', amount: 2000000 })).status, 200);
+  assert.equal((await c.post(`/api/admin/users/${c.id}/erase`, {})).status, 403);
+  const r = await admin.post(`/api/admin/users/${c.id}/erase`, {}); assert.equal(r.status, 200); assert.equal(r.data.removed.loan_requests, 1);
+  assert.equal((await c.get('/api/loan-requests')).data.mine.length, 0);
+  assert.equal((await admin.post(`/api/admin/users/${c.id}/erase`, { account: true })).data.removed.account, 1);
+  assert.equal((await c.get('/api/me')).data.user, null);
 });
 
 test('public text and WhatsApp replies never identify a property or the people behind it', () => {
