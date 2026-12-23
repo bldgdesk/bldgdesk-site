@@ -61,7 +61,7 @@ before(async () => {
     if (ds === 'tesw-yqqr') return j([{ registrationid: '4411', lastregistrationdate: '2026-08-01T00:00:00.000', registrationenddate: '2027-09-01T00:00:00.000' }]);
     if (ds === 'feu5-w2e2') return j([{ type: 'CorporateOwner', corporationname: 'TEST PLACE LLC', businesshousenumber: '10', businessstreetname: 'MAIN ST', businesscity: 'BROOKLYN', businessstate: 'NY', businesszip: '11201' }, { type: 'Agent', firstname: 'ALEX', lastname: 'AGENT' }]);
     if (ds === 'usep-8jbt') return j([{ address: '9 NEAR ST', block: '9', lot: '9', sale_price: '5000000', gross_square_feet: '10000', total_units: '10', sale_date: '2026-10-01T00:00:00.000', building_class_at_time_of: 'C4' }, { address: '1 UNIT SALE', block: '8', lot: '8', sale_price: '900000', gross_square_feet: null, building_class_at_time_of: 'C6', sale_date: '2026-10-02T00:00:00.000' }, { address: '1 TEST PLACE', block: '1', lot: '1', sale_price: '7000000', gross_square_feet: '10000', building_class_at_time_of: 'C4', sale_date: '2026-09-02T00:00:00.000' }]);
-    if (ds === '9rz4-mjek' && u.searchParams.get('$limit') === '3000') return j([{ borough: '3', block: '1', lot: '1', month: '2026-05-01T00:00:00.000', cycle: '90 Day Notice', water_debt_only: 'NO' }]);
+    if (ds === '9rz4-mjek' && u.searchParams.get('$limit') === '6000') return j([{ borough: '3', block: '1', lot: '1', month: '2026-05-01T00:00:00.000', cycle: '90 Day Notice', water_debt_only: 'NO' }]);
     return j([]);
   }).listen(MOCK_PORT);
   app.backfill();
