@@ -204,7 +204,7 @@ test('stale deals are warned, then removed, and can be confirmed', async () => {
 });
 
 test('admin controls are admin only', async () => {
-  for (const [m, u, b] of [['get', '/api/admin/overview'], ['post', `/api/admin/listings/${dealId}/review`, { action: 'unpublish' }], ['patch', `/api/admin/users/${seller.id}`, { role: 'admin' }], ['post', '/api/admin/news', { title: 'x', body: 'y' }]]) assert.equal((await buyer[m](u, b)).status, 403, u);
+  for (const [m, u, b] of [['get', '/api/admin/overview'], ['post', `/api/admin/listings/${dealId}/review`, { action: 'unpublish' }], ['patch', `/api/admin/users/${seller.id}`, { role: 'admin' }], ['get', '/api/admin/news/leads']]) assert.equal((await buyer[m](u, b)).status, 403, u);
   assert.equal((await admin.get('/api/admin/overview')).status, 200);
   assert.equal((await admin.patch(`/api/admin/users/${(await admin.get('/api/me')).data.user.id}`, { role: 'buyer' })).status, 400, 'cannot demote yourself');
   assert.equal((await buyer.post(`/api/listings/${dealId}/watch`, {}, { Origin: 'https://evil.example' })).status, 403, 'cross-site requests are blocked');
@@ -253,8 +253,19 @@ test('lenders, loan requests, forum and news', async () => {
   assert.equal((await client().get(`/api/forum/${tid}`)).data.posts.length, 1);
   assert.equal((await seller.del(`/api/forum/${tid}`)).status, 403);
   assert.equal((await buyer.del(`/api/forum/${tid}`)).status, 200);
-  assert.equal((await admin.post('/api/admin/news', { title: 'Market note', body: 'Volume rose this quarter.', url: 'javascript:alert(1)' })).status, 400);
-  assert.equal((await admin.post('/api/admin/news', { title: 'Market note', body: 'Volume rose this quarter.' })).status, 200);
+  assert.equal((await client().post('/api/news/leads', { title: 'Market note', body: 'Volume rose this quarter.' })).status, 401);
+  assert.equal((await buyer.post('/api/news/leads', { title: 'Market note', body: 'Volume rose this quarter.', url: 'javascript:alert(1)' })).status, 400);
+  assert.equal((await buyer.post('/api/news/leads', { title: 'Market note', body: 'Volume rose this quarter.' })).status, 200);
+  assert.equal((await buyer.post('/api/news/leads', { title: 'Second lead', body: 'A building is coming to market.' })).status, 200);
+  assert.equal((await client().get('/api/news')).data.news.some((n) => n.kind === 'lead'), false, 'leads stay hidden until published');
+  assert.equal((await buyer.get('/api/admin/news/leads')).status, 403);
+  const leads = (await admin.get('/api/admin/news/leads')).data.leads; assert.equal(leads.length, 2);
+  assert.equal((await client().get(`/api/news/${leads[0].id}`)).status, 404);
+  assert.equal((await buyer.post(`/api/admin/news/${leads[0].id}/decide`, { action: 'publish' })).status, 403);
+  assert.equal((await admin.post(`/api/admin/news/${leads[0].id}/decide`, { action: 'discard' })).status, 200);
+  assert.equal((await admin.post(`/api/admin/news/${leads[1].id}/decide`, { action: 'publish', title: 'Market note, edited' })).status, 200);
+  assert.equal((await client().get(`/api/news/${leads[1].id}`)).data.item.title, 'Market note, edited');
+  assert.equal((await admin.get('/api/admin/news/leads')).data.leads.length, 0);
   assert.equal((await client().get('/api/news')).data.news.length, 1);
 });
 
