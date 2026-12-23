@@ -75,3 +75,10 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
 @media print{.share,.analyst,#feeds,.statemap,dialog.prompt,.mapwrap{display:none}}
 
 .hero .row+p{margin:18px 0 0;font-size:.9375rem;line-height:1.5}
+
+/* header: sections left, listing and account right */
+@media screen and (min-width:861px){ #nav{flex:1;margin-left:20px} #nav .push{margin-left:auto} }
+#nav a.btn.push{margin-right:4px}
+.foot-in a.legal{margin-left:auto}
+@media screen and (max-width:860px){ .foot-in a.legal{margin-left:0} }
+#leads .msg input,#leads .msg textarea{width:100%;margin-bottom:8px}

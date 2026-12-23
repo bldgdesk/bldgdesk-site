@@ -76,10 +76,12 @@ function nav() {
   const here = location.pathname;
   const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/data' && (here.startsWith('/property') || here.startsWith('/nyc/') || ['/air-rights', '/rankings', '/distressed', '/lender-match', '/map'].includes(here)));
   const a = (href, text) => `<a href="${href}"${cur(href) ? ' aria-current="page"' : ''}>${text}</a>`;
-  $('#nav').innerHTML = a('/deals', 'Deals') + a('/markets', 'Markets') + (S.cfg.nycData ? a('/data', 'Data') : '') + a('/lenders', 'Lenders') + a('/list', 'List a deal') + a('/pricing', 'Pricing') +
+  // Four sections on the left; listing and the account on the right. Markets, forum and pricing live in the footer.
+  const dash = `<a href="/dashboard"${cur('/dashboard') || cur('/admin') ? ' aria-current="page"' : ''}>Dashboard${S.unread ? `<span class="dot" aria-label="${plural(S.unread, 'unread alert', 'unread alerts')}">${S.unread}</span>` : ''}</a>`;
+  $('#nav').innerHTML = a('/deals', 'Deals') + (S.cfg.nycData ? a('/data', 'Data') : '') + a('/news', 'News') + a('/lenders', 'Lenders') +
     (S.me
-      ? (S.me.role === 'admin' ? a('/admin', 'Admin') : '') + `<a href="/dashboard"${cur('/dashboard') ? ' aria-current="page"' : ''}>Dashboard${S.unread ? `<span class="dot" aria-label="${plural(S.unread, 'unread alert', 'unread alerts')}">${S.unread}</span>` : ''}</a><button class="linkbtn" id="logout">Sign out</button>`
-      : a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
+      ? '<a class="btn sm push" href="/list">List a deal</a>' + dash + '<button class="linkbtn" id="logout">Sign out</button>'
+      : `<a class="push" href="/list"${cur('/list') ? ' aria-current="page"' : ''}>List a deal</a>` + a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
   const lo = $('#logout'); if (lo) lo.onclick = async () => { await api('POST', '/api/auth/logout'); S.me = null; S.unread = 0; go('/'); };
   const ct = $('#contact'); if (ct) ct.innerHTML = S.cfg.contactEmail ? `<a href="mailto:${esc(S.cfg.contactEmail)}">Contact</a>` : '';
 }
@@ -487,8 +489,8 @@ async function listDeal(id) {
 async function dashboard() {
   if (needLogin()) return;
   const tab = new URLSearchParams(location.search).get('tab') || ({ seller: 'mine', broker: 'mine', lender: 'loans' }[S.me.role] || 'watch');
-  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['account', 'Account']];
-  main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="/dashboard?tab=${k}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
+  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['account', 'Account']].concat(S.me.role === 'admin' ? [['admin', 'Admin']] : []);
+  main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="${k === 'admin' ? '/admin' : `/dashboard?tab=${k}`}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
   const pane = $('#pane'), c = S.cfg;
   if (tab === 'watch' || tab === 'rooms' || tab === 'mine') {
     const d = await api('GET', '/api/dashboard');
@@ -610,7 +612,8 @@ async function admin() {
   const pending = d.listings.filter((l) => l.status === 'pending'), cap = { owner: 'the owner', agent: 'an authorized representative', broker: 'the listing broker' };
   main.innerHTML = `<h1>Admin</h1><div id="feeds">${feedsBox(feeds)}</div>${waBox(wap)}
   <div class="stats"><div><b>${s.pending}</b>In review</div><div><b>${s.live}</b>Live deals</div><div><b>${s.users}</b>Accounts</div><div><b>${s.pro}</b>Pro members</div><div><b>${s.ndas}</b>Agreements signed</div><div><b>${s.offers}</b>Offers</div></div>
-  <p class="muted small">Last 7 days: ${plural(s.week_deals, 'deal', 'deals')} went live, ${plural(s.week_users, 'account', 'accounts')} created, ${plural(s.week_ndas, 'agreement', 'agreements')} signed, ${plural(s.week_offers, 'offer', 'offers')}. ${plural(s.boxes, 'buy box', 'buy boxes')} saved. ${s.signed_14d} of ${plural(s.live, 'live deal', 'live deals')} had an agreement signed within 14 days. ${s.users ? Math.round(s.pro / s.users * 100) : 0}% of accounts are Pro. <a href="/news">Post a news item</a></p>
+  <p class="muted small">Last 7 days: ${plural(s.week_deals, 'deal', 'deals')} went live, ${plural(s.week_users, 'account', 'accounts')} created, ${plural(s.week_ndas, 'agreement', 'agreements')} signed, ${plural(s.week_offers, 'offer', 'offers')}. ${plural(s.boxes, 'buy box', 'buy boxes')} saved. ${s.signed_14d} of ${plural(s.live, 'live deal', 'live deals')} had an agreement signed within 14 days. ${s.users ? Math.round(s.pro / s.users * 100) : 0}% of accounts are Pro.</p>
+  <div id="leads"></div>
   <h2>Waiting for review</h2>
   ${pending.length ? `<div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Seller</th><th class="right">Asking</th><th>Decision</th></tr></thead><tbody>${pending.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${esc(l.address)}</div><div class="small">Owner of record: ${esc(l.owner_of_record || 'not given')}. Listed by ${cap[l.lister_capacity] || 'unknown'}${l.lister_capacity === 'broker' ? ` (${esc(l.owner_company || 'no brokerage given')}, license ${esc(l.owner_license || 'not given')})` : ''}.</div><div class="small muted">Income ${money(l.noi)}, cap rate ${pct(l.cap_rate)}, ${size(l)}. ${plural(l.photo_count, 'photo', 'photos')}, ${plural(l.doc_count, 'document', 'documents')}. ${plural(l.match_count, 'matching buy box', 'matching buy boxes')}.</div></td>
     <td>${esc(l.owner_name)}<div class="muted small">${esc(l.owner_email)}</div></td><td class="right">${money(l.price)}</td>
@@ -626,6 +629,11 @@ async function admin() {
     <td><select data-user="${u.id}" data-field="plan" aria-label="Plan for ${esc(u.name)}">${opts(['free', 'pro'], u.plan)}</select></td>
     <td class="small nowrap">${day(u.created_at)}${u.referrals ? `<div class="muted">${u.referrals} referred</div>` : ''}${u.email_verified ? '' : '<div class="muted">Email not confirmed</div>'}</td><td class="acts"><div class="row"><button class="btn ghost sm" data-user="${u.id}" data-pof="${u.pof_verified ? 0 : 1}">${u.pof_verified ? 'Remove funds verified' : 'Mark funds verified'}</button>${u.totp_enabled && !me ? `<button class="btn ghost sm" data-user="${u.id}" data-totp="1">Reset two-step</button>` : ''}${me ? '' : `<button class="btn quiet sm" data-user="${u.id}" data-disable="${u.disabled ? 0 : 1}">${u.disabled ? 'Enable' : 'Disable'}</button>`}</div></td></tr>`; }).join('')}</tbody></table></div>`;
   const run = (el, fn, said) => act(el, async () => { await fn(); toast(said); render(); });
+  api('GET', '/api/admin/news/leads').then(({ leads }) => {
+    const box = $('#leads'); if (!box || !leads.length) return;
+    box.innerHTML = `<h2>News leads</h2><p class="muted small">Sent by members. Edit the wording, then publish or discard. Nothing appears on the News page until you publish it.</p>${leads.map((n) => `<div class="msg"><p class="muted small">From ${esc(n.user_name || 'a member')}${n.user_email ? ` (${esc(n.user_email)})` : ''}, ${day(n.created_at)}${n.url ? `. <a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">Source</a>` : ''}</p><label class="small" for="lt${n.id}">Headline</label><input id="lt${n.id}" value="${esc(n.title)}" maxlength="160"><label class="small" for="lb${n.id}">Text</label><textarea id="lb${n.id}">${esc(n.body)}</textarea><div class="row"><button class="btn sm" data-lead="${n.id}" data-act="publish">Publish</button><button class="btn ghost sm" data-lead="${n.id}" data-act="discard">Discard</button></div></div>`).join('')}`;
+    $$('[data-lead]').forEach((b) => { b.onclick = () => act(b, async () => { const id = b.dataset.lead; await api('POST', `/api/admin/news/${id}/decide`, { action: b.dataset.act, title: $(`#lt${id}`).value, body: $(`#lb${id}`).value }); toast(b.dataset.act === 'publish' ? 'Published' : 'Discarded'); render(); }); });
+  }).catch(() => {});
   $$('[data-rev]').forEach((b) => { b.onclick = () => {
     const body = { action: b.dataset.act }, id = b.dataset.rev; let said = 'Saved';
     if (body.action === 'reject') { body.note = $(`#rn${id}`).value.trim(); if (body.note.length < 5) { toast('Write what the seller needs to change.', true); $(`#rn${id}`).focus(); return; } said = 'Sent back to the seller with your note'; }
@@ -938,8 +946,9 @@ async function newsPage() {
   const { news } = await api('GET', '/api/news'), admin = S.me?.role === 'admin';
   main.innerHTML = `<h1>News</h1><p class="muted">Building sales across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city deed records.</p>
   ${news.length ? news.map((n) => `<article class="msg"><h2><a href="/news/${n.id}">${esc(n.title)}</a></h2><time>${day(n.created_at)}</time>${n.kind === 'sale' ? ` <span class="muted small">${esc(S.cfg.siteName)} Research</span>` : ''}${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(String(n.body).split(/\n+/)[0])}</p></article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Recorded sales appear here each day.</p></div>'}
-  ${admin ? `<p><button class="btn ghost sm" type="button" id="newsref">Fetch new recorded sales now</button></p><form id="nf" class="form"><fieldset><legend>Post a news item</legend><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required></div><div><label for="n2">Text</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to the source</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Post news</button></p></div></fieldset></form>` : ''}`;
-  const nf = $('#nf'); if (nf) onSubmit(nf, async (o) => { await api('POST', '/api/admin/news', o); toast('Posted'); render(); });
+  ${admin ? '<p><button class="btn ghost sm" type="button" id="newsref">Fetch new recorded sales now</button> <a href="/admin">Review news leads</a></p>' : ''}
+  ${S.me ? `<form id="nf" class="form"><fieldset><legend>Send us a lead</legend><p class="hint">Know about a sale, a financing or a building coming to market? Tell us. We read every lead and decide what to publish. Your name is not shown.</p><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required maxlength="160"></div><div><label for="n2">What happened</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to a source, if there is one</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Send lead</button></p></div></fieldset></form>` : '<p class="muted">Have a lead on a sale or a building coming to market? <a href="/login">Sign in</a> to send it to us.</p>'}`;
+  const nf = $('#nf'); if (nf) onSubmit(nf, async (o) => { await api('POST', '/api/news/leads', o); toast('Lead sent. We will review it.'); render(); });
   const nr = $('#newsref'); if (nr) nr.onclick = () => act(nr, async () => { const r = await api('POST', '/api/admin/news/refresh'); toast(r.added ? `${plural(r.added, 'article', 'articles')} added` : 'No new sales to add'); render(); });
   $$('[data-delnews]').forEach((b) => { b.onclick = async () => { await api('DELETE', `/api/admin/news/${b.dataset.delnews}`); render(); }; });
 }
