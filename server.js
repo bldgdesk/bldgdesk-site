@@ -1238,7 +1238,7 @@ route('GET', '/api/nyc/map', async (ctx) => {
   const u = needNyc(ctx), p = ctx.url.searchParams, layer = str(p.get('layer'), 12), b = boroBy(p.get('borough') || '3') || bad('Choose a borough.');
   rateLimit(`map:${u.id}`, 300, 3600000);
   const pt = (x, note) => ({ bbl: x.bbl, address: x.address, lat: x.lat, lng: x.lng, note });
-  if (layer === 'liens') { const r = await day1(`distressed:${b.code}`, () => nyc.distressed({ borough: b.code })); return { points: r.lots.filter((x) => x.lat && x.lng).slice(0, paid(u) ? 200 : 25).map((x) => pt(x, `Tax lien sale list, ${r.month}. ${x.type}${x.units ? `, ${x.units} units` : ''}`)) }; }
+  if (layer === 'liens') { const r = await day1(`distressed:${b.code}`, () => nyc.distressed({ borough: b.code })); return { points: r.lots.filter((x) => x.lat && x.lng).slice(0, paid(u) ? 200 : 25).map((x) => pt(x, `Tax lien ${String(r.cycle || 'sale').toLowerCase()} list, ${r.month}. ${x.type}${x.units ? `, ${x.units} units` : ''}`)) }; }
   if (layer === 'sales') {
     const rows = q("SELECT id, title, bbl FROM news WHERE kind='sale' AND bbl LIKE ? ORDER BY id DESC LIMIT 80").all(`${b.code}%`);
     const lots = rows.length ? await cached(`maplots:${rows.map((r) => r.bbl).join(',').slice(0, 900)}`, async () => Object.fromEntries(await nyc.plutoLots(rows.map((r) => r.bbl), 'bbl,address,latitude,longitude'))) : {};
@@ -1444,7 +1444,8 @@ let newsBusy = false;
 async function refreshSalesNews() {
   if (newsBusy || !CFG.nycData || !CFG.autoNews) return 0; newsBusy = true; let added = 0;
   try {
-    const sales = await nyc.recentSales({ min: CFG.newsMinPrice });
+    const done = new Set(); for (const r of q("SELECT ref, bbl FROM news WHERE kind='sale'").all()) { done.add(r.ref); done.add(r.bbl); }
+    const sales = await nyc.recentSales({ min: CFG.newsMinPrice, skip: done });
     for (const x of sales.reverse()) {
       if (q("SELECT 1 FROM news WHERE ref=? OR (kind='sale' AND bbl=? AND created_at > datetime('now','-60 days'))").get(x.doc_id, x.bbl)) continue;
       const a = saleArticle(x);
@@ -1465,17 +1466,6 @@ route('POST', '/api/admin/news', async (ctx) => {
 });
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
 
-// --- 1031 exchange tracker
-route('GET', '/api/exchanges', (ctx) => ({ exchanges: q('SELECT * FROM exchanges WHERE user_id=? ORDER BY sale_date DESC').all(needUser(ctx).id) }));
-route('POST', '/api/exchanges', async (ctx) => {
-  const u = needUser(ctx), b = await readJson(ctx.req), d = str(b.sale_date, 10);
-  const when = new Date(`${d}T00:00:00Z`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(when.getTime()) || when.toISOString().slice(0, 10) !== d || when.getTime() > Date.now() + 86400000 || when.getUTCFullYear() < 2000) bad('Enter the closing date of the property you sold. It cannot be in the future.');
-  if (q('SELECT COUNT(*) c FROM exchanges WHERE user_id=?').get(u.id).c >= 50) bad('You can track up to 50 exchanges.');
-  q('INSERT INTO exchanges (user_id, sale_date, sale_price, notes) VALUES (?,?,?,?)').run(u.id, d, num(b.sale_price), str(b.notes, 300));
-  return { ok: true };
-});
-route('DELETE', '/api/exchanges/(\\d+)', (ctx, id) => { q('DELETE FROM exchanges WHERE id=? AND user_id=?').run(Number(id), needUser(ctx).id); return { ok: true }; });
 
 function verifyStripe(raw, header, secret, now = Date.now()) {
   const pairs = String(header || '').split(',').map((p) => p.trim().split('=')), t = (pairs.find((p) => p[0] === 't') || [])[1];

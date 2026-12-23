@@ -62,7 +62,6 @@ Create a Resend account, verify your domain, and set `RESEND_API_KEY` and `EMAIL
 - Weekly email digest of new deals matching each buyer's buy boxes.
 - Market pages by state and a `sitemap.xml` for search engines.
 - Invitation links with a count of who joined through them.
-- 1031 exchange tracker (45-day and 180-day deadlines).
 - Admin metrics for the last 7 days.
 - Offers with counters: a seller counters with a price and note; the buyer accepts, revises or withdraws. A new offer replaces the buyer's open one. The seller's contact details open to a buyer once an offer is accepted.
 - Figures can be typed the way people write them ("12.5M", "$750k", "18 units"); the cap rate is always calculated from income and price.
@@ -134,7 +133,7 @@ Meta charges per template message sent. Free-form replies within 24 hours of a m
 
 ## Sales news, the Data page and prompts
 
-- **Sales news.** Once a day the site reads deeds newly recorded with the city at or above `NEWS_MIN_PRICE` (default $2,000,000) and writes a short article for each under News, signed BLDGDESK Research. Each article has its own page for search engines and links to the property record and the deed. Partial interests, multi-lot deeds, condo units and transfers with the same name on both sides are left out. Companies are named as recorded; private individuals are not named. Admins can delete an article or fetch new sales on demand from the News page. `AUTO_NEWS=0` turns it off.
+- **Sales news.** The city refreshes its public deed file about once a month, so sales appear in batches: after each refresh the site works through the new deeds at up to 15 articles a day. Once a day the site reads deeds newly recorded with the city at or above `NEWS_MIN_PRICE` (default $2,000,000) and writes a short article for each under News, signed BLDGDESK Research. Each article has its own page for search engines and links to the property record and the deed. Partial interests, multi-lot deeds, condo units and transfers with the same name on both sides are left out. Companies are named as recorded; private individuals are not named. Admins can delete an article or fetch new sales on demand from the News page. `AUTO_NEWS=0` turns it off.
 - **Data.** The navigation item "Data" opens a page linking property records, rankings, air rights and recorded sales.
 - **Prompts.** A visitor who is not signed in sees one dismissible invitation to join, after opening a second deal or a third article. A new buyer sees one welcome prompt pointing to buy boxes and WhatsApp. Each shows once per browser.
 
@@ -150,7 +149,7 @@ All of these read the same public city records as the property report.
 - **Watch alerts.** Every saved property is checked once a day; its saver gets an alert and an email when a new deed, mortgage, permit or violation is recorded.
 - **Property map** (`/map`). Recorded sales, the lien list, or the largest buildings in view. Map images come from OpenStreetMap's public tile service, which is meant for light use; if traffic grows, switch to a paid tile provider by changing the tile address in `public/app.js` and the image source in the security header in `server.js`.
 
-Not yet checked against the live city data: the borough filter on the sales file and the borough filter on recorded mortgages. Each falls back safely, but confirm both after deploying.
+Checked against the live city data on December 23, 2026. Three things learned: the city's deed and mortgage file is refreshed about monthly, so recorded sales, new-loan alerts and lender rankings run up to a month behind; the latest lien sale list in the city's file is the June 2025 final sale; and the deed file's borough column is not the property's borough, so borough is taken from each document's lot.
 
 ## Photo stamp
 

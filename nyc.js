@@ -129,10 +129,11 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
 const CLASS_NAMES = { A: 'one-family house', B: 'two-family house', C: 'walk-up apartment building', D: 'elevator apartment building', E: 'warehouse', F: 'industrial building', G: 'garage', H: 'hotel', I: 'health facility', K: 'retail building', L: 'loft building', M: 'house of worship', O: 'office building', S: 'mixed-use building', V: 'development site', W: 'school building' };
 const classLabel = (c) => CLASS_NAMES[String(c || '').charAt(0).toUpperCase()] || 'property';
 const isEntity = (name) => isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || ''));
-async function recentSales({ min = 2000000, days = 10, limit = 15 } = {}) {
+// The city refreshes its deed file about once a month, so the window is wide and deeds already written up are passed in as `skip`.
+async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Set() } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-  const docs = (await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='DEED' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: '80' }))
-    .filter((d) => { const p = n(d.percent_trans); return (!d.doc_type || d.doc_type === 'DEED') && (n(d.document_amt) || 0) >= min && (p === null || p === 0 || p >= 100); });
+  const docs = (await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='DEED' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: '600' }))
+    .filter((d) => { const p = n(d.percent_trans); return !skip.has(d.document_id) && (!d.doc_type || d.doc_type === 'DEED') && (n(d.document_amt) || 0) >= min && (p === null || p === 0 || p >= 100); }).slice(0, 120);
   const ids = docs.map((d) => d.document_id), legals = [], parties = [];
   for (let i = 0; i < ids.length; i += 40) {
     legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
@@ -144,7 +145,7 @@ async function recentSales({ min = 2000000, days = 10, limit = 15 } = {}) {
     const ls = legals.filter((l) => l.document_id === d.document_id), lots = new Set(ls.map((l) => `${l.borough}-${l.block}-${l.lot}`));
     if (lots.size !== 1 || ls.some((l) => tidy(l.unit))) continue;
     const l = ls[0], bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`;
-    if (!validBbl(bbl) || picked.some((p) => p.bbl === bbl)) continue;
+    if (!validBbl(bbl) || skip.has(bbl) || picked.some((p) => p.bbl === bbl)) continue;
     const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))];
     const sellers = names('1'), buyers = names('2');
     if (!buyers.length || !sellers.length || buyers.some((b) => sellers.includes(b))) continue;
@@ -266,7 +267,7 @@ const lotRow = (bbl, p = {}) => ({ bbl, address: tidy(p.address), owner: tidy(p.
 
 // Lots on the city's most recent tax lien sale list for a borough, larger buildings first. One- and two-family houses and condo units are left out.
 async function distressed({ borough, limit = 200 }) {
-  const rows = await soda(DS.liens, { borough: String(borough), $order: 'month DESC', $limit: '3000' });
+  const rows = await soda(DS.liens, { borough: String(borough), $order: 'month DESC', $limit: '6000' });
   if (!rows.length) return { month: null, lots: [] };
   const month = rows[0].month, seen = new Map();
   for (const r of rows) { if (r.month !== month) continue; const bbl = `${borough}${String(r.block).padStart(5, '0')}${String(r.lot).padStart(4, '0')}`; if (validBbl(bbl) && !seen.has(bbl)) seen.set(bbl, r); }
@@ -274,24 +275,25 @@ async function distressed({ borough, limit = 200 }) {
   const out = [...seen.entries()].map(([bbl, r]) => ({ ...lotRow(bbl, lots.get(bbl)), cycle: tidy(r.cycle), water_only: /yes/i.test(r.water_debt_only || '') }))
     .filter((x) => x.address && !UNIT_CLASS.test(x.cls) && !['small-residential', 'other'].includes(x.group))
     .sort((a, b) => (b.sqft || 0) - (a.sqft || 0));
-  return { month: dobDate(month), total: out.length, lots: out.slice(0, limit) };
+  return { month: dobDate(month), cycle: tidy(rows[0].cycle), total: out.length, lots: out.slice(0, limit) };
 }
 
 // Lenders ranked by the mortgages they have recorded on comparable property: same borough, same kind of building, same size of loan.
-async function lenderMatch({ borough, group, min = 0, max = 0, months = 24, max_docs = 1000 }) {
+// The deed file's own borough column is not the property's borough, so the borough comes from each document's lot.
+async function lenderMatch({ borough, group, min = 0, max = 0, months = 24, max_docs = 3000 }) {
   const since = new Date(Date.now() - months * 30.44 * 86400000).toISOString().slice(0, 10);
   const where = `doc_type='MTGE' AND document_amt >= ${Number(min) || 1}${Number(max) ? ` AND document_amt < ${Number(max)}` : ''} AND recorded_datetime > '${since}'`;
   const q1 = { $select: 'document_id,doc_type,document_amt,recorded_datetime', $order: 'recorded_datetime DESC', $limit: String(max_docs) };
-  let docs; try { docs = await soda(DS.master, { ...q1, $where: `${where} AND recorded_borough = '${Number(borough)}'` }); } catch { docs = await soda(DS.master, { ...q1, $where: where }); }
+  let docs = await soda(DS.master, { ...q1, $where: where });
   docs = docs.filter((d) => !d.doc_type || d.doc_type === 'MTGE');
   const byId = new Map(docs.map((d) => [d.document_id, d])), ids = [...byId.keys()], legals = [];
-  for (let i = 0; i < ids.length; i += 40) legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
+  for (let i = 0; i < ids.length; i += 100) legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name', $where: `${inList(ids.slice(i, i + 100))} AND borough='${Number(borough)}'`, $limit: '2000' }));
   const docLot = new Map();
   for (const l of legals) { if (String(l.borough) !== String(borough) || docLot.has(l.document_id)) continue; const bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`; if (validBbl(bbl)) docLot.set(l.document_id, { bbl, address: tidy(`${l.street_number || ''} ${l.street_name || ''}`) }); }
   const lots = await plutoLots([...new Set([...docLot.values()].map((x) => x.bbl))], 'bbl,bldgclass,address');
   const keep = [...docLot.entries()].filter(([, x]) => { const p = lots.get(x.bbl); return p && !UNIT_CLASS.test(p.bldgclass || '') && (!group || groupOf(p.bldgclass) === group); }).map(([id]) => id);
   const parties = [];
-  for (let i = 0; i < keep.length; i += 40) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: `${inList(keep.slice(i, i + 40))} AND party_type='2'`, $limit: '1000' }));
+  for (let i = 0; i < keep.length; i += 100) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: `${inList(keep.slice(i, i + 100))} AND party_type='2'`, $limit: '2000' }));
   const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' '), agg = new Map(), seen = new Set();
   for (const p of parties) {
     if (String(p.party_type) !== '2' || !p.name) continue; const name = clean(p.name), k = `${p.document_id}|${name}`;

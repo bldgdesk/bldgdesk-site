@@ -83,11 +83,6 @@ function open(dataDir) {
     listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY(listing_id, user_id)
   );
-  CREATE TABLE IF NOT EXISTS exchanges (
-    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    sale_date TEXT NOT NULL, sale_price INTEGER, notes TEXT DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
   `);
   db.exec(`
   CREATE TABLE IF NOT EXISTS nyc_cache (key TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at TEXT NOT NULL DEFAULT (datetime('now')));
