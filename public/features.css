@@ -73,3 +73,5 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
   .share .linkbtn,.share a{padding:8px 0}
 }
 @media print{.share,.analyst,#feeds,.statemap,dialog.prompt,.mapwrap{display:none}}
+
+.hero .row+p{margin:18px 0 0;font-size:.9375rem;line-height:1.5}

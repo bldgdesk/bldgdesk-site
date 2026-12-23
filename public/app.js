@@ -487,7 +487,7 @@ async function listDeal(id) {
 async function dashboard() {
   if (needLogin()) return;
   const tab = new URLSearchParams(location.search).get('tab') || ({ seller: 'mine', broker: 'mine', lender: 'loans' }[S.me.role] || 'watch');
-  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['exchange', '1031 exchange'], ['account', 'Account']];
+  const tabs = [['watch', 'Watchlist'], ['rooms', 'Deal rooms'], ['boxes', 'Buy boxes'], ['alerts', `Alerts${S.unread ? ` (${S.unread})` : ''}`], ['messages', 'Messages'], ['offers', 'Offers'], ['mine', 'My deals'], ['loans', 'Loan requests'], ['account', 'Account']];
   main.innerHTML = `<h1>Dashboard</h1><nav class="tabs" aria-label="Dashboard sections">${tabs.map(([k, t]) => `<a href="/dashboard?tab=${k}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="pane"></div>`;
   const pane = $('#pane'), c = S.cfg;
   if (tab === 'watch' || tab === 'rooms' || tab === 'mine') {
@@ -542,19 +542,6 @@ async function dashboard() {
     onSubmit($('#lr'), async (o) => { await api('POST', '/api/loan-requests', o); toast('Loan request posted. Matching lenders have been alerted.'); render(); });
     $$('[data-closereq]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Close this loan request? Lenders will no longer see it.')) return; await api('POST', `/api/loan-requests/${b.dataset.closereq}/close`); toast('Loan request closed'); render(); }); });
     $$('[data-respond]').forEach((b) => { b.onclick = () => act(b, async () => { await api('POST', `/api/loan-requests/${b.dataset.respond}/respond`, { note: $(`#ln${b.dataset.respond}`).value }); toast('Sent. The borrower now has your contact details and note.'); render(); }); });
-  } else if (tab === 'exchange') {
-    const { exchanges } = await api('GET', '/api/exchanges');
-    const add = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x; };
-    const fmt = (x) => x.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-    const left = (x) => { const n = Math.ceil((x - Date.now()) / 86400000); return n < 0 ? 'Passed' : `${n} days left`; };
-    pane.innerHTML = `<p class="muted">Enter the closing date of the property you sold. The tracker shows the two deadlines counted from that date: 45 days to identify replacement property and 180 days to close on it.</p>
-    ${exchanges.length ? `<div class="scroll"><table class="list"><thead><tr><th>Sale closed</th><th class="right">Sale price</th><th>Identify by (day 45)</th><th>Close by (day 180)</th><th>Notes</th><th></th></tr></thead><tbody>${exchanges.map((x) => { const d45 = add(x.sale_date, 45), d180 = add(x.sale_date, 180); return `<tr><td>${fmt(add(x.sale_date, 0))}</td><td class="right">${money(x.sale_price)}</td><td>${fmt(d45)}<div class="muted small">${left(d45)}</div></td><td>${fmt(d180)}<div class="muted small">${left(d180)}</div></td><td class="small">${esc(x.notes)}</td><td><button class="linkbtn" data-delx="${x.id}">Delete</button></td></tr>`; }).join('')}</tbody></table></div>` : ''}
-    <p class="hint">The closing deadline can fall earlier if your tax return for the year of sale is due first. Confirm your dates with your qualified intermediary and tax adviser.</p>
-    <form id="xf" class="form"><fieldset><legend>Track an exchange</legend><div class="grid">
-      <div><label for="x1">Sale closing date</label><input id="x1" name="sale_date" type="date" required></div><div><label for="x2">Sale price</label><input id="x2" name="sale_price" inputmode="numeric"></div>
-      <div class="full"><label for="x3">Notes</label><input id="x3" name="notes" maxlength="300"></div></div><p><button class="btn" type="submit">Add exchange</button> <a href="/deals">Browse deals</a></p></fieldset></form>`;
-    onSubmit($('#xf'), async (o) => { await api('POST', '/api/exchanges', o); toast('Exchange added'); render(); });
-    $$('[data-delx]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this exchange?')) return; await api('DELETE', `/api/exchanges/${b.dataset.delx}`); toast('Exchange deleted'); render(); }); });
   } else if (tab === 'account') {
     const u = S.me, link = `${location.origin}/signup?ref=${u.ref_code}`;
     const contact = c.contactEmail ? `<a href="mailto:${esc(c.contactEmail)}">${esc(c.contactEmail)}</a>` : 'our team';
@@ -731,7 +718,7 @@ function stateMap(m) {
 function pricing() {
   const c = S.cfg, pro = S.me && S.me.plan === 'pro';
   main.innerHTML = `<h1>Pricing</h1><p class="muted">Listing a deal is always free.</p>
-  <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li><li>1031 exchange tracker</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
+  <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
   <div><h2>Pro</h2><p class="p">${esc(c.proPriceLabel)}</p><ul><li>Everything in Free</li><li>The seller's direct phone and email in every deal room you open</li>${c.earlyHours ? `<li>Every new deal ${c.earlyHours} hours before it opens to all members</li>` : ''}<li>Up to 20 buy boxes</li>${c.nycData ? '<li>Unlimited New York City property reports and the air rights screen</li>' : ''}</ul>
   ${pro ? '<p><b>You are on Pro.</b></p>' : c.billingEnabled ? '<button class="btn" id="up">Upgrade to Pro</button>' : c.contactEmail ? `<a class="btn" href="mailto:${esc(c.contactEmail)}?subject=${encodeURIComponent('Pro membership')}">Request Pro by email</a>` : '<p class="muted">Online sign-up for Pro opens soon.</p>'}</div></div>`;
   const up = $('#up'); if (up) up.onclick = async () => { if (needLogin()) return; try { location.href = (await api('POST', '/api/billing/checkout')).url; } catch (e) { toast(e.message, true); } };
@@ -969,7 +956,7 @@ async function dataPage() {
   ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.')}
   ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
   ${tile('/lender-match', 'Find a lender', 'Lenders ranked by the loans they have recorded on property like yours, with the loans that prove it.')}
-  ${tile('/distressed', 'Distressed buildings', 'Buildings on the latest city tax lien sale list, by borough.')}
+  ${tile('/distressed', 'Distressed buildings', 'Buildings on the most recent city tax lien sale list, by borough.')}
   ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}
   ${tile('/news', 'Recorded sales', 'Building sales as they are recorded, written up each day.')}</div>
   <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
@@ -1006,12 +993,12 @@ const titleCase = (t) => String(t || '').toLowerCase().replace(/\b([a-z])/g, (m)
 async function distressedPage() {
   if (needLogin()) return;
   const b = new URLSearchParams(location.search).get('borough') || '3';
-  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Distressed</p><h1>Buildings on the tax lien sale list</h1><p class="muted">Lots on the city's most recent lien sale list, largest buildings first. A listing means unpaid property tax or water charges at that date; many owners pay before the sale. One- and two-family houses and condo units are left out.</p>
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / Distressed</p><h1>Buildings on the tax lien sale list</h1><p class="muted">Lots on the most recent lien sale list the city has published, largest buildings first. A lot on a notice list had unpaid property tax or water charges at that date, and many owners pay before the sale. A lot on a final sale list had its lien sold. Check the list's date: the city holds lien sales irregularly. One- and two-family houses and condo units are left out.</p>
   <form id="df" class="filters"><div><label for="db">Borough</label><select id="db" name="borough">${boroOpts(b)}</select></div><div><button class="btn" type="submit">Show</button></div></form><div id="dr"><p class="muted">Loading.</p></div>`;
   $('#df').onsubmit = (e) => { e.preventDefault(); go(`/distressed?borough=${$('#db').value}`); };
   try {
     const d = await api('GET', `/api/nyc/distressed?borough=${encodeURIComponent(b)}`);
-    $('#dr').innerHTML = d.lots.length ? `${d.full ? '' : proNote(d.lots.length, d.total, 'buildings')}<p class="muted small">${esc(d.borough)}, list dated ${esc(d.month)}. ${plural(d.total, 'building', 'buildings')}. <a href="/map?borough=${esc(b)}&layer=liens">See them on the map</a></p>
+    $('#dr').innerHTML = d.lots.length ? `${d.full ? '' : proNote(d.lots.length, d.total, 'buildings')}<p class="muted small">${esc(d.borough)}, ${esc((d.cycle || 'list').toLowerCase())} list dated ${esc(d.month)}. ${plural(d.total, 'building', 'buildings')}. <a href="/map?borough=${esc(b)}&layer=liens">See them on the map</a></p>
     <div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Kind</th><th class="right">Units</th><th class="right">Sq ft</th><th>Owner of record</th><th>Debt</th></tr></thead><tbody>${d.lots.map((x) => `<tr><td>${lotLink({ ...x, address: titleCase(x.address) })}</td><td>${esc(x.type)}</td><td class="right">${x.units ?? '—'}</td><td class="right">${x.sqft ? x.sqft.toLocaleString('en-US') : '—'}</td><td class="small">${esc(titleCase(x.owner)) || '—'}</td><td class="small">${x.water_only ? 'Water and sewer only' : 'Property tax or other'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty"><h3>No buildings on the current list</h3><p class="muted">The city publishes lien sale lists a few times a year.</p></div>';
   } catch (e) { $('#dr').innerHTML = `<p class="note">${esc(e.message)}</p>`; }
 }
