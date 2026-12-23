@@ -1172,6 +1172,14 @@ function twoStepReset() {
   $('#tsr').onclick = () => act($('#tsr'), async () => { await api('POST', '/api/auth/two-step-reset', { token }); toast('Two-step sign-in is off. Sign in with your password.'); go('/login'); });
 }
 async function refreshMe() { const m = await api('GET', '/api/me'); S.me = m.user; S.unread = m.unread; S.referrals = m.referrals; }
+// Signing in or out in another tab changes the account behind this one. Catch up when the tab is looked at again,
+// so the header and the page always agree about who is signed in.
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || !S.cfg) return;
+  const was = S.me ? S.me.id : 0;
+  try { await refreshMe(); } catch { return; }
+  if ((S.me ? S.me.id : 0) !== was) render(); else nav();
+});
 async function render() {
   nav();
   const hit = routes.map(([re, fn]) => [location.pathname.match(re), fn]).find(([m]) => m);
