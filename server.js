@@ -647,7 +647,7 @@ function waHandoff(u, reason) {
 }
 function waHistory(u) {
   // The newest messages, oldest first, merged so that turns alternate and the first is the member's.
-  const rows = q("SELECT direction, body FROM wa_messages WHERE user_id=? AND direction IN ('in','out') AND body NOT LIKE '[template]%' ORDER BY id DESC LIMIT 14").all(u.id).reverse(), out = [];
+  const rows = q("SELECT direction, body FROM wa_messages WHERE user_id=? AND direction IN ('in','out','team') AND body NOT LIKE '[template]%' ORDER BY id DESC LIMIT 14").all(u.id).reverse(), out = [];
   for (const r of rows) {
     const role = r.direction === 'in' ? 'user' : 'assistant', last = out[out.length - 1];
     if (!out.length && role !== 'user') continue;
@@ -668,7 +668,8 @@ async function waInbound(m) {
     q("UPDATE users SET wa_phone='', wa_optin_at=NULL WHERE wa_phone=? AND id != ?").run(phone, who.id);
     q("UPDATE users SET wa_phone=?, wa_optin_at=datetime('now'), wa_last_in=datetime('now'), wa_code='', wa_code_at=NULL WHERE id=?").run(phone, who.id);
     q('UPDATE wa_messages SET user_id=? WHERE wa_id=?').run(who.id, String(m.id));
-    return waSay(who, phone, `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here, and you can ask me about deals, your agreements and offers, or to set up a call or tour with a seller. I'm an automated assistant. Type TEAM for a person, STOP to turn this off.`);
+    return waSay(who, phone, wa.assistantOn() ? `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here, and you can ask me about deals, your agreements and offers, or to set up a call or tour with a seller. I'm an automated assistant. Type TEAM for a person, STOP to turn this off.`
+      : `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here. Send a message any time and the ${CFG.siteName} team will reply. Type STOP to turn this off.`);
   }
   if (!u) {
     if (q("SELECT COUNT(*) c FROM wa_messages WHERE phone=? AND direction='out' AND created_at > datetime('now','-1 day')").get(phone).c >= 3) return;
@@ -681,7 +682,9 @@ async function waInbound(m) {
   if (['TEAM', 'HUMAN', 'AGENT', 'PERSON'].includes(word)) { waHandoff(u, 'Asked for a person'); return waSay(u, phone, `I've passed this to the ${CFG.siteName} team. Someone will follow up here or by email.`); }
   if (!text) return waSay(u, phone, 'I can only read text messages. Type your question, or TEAM for a person.');
   if (q("SELECT COUNT(*) c FROM wa_messages WHERE user_id=? AND direction='out' AND created_at > datetime('now','-1 day')").get(u.id).c >= 60) return;
-  if (!wa.assistantOn()) { waHandoff(u, text.slice(0, 200)); return waSay(u, phone, `Thanks. I've passed your message to the ${CFG.siteName} team. You can also see everything at ${CFG.baseUrl}/dashboard`); }
+  if (!wa.assistantOn()) { waHandoff(u, text.slice(0, 200)); // With no assistant the team answers by hand: acknowledge once, not after every message in a conversation.
+    const acked = q("SELECT 1 FROM wa_messages WHERE user_id=? AND (direction='team' OR (direction='out' AND body LIKE 'Thanks. Your message is with%')) AND created_at > datetime('now','-2 hours')").get(u.id);
+    return acked ? true : waSay(u, phone, `Thanks. Your message is with the ${CFG.siteName} team and someone will reply here. You can also see everything at ${CFG.baseUrl}/dashboard`); }
   let reply = '';
   try { reply = await wa.converse({ site: CFG.siteName, base: CFG.baseUrl, member: u.name, history: waHistory(u), runTool: (n, i) => waTool(u, n, i) }); } catch (e) { console.error('[whatsapp assistant]', e.message); }
   const held = reply && waSealed(reply, u);
@@ -726,7 +729,25 @@ route('GET', '/api/admin/whatsapp', (ctx) => {
     on: wa.enabled(), assistant: wa.assistantOn(), template: wa.hasTemplate(), connected: q("SELECT COUNT(*) c FROM users WHERE wa_phone != '' AND wa_optin_at IS NOT NULL").get().c,
     requests: q("SELECT r.id, r.kind, r.detail, r.status, r.created_at, u.name, u.email, l.title FROM wa_requests r JOIN users u ON u.id=r.user_id LEFT JOIN listings l ON l.id=r.listing_id ORDER BY r.id DESC LIMIT 50").all(),
     messages: q('SELECT m.direction, m.body, m.created_at, u.name FROM wa_messages m LEFT JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 100').all(),
+    // One chat per connected member who has written in the last 30 days, newest first, for the team to read and answer.
+    chats: q("SELECT u.id, u.name, u.email, u.company, u.wa_last_in, u.wa_phone FROM users u WHERE u.wa_phone != '' AND u.wa_last_in > datetime('now','-30 days') ORDER BY u.wa_last_in DESC LIMIT 40").all().map((u) => ({
+      user_id: u.id, name: u.name, email: u.email, company: u.company, last_in: u.wa_last_in, window_open: waWindowOpen(u), waiting: (q('SELECT direction FROM wa_messages WHERE user_id=? ORDER BY id DESC LIMIT 1').get(u.id) || {}).direction === 'in',
+      messages: q('SELECT direction, body, created_at FROM wa_messages WHERE user_id=? ORDER BY id DESC LIMIT 30').all(u.id).reverse() })),
   };
+});
+// A reply typed by the team. WhatsApp only allows free text within 24 hours of the member's last message.
+route('POST', '/api/admin/whatsapp/reply', async (ctx) => {
+  const admin = needAdmin(ctx), b = await readJson(ctx.req), body = str(b.body, 4000), u = q("SELECT * FROM users WHERE id=? AND wa_phone != '' AND disabled=0").get(Number(b.user_id)) || bad('That member is not connected on WhatsApp.', 404);
+  if (!wa.enabled()) bad('WhatsApp is not set up yet.');
+  if (!body) bad('Write a reply first.');
+  if (!waWindowOpen(u)) bad(`${u.name} last wrote more than 24 hours ago, and WhatsApp only allows a reply within 24 hours. Email them at ${u.email} instead.`, 409);
+  rateLimit(`wareply:${admin.id}`, 120, 3600000);
+  const found = waSealed(body, u);
+  if (found && !b.confirm) bad(`This reply contains ${found}. Addresses, names and contact details normally stay in the deal room until the confidentiality agreement is signed. Send it anyway?`, 409, { confirm: true });
+  if (!(await wa.sendText(u.wa_phone, body))) bad('WhatsApp did not accept the message. Try again in a minute.', 502);
+  q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'team', ?)").run(u.id, u.wa_phone, body);
+  q("UPDATE wa_requests SET status='done' WHERE user_id=? AND kind='team' AND status='open'").run(u.id);
+  return { ok: true };
 });
 route('POST', '/api/admin/whatsapp/requests/(\\d+)', (ctx, id) => { needAdmin(ctx); q("UPDATE wa_requests SET status='done' WHERE id=?").run(Number(id)); return { ok: true }; });
 
