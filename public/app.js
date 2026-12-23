@@ -83,7 +83,7 @@ function nav() {
       ? '<a class="btn sm push" href="/list">List a deal</a>' + dash + '<button class="linkbtn" id="logout">Sign out</button>'
       : `<a class="push" href="/list"${cur('/list') ? ' aria-current="page"' : ''}>List a deal</a>` + a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
   const lo = $('#logout'); if (lo) lo.onclick = async () => { await api('POST', '/api/auth/logout'); S.me = null; S.unread = 0; go('/'); };
-  const ct = $('#contact'); if (ct) ct.innerHTML = S.cfg.contactEmail ? `<a href="mailto:${esc(S.cfg.contactEmail)}">Contact</a>` : '';
+  const ct = $('#contact'); if (ct) ct.innerHTML = S.cfg.contactEmail ? '<a href="/contact">Contact</a>' : '';
 }
 
 // ------------------------------------------------------------ the tape
@@ -653,7 +653,7 @@ async function admin() {
   <form id="afind" class="form row" role="search"><div><label for="afq">Find a deal or an account</label><input id="afq" name="q" value="${esc(find)}" placeholder="Title, city, address, name or email"></div><button class="btn ghost" type="submit">Search</button>${find ? '<a href="/admin">Clear</a>' : ''}</form>
   <p class="muted small">${find ? `Showing matches for "${esc(find)}".` : `Showing the newest ${Math.min(200, d.total_listings)} of ${d.total_listings} deals and ${Math.min(200, d.total_users)} of ${d.total_users} accounts. Search to reach older ones.`}</p>
   <h2>All deals</h2><div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Status</th><th>Seller</th><th class="right">Views</th><th></th></tr></thead><tbody>${d.listings.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${l.deal_no}, ${esc(l.city)}, ${l.state}</div></td><td>${tag(l.status)}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.seller_verified ? '<span class="tag live">Verified</span>' : ''}</td><td class="small">${esc(l.owner_email)}</td><td class="right">${l.views}</td>
-    <td class="acts"><div class="row">${l.status === 'live' ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="feature" data-on="${l.featured ? 0 : 1}">${l.featured ? 'Unfeature' : 'Feature'}</button><button class="btn quiet sm" data-rev="${l.id}" data-act="unpublish">Withdraw deal</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>
+    <td class="acts"><div class="row">${l.status === 'live' ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="feature" data-on="${l.featured ? 0 : 1}">${l.featured ? 'Unfeature' : 'Feature'}</button>${l.public_at && new Date(`${String(l.public_at).replace(' ', 'T')}Z`) > new Date() ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="open">Open to everyone now</button>` : ''}<button class="btn quiet sm" data-rev="${l.id}" data-act="unpublish">Withdraw deal</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>
   <h2>Accounts</h2><div class="scroll"><table class="list"><thead><tr><th>Person</th><th>Role</th><th>Plan</th><th>Joined</th><th></th></tr></thead><tbody>${d.users.map((u) => { const me = u.id === S.me.id; return `<tr><td>${esc(u.name)} ${u.disabled ? '<span class="tag stamp">Disabled</span>' : ''}${me ? '<span class="tag quiet">You</span>' : ''}<div class="muted small">${esc(u.email)} ${esc(u.company || '')} ${u.license_no ? `Lic. ${esc(u.license_no)}` : ''}</div></td>
     <td>${me ? esc(u.role) : `<select data-user="${u.id}" data-field="role" aria-label="Role for ${esc(u.name)}">${opts(['buyer', 'seller', 'broker', 'lender', 'admin'], u.role)}</select>`}</td>
     <td><select data-user="${u.id}" data-field="plan" aria-label="Plan for ${esc(u.name)}">${opts(['free', 'pro'], u.plan)}</select></td>
@@ -669,6 +669,7 @@ async function admin() {
     if (body.action === 'reject') { body.note = $(`#rn${id}`).value.trim(); if (body.note.length < 5) { toast('Write what the seller needs to change.', true); $(`#rn${id}`).focus(); return; } said = 'Sent back to the seller with your note'; }
     if (body.action === 'feature') { body.featured = b.dataset.on === '1'; said = body.featured ? 'Deal featured' : 'Deal no longer featured'; }
     if (body.action === 'approve') { body.seller_verified = !!$(`#sv${id}`)?.checked; if (!body.seller_verified && !confirm('Approve without confirming authority to sell?')) return; said = 'Deal approved and live'; }
+    if (body.action === 'open') said = 'Open to everyone';
     if (body.action === 'unpublish') { body.note = prompt('Reason shown to the seller:', 'Taken down by the site.'); if (body.note === null) return; said = 'Deal withdrawn'; }
     run(b, () => api('POST', `/api/admin/listings/${id}/review`, body), said);
   }; });
@@ -695,13 +696,17 @@ function authPage(mode) {
     <div><label for="ph">Phone</label><input id="ph" name="phone" autocomplete="tel"></div>` : ''}
     <div><label for="e">Email</label><input id="e" name="email" type="email" autocomplete="email" required></div>
     <div><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" required minlength="${signup ? 10 : 1}">${signup ? '<div class="hint">At least 10 characters.</div>' : '<div class="hint"><a href="/forgot">Forgot your password?</a></div>'}</div>
-    ${signup ? '' : '<div id="codewrap" hidden><label for="c">6-digit code from your authenticator app</label><input id="c" name="code" inputmode="numeric" autocomplete="one-time-code"></div>'}
+    ${signup ? '' : '<div id="codewrap" hidden><label for="c">6-digit code from your authenticator app</label><input id="c" name="code" inputmode="numeric" autocomplete="one-time-code"><div class="hint">Lost the app or the phone? <button type="button" class="linkbtn" id="lostcode">Email me a link to turn two-step off</button></div></div>'}
     ${signup ? '<label class="check"><input type="checkbox" name="accept_terms" required><span>I accept the <a href="/terms" target="_blank" rel="noopener">terms</a> and <a href="/privacy" target="_blank" rel="noopener">privacy policy</a></span></label>' : ''}
     <div class="row"><button class="btn" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
     <a href="${signup ? '/login' : '/signup'}?next=${encodeURIComponent(next)}">${signup ? 'I already have an account' : 'Create account'}</a></div>
   </form>`;
   const ro = $('#ro'); if (ro) { ro.onchange = () => { $('#lic').hidden = ro.value !== 'broker'; const cl = $('label[for=co]'); if (cl) cl.textContent = ro.value === 'broker' ? 'Brokerage' : 'Company'; }; ro.onchange(); }
   const explicit = new URLSearchParams(location.search).has('next');
+  const lost = $('#lostcode'); if (lost) lost.onclick = () => act(lost, async () => {
+    const f = $('#af'); await api('POST', '/api/auth/two-step-lost', { email: f.email.value, password: f.password.value });
+    toast('Sent. Open the link in the email, then sign in with your password.');
+  });
   onSubmit($('#af'), async (o) => {
     if (signup) o.ref = store.get('ref') || '';
     try { S.me = (await api('POST', `/api/auth/${signup ? 'signup' : 'login'}`, o)).user; }
@@ -1154,8 +1159,18 @@ const routes = [
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
   [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
-  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/verify$/, verify], [/^\/unsubscribe$/, unsubscribePage], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
+  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/two-step-reset$/, twoStepReset], [/^\/contact$/, contactPage], [/^\/verify$/, verify], [/^\/unsubscribe$/, unsubscribePage], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
 ];
+function contactPage() {
+  const e = esc(S.cfg.contactEmail || '');
+  main.innerHTML = `<h1>Contact</h1><p>Email the ${esc(S.cfg.siteName)} team at <a href="mailto:${e}"><b>${e}</b></a>. We answer within one business day.</p><p><button class="btn ghost sm" type="button" id="cpy">Copy the address</button></p><p class="muted">For a question about a specific deal, use the messages inside that deal's room so the answer stays with the deal.</p>`;
+  $('#cpy').onclick = async () => { try { await navigator.clipboard.writeText(S.cfg.contactEmail); toast('Address copied'); } catch { toast('Select the address and copy it.', true); } };
+}
+function twoStepReset() {
+  const token = new URLSearchParams(location.search).get('token') || '';
+  main.innerHTML = '<h1>Turn off two-step sign-in</h1><p>This turns two-step sign-in off for your account and signs it out everywhere. You then sign in with your password and can set two-step up again under Dashboard, Account.</p><p><button class="btn" id="tsr" type="button">Turn two-step sign-in off</button></p>';
+  $('#tsr').onclick = () => act($('#tsr'), async () => { await api('POST', '/api/auth/two-step-reset', { token }); toast('Two-step sign-in is off. Sign in with your password.'); go('/login'); });
+}
 async function refreshMe() { const m = await api('GET', '/api/me'); S.me = m.user; S.unread = m.unread; S.referrals = m.referrals; }
 async function render() {
   nav();
