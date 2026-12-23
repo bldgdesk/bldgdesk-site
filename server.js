@@ -1110,6 +1110,24 @@ route('POST', '/api/admin/listings/(\\d+)/review', async (ctx, id) => {
   else bad('Unknown action.');
   return { ok: true };
 });
+// Clears out test activity. An admin can remove one account's offers, loan requests and lender programs, its signed agreements and
+// messages too if asked, or the whole account. Alerts other people received that name the account go with them.
+route('POST', '/api/admin/users/(\\d+)/erase', async (ctx, id) => {
+  const admin = needAdmin(ctx), b = await readJson(ctx.req), uid = Number(id), u = q('SELECT * FROM users WHERE id=?').get(uid) || bad('That account was not found.', 404);
+  if (uid === admin.id) bad('You cannot erase your own admin account.');
+  const n = {};
+  const run = (label, sql, ...args) => { n[label] = q(sql).run(...args).changes; };
+  run('offers', 'DELETE FROM offers WHERE buyer_id=?', uid);
+  run('loan_requests', 'DELETE FROM loan_requests WHERE user_id=?', uid);
+  run('lender_programs', 'DELETE FROM lenders WHERE user_id=?', uid);
+  if (b.agreements || b.account) { run('agreements', 'DELETE FROM ndas WHERE user_id=?', uid); run('messages', 'DELETE FROM messages WHERE buyer_id=? OR sender_id=?', uid, uid); }
+  if (u.name && u.name.length >= 4) run('alerts_to_others', "DELETE FROM notifications WHERE user_id != ? AND body LIKE ?", uid, `%${u.name.replace(/[%_]/g, '')}%`);
+  if (b.account) {
+    if (q('SELECT COUNT(*) c FROM listings WHERE owner_id=? AND deleted_at IS NULL').get(uid).c) bad('This account has deals listed. Delete or reassign them first.');
+    q('DELETE FROM listings WHERE owner_id=?').run(uid); run('account', 'DELETE FROM users WHERE id=?', uid);
+  }
+  return { ok: true, removed: n };
+});
 route('PATCH', '/api/admin/users/(\\d+)', async (ctx, id) => {
   const admin = needAdmin(ctx), b = await readJson(ctx.req), uid = Number(id);
   if (b.plan !== undefined) { if (!['free', 'pro'].includes(b.plan)) bad('Unknown plan.'); q('UPDATE users SET plan=? WHERE id=?').run(b.plan, uid); }
