@@ -236,7 +236,7 @@ test('New York City property records, limits and air rights', async () => {
   assert.equal((await admin.get('/api/nyc/air-rights?borough=3')).data.results[0].unused_sf, 14000);
 });
 
-test('lenders, loan requests, 1031 tracker, forum and news', async () => {
+test('lenders, loan requests, forum and news', async () => {
   assert.equal((await seller.post('/api/lenders', { name: 'Harbor Capital', email: 'loans@example.com', loan_types: ['Bridge'], states: ['NY'], min_loan: 1000000, max_loan: 20000000 })).status, 200);
   assert.equal((await client().get('/api/lenders')).data.lenders.length, 0, 'hidden until approved');
   const lid = (await admin.get('/api/admin/overview')).data.lenders[0].id; await admin.post(`/api/admin/lenders/${lid}`, { status: 'live' });
@@ -247,9 +247,6 @@ test('lenders, loan requests, 1031 tracker, forum and news', async () => {
   assert.equal((await other.post(`/api/loan-requests/${open[0].id}/respond`, {})).status, 403);
   assert.equal((await seller.post(`/api/loan-requests/${open[0].id}/respond`, { note: 'Can quote.' })).status, 200);
   assert.equal((await buyer.get('/api/loan-requests')).data.mine[0].responses[0].name, 'Harbor Capital');
-  assert.equal((await buyer.post('/api/exchanges', { sale_date: 'soon' })).status, 400);
-  assert.equal((await buyer.post('/api/exchanges', { sale_date: '2026-12-01', sale_price: 5000000 })).status, 200);
-  assert.equal((await other.get('/api/exchanges')).data.exchanges.length, 0);
   assert.equal((await client().post('/api/forum', { title: 'Hello there', body: 'A first post here.' })).status, 401);
   const tid = (await buyer.post('/api/forum', { title: 'Cap rates in Brooklyn', body: 'Where are walk-ups trading?' })).data.id;
   assert.equal((await seller.post(`/api/forum/${tid}/posts`, { body: 'Mid fives.' })).status, 200);
@@ -277,7 +274,6 @@ test('hardening: bad input, edits after approval, own-deal offers, kept records'
   assert.equal((await client().get('/api/listings?page=1.5&per=2.5')).status, 200);
   assert.equal((await client().get('/robots.txt')).data.includes('Sitemap:'), true);
   assert.equal((await client().get('/no/such/page')).status, 404); assert.equal((await client().get('/deals/999999')).status, 404);
-  assert.equal((await buyer.post('/api/exchanges', { sale_date: '2026-02-31' })).status, 400);
   assert.equal((await seller.post(`/api/listings/${dealId}/nda`, { signed_name: 'Sam Seller', agree: true })).status, 400, 'sellers cannot sign their own deal');
   assert.equal((await seller.post(`/api/listings/${dealId}/offers`, { price: 1 })).status, 400);
   assert.equal((await seller.post('/api/listings', { ...DEAL, title: '1 Test Place walk-up' })).status, 400, 'the address cannot be in the public title');
