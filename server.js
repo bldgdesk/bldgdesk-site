@@ -1419,8 +1419,32 @@ route('DELETE', '/api/forum/posts/(\\d+)', (ctx, id) => {
   q('DELETE FROM posts WHERE id=?').run(p.id); q('UPDATE topics SET reply_count=MAX(0, reply_count-1) WHERE id=?').run(p.topic_id); return { ok: true };
 });
 route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx); q('UPDATE topics SET pinned=? WHERE id=?').run((await readJson(ctx.req)).pinned ? 1 : 0, Number(id)); return { ok: true }; });
-route('GET', '/api/news', () => ({ news: q('SELECT * FROM news ORDER BY id DESC LIMIT 100').all() }));
-route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: q('SELECT * FROM news WHERE id=?').get(Number(id)) || bad('That article was not found.', 404) }));
+const NEWS_LIVE = "COALESCE(status,'live')='live'";
+route('GET', '/api/news', () => ({ news: q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all() }));
+route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404) }));
+// Members send leads; nothing is published until an admin reads it and decides.
+const newsFields = (b) => {
+  const title = line(b.title, 160), body = str(b.body, 8000); let url = line(b.url, 300);
+  if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
+  if (title.length < 4 || body.length < 10) bad('Enter a headline and what happened.');
+  if (url && !/^https?:\/\//i.test(url)) bad('The link should start with https://');
+  return { title, body, url };
+};
+route('POST', '/api/news/leads', async (ctx) => {
+  const u = needUser(ctx); rateLimit(`lead:${u.id}`, 5, 86400000);
+  const f = newsFields(await readJson(ctx.req));
+  q("INSERT INTO news (title, body, url, kind, status, user_id) VALUES (?,?,?, 'lead', 'pending', ?)").run(f.title, f.body, f.url, u.id);
+  return { ok: true };
+});
+route('GET', '/api/admin/news/leads', (ctx) => { needAdmin(ctx); return { leads: q("SELECT n.*, u.name AS user_name, u.email AS user_email FROM news n LEFT JOIN users u ON u.id=n.user_id WHERE n.status='pending' ORDER BY n.id DESC LIMIT 100").all() }; });
+route('POST', '/api/admin/news/(\\d+)/decide', async (ctx, id) => {
+  needAdmin(ctx); const b = await readJson(ctx.req), row = q("SELECT * FROM news WHERE id=? AND status='pending'").get(Number(id)) || bad('That lead was not found.', 404);
+  if (b.action === 'discard') { q('DELETE FROM news WHERE id=?').run(row.id); return { ok: true }; }
+  if (b.action !== 'publish') bad('Choose publish or discard.');
+  const f = newsFields({ title: b.title ?? row.title, body: b.body ?? row.body, url: b.url ?? row.url });
+  q("UPDATE news SET title=?, body=?, url=?, status='live', created_at=datetime('now') WHERE id=?").run(f.title, f.body, f.url, row.id);
+  return { ok: true };
+});
 // Sales news is written from deeds recorded with the city. Companies are named as recorded; private individuals are not named.
 const millions = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : `$${Math.round(v / 1e3)}K`);
 const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv)\b/g, (m) => m.toUpperCase());
@@ -1457,13 +1481,6 @@ async function refreshSalesNews() {
 }
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
 route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() }; });
-route('POST', '/api/admin/news', async (ctx) => {
-  needAdmin(ctx); const b = await readJson(ctx.req), title = line(b.title, 160), body = str(b.body, 8000);
-  let url = line(b.url, 300); if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
-  if (title.length < 4 || body.length < 10) bad('Enter a headline and the text of the item.');
-  if (url && !/^https?:\/\//i.test(url)) bad('The link should start with https://');
-  q('INSERT INTO news (title, body, url) VALUES (?,?,?)').run(title, body, url); return { ok: true };
-});
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
 
 
@@ -1507,12 +1524,12 @@ function dealList(rows) {
 function prerender(pathname) {
   let m;
   if (pathname === '/news') {
-    const rows = q('SELECT id, title, created_at FROM news ORDER BY id DESC LIMIT 60').all();
+    const rows = q(`SELECT id, title, created_at FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 60`).all();
     return { title: `New York City building sales and market news | ${CFG.siteName}`, desc: 'Recorded building sales across New York City, written from city deed records, and market news.',
       html: `<h1>News</h1><ul>${rows.map((r) => `<li><a href="/news/${r.id}">${h(r.title)}</a></li>`).join('')}</ul>` };
   }
   if ((m = pathname.match(/^\/news\/(\d+)$/))) {
-    const r = q('SELECT * FROM news WHERE id=?').get(Number(m[1])); if (!r) return null;
+    const r = q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(m[1])); if (!r) return null;
     return { title: `${r.title} | ${CFG.siteName}`, desc: String(r.body).split('\n')[0].slice(0, 155), html: `<h1>${h(r.title)}</h1>${String(r.body).split(/\n+/).map((p) => `<p>${h(p)}</p>`).join('')}` };
   }
   if ((m = pathname.match(/^\/nyc\/([a-z-]+)$/)) && boroBy(m[1])) {
@@ -1553,7 +1570,7 @@ function serveStatic(req, res, pathname) {
     const deal = pathname.match(/^\/deals\/(\d+)$/);
     // Unknown pages, and deals that are not public, answer 404 so search engines drop them; the app still loads for signed-in members.
     const article = pathname.match(/^\/news\/(\d+)$/);
-    if (!APP_ROUTES.test(pathname) || (article && !q('SELECT 1 FROM news WHERE id=?').get(Number(article[1]))) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
+    if (!APP_ROUTES.test(pathname) || (article && !q(`SELECT 1 FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(article[1]))) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
   }
   const ext = path.extname(file);
   let body = fs.readFileSync(file);
@@ -1592,7 +1609,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.pathname === '/sitemap.xml') {
         const live = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
-        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/data', '/pricing', ...BOROUGHS.map((b) => `/nyc/${b.slug}`), ...q('SELECT id FROM news ORDER BY id DESC LIMIT 500').all().map((r) => `/news/${r.id}`), ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
+        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/data', '/pricing', ...BOROUGHS.map((b) => `/nyc/${b.slug}`), ...q(`SELECT id FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 500`).all().map((r) => `/news/${r.id}`), ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
         res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/xml; charset=utf-8' });
         return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((p) => `<url><loc>${CFG.baseUrl}${p}</loc></url>`).join('\n')}\n</urlset>\n`);
       }

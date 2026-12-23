@@ -134,6 +134,7 @@ Meta charges per template message sent. Free-form replies within 24 hours of a m
 ## Sales news, the Data page and prompts
 
 - **Sales news.** The city refreshes its public deed file about once a month, so sales appear in batches: after each refresh the site works through the new deeds at up to 15 articles a day. Once a day the site reads deeds newly recorded with the city at or above `NEWS_MIN_PRICE` (default $2,000,000) and writes a short article for each under News, signed BLDGDESK Research. Each article has its own page for search engines and links to the property record and the deed. Partial interests, multi-lot deeds, condo units and transfers with the same name on both sides are left out. Companies are named as recorded; private individuals are not named. Admins can delete an article or fetch new sales on demand from the News page. `AUTO_NEWS=0` turns it off.
+- **News leads.** Signed-in members can send a lead from the News page. Leads are held until an admin edits and publishes or discards them under Admin, News leads. One- and two-family house sales are left out of the sales news.
 - **Data.** The navigation item "Data" opens a page linking property records, rankings, air rights and recorded sales.
 - **Prompts.** A visitor who is not signed in sees one dismissible invitation to join, after opening a second deal or a third article. A new buyer sees one welcome prompt pointing to buy boxes and WhatsApp. Each shows once per browser.
 

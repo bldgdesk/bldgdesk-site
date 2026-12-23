@@ -157,13 +157,14 @@ async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Se
   for (const p of picked) {
     const lot = pluto.get(p.bbl) || {};
     if (!p.address && lot.address) p.address = tidy(lot.address);
+    p.house = /^[AB]/i.test(lot.bldgclass || '');
     Object.assign(p, { type: classLabel(lot.bldgclass), units: n(lot.unitstotal), sqft: n(lot.bldgarea), year: n(lot.yearbuilt) });
     try {
       const prior = (await acris(p.bbl)).find((x) => x.type === 'DEED' && x.id !== p.doc_id && (x.amount || 0) >= 100000 && (x.pct === null || x.pct === 0 || x.pct >= 100) && (x.recorded || x.date) < p.recorded);
       if (prior) p.prior = { price: prior.amount, year: Number(String(prior.date || prior.recorded).slice(0, 4)) || null };
     } catch { /* the article simply leaves the earlier sale out */ }
   }
-  return picked.filter((p) => p.address);
+  return picked.filter((p) => p.address && !p.house); // one- and two-family houses are not news
 }
 
 async function property(bbl, bin) {
