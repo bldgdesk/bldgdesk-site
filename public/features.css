@@ -125,3 +125,5 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
   .oterms{grid-template-columns:1fr 1fr} .timeline{max-height:none;padding:10px 12px} .ohead .tag{margin-left:0}
   .negacts .btn{flex:1 1 auto} .neg-row{grid-template-columns:1fr}
 }
+
+.wachat{border-top:1px solid var(--rule);padding:10px 0} .wachat>summary{cursor:pointer} .wachat .timeline{margin-top:10px;max-height:360px}
