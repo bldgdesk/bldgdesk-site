@@ -56,10 +56,12 @@ async function acris(bbl) {
   return masters.map((m) => {
     const ps = parties.filter((p) => p.document_id === m.document_id);
     const names = (t) => [...new Set(ps.filter((p) => String(p.party_type) === t).map((p) => p.name).filter(Boolean))];
+    // the address each party gave on the recorded document
+    const at = (t) => ps.filter((p) => String(p.party_type) === t && p.name).map((p) => ({ name: tidy(p.name), address: tidy([p.address_1, p.address_2, p.city, p.state, p.zip].filter(Boolean).join(', ')) }));
     return {
       id: m.document_id, type: m.doc_type || '', date: String(m.document_date || m.recorded_datetime || '').slice(0, 10),
       recorded: String(m.recorded_datetime || '').slice(0, 10), amount: n(m.document_amt), pct: n(m.percent_trans),
-      party1: names('1'), party2: names('2'),
+      party1: names('1'), party2: names('2'), party1_at: at('1'), party2_at: at('2'),
       url: `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(m.document_id)}`,
     };
   }).sort((a, b) => (b.recorded || b.date).localeCompare(a.recorded || a.date));
@@ -79,7 +81,21 @@ async function hpdContacts(bbl) {
   const ROLE = { CorporateOwner: 'Owner (company)', IndividualOwner: 'Owner', JointOwner: 'Owner', HeadOfficer: 'Head officer', Officer: 'Officer', Shareholder: 'Shareholder', Agent: 'Managing agent', SiteManager: 'Site manager', Lessee: 'Lessee' };
   return { registered: dobDate(reg.lastregistrationdate), expires: dobDate(reg.registrationenddate),
     contacts: rows.map((c) => ({ role: ROLE[c.type] || tidy(c.type), name: tidy(c.corporationname) || tidy(`${c.firstname || ''} ${c.lastname || ''}`), title: tidy(c.title),
-      address: tidy([c.businesshousenumber, c.businessstreetname, c.businessapartment && `Unit ${c.businessapartment}`].filter(Boolean).join(' ')), city: tidy([c.businesscity, c.businessstate, c.businesszip].filter(Boolean).join(', ')) })).filter((c) => c.name) };
+      house: tidy(c.businesshousenumber), street: tidy(c.businessstreetname), zip: tidy(c.businesszip).slice(0, 5), address: tidy([c.businesshousenumber, c.businessstreetname, c.businessapartment && `Unit ${c.businessapartment}`].filter(Boolean).join(' ')), city: tidy([c.businesscity, c.businessstate, c.businesszip].filter(Boolean).join(', ')) })).filter((c) => c.name) };
+}
+// Other buildings whose owner registration names the same business address: the usual way one owner's holdings are tied together when each sits in its own company.
+async function sameOwnerBuildings(contacts, bbl) {
+  const c = contacts.find((x) => /^(Head officer|Owner|Officer)/.test(x.role) && x.house && x.street && x.zip) || contacts.find((x) => x.house && x.street && x.zip);
+  if (!c) return { address: '', buildings: [] };
+  const q = (v) => String(v).replace(/'/g, "''");
+  const rows = await soda(DS.hpdcontacts, { $select: 'registrationid', $where: `businesshousenumber='${q(c.house)}' AND upper(businessstreetname)='${q(c.street.toUpperCase())}' AND businesszip='${q(c.zip)}'`, $group: 'registrationid', $limit: '400' });
+  const ids = rows.map((r) => String(r.registrationid)).filter((x) => /^\d+$/.test(x));
+  const out = [];
+  for (let i = 0; i < ids.length && out.length < 300; i += 80) {
+    const regs = await soda(DS.hpdreg, { $select: 'boroid,block,lot,housenumber,streetname,boro,zip', $where: `registrationid in(${ids.slice(i, i + 80).join(',')})`, $limit: '200' });
+    for (const r of regs) { const b = `${r.boroid}${String(r.block).padStart(5, '0')}${String(r.lot).padStart(4, '0')}`; if (validBbl(b) && b !== String(bbl) && !out.some((x) => x.bbl === b)) out.push({ bbl: b, address: tidy(`${r.housenumber || ''} ${r.streetname || ''}`), borough: tidy(r.boro) }); }
+  }
+  return { address: tidy(`${c.house} ${c.street}, ${c.zip}`), buildings: out.sort((a, b) => a.address.localeCompare(b.address)), more: ids.length >= 400 };
 }
 // Recent recorded sales of whole buildings of the same class in the same ZIP code (Department of Finance rolling sales).
 async function comps(lot, bbl) {
@@ -280,13 +296,25 @@ async function property(bbl, bin) {
   if (lot && lot.owner && !isCompany(lot.owner) && held !== null && held >= 15) pts.push([5, 'Owned in a personal name for many years']);
   if (lot && (lot.units_res || 0) >= 3 && owners.ok && !reg.contacts.length) pts.push([5, 'No current owner registration']);
   const score = Math.min(100, pts.reduce((t, p) => t + p[0], 0));
+  // Everyone named in connection with this building in public filings, with the address and phone number they gave the agency.
+  const people = [], addPerson = (name, role, source, address, phone, date) => { name = tidy(name); if (name.length < 2 || /^(N\/?A|NONE|NOT APPLICABLE)$/i.test(name)) return; const digits = String(phone || '').replace(/\D/g, ''); people.push({ name, role, source, address: tidy(address), phone: digits.length === 10 && !/^(\d)\1{9}$/.test(digits) ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : '', date: date || '' }); };
+  if (sale) for (const x of sale.party2_at || []) addPerson(x.name, 'Buyer on the last deed', 'City register', x.address, '', sale.date);
+  if (loans[0]) for (const x of loans[0].party1_at || []) addPerson(x.name, 'Borrower on the latest mortgage', 'City register', x.address, '', loans[0].date);
+  for (const c of reg.contacts) addPerson(c.name, c.role + (c.title ? `, ${c.title}` : ''), 'Housing registration', [c.address, c.city].filter(Boolean).join(', '), '', reg.registered);
+  for (const v of permits.rows) { const who = tidy(`${v.owner_s_first_name || ''} ${v.owner_s_last_name || ''}`), co = tidy(v.owner_s_business_name), addr = [tidy(`${v.owner_s_house__ || ''} ${v.owner_s_house_street_name || ''}`), tidy(v.city), tidy(v.state), tidy(v.owner_s_zip_code)].filter(Boolean).join(', ');
+    if (who) addPerson(who, co && !/^(N\/?A|NONE)$/i.test(co) ? `Owner on a building permit, for ${co}` : 'Owner on a building permit', 'Buildings Department', addr, v.owner_s_phone__, dobDate(v.issuance_date)); else if (co) addPerson(co, 'Owner on a building permit', 'Buildings Department', addr, v.owner_s_phone__, dobDate(v.issuance_date)); }
+  if (ent.rows[0]) { const e = ent.rows[0]; if (e.officer) addPerson(e.officer, 'Chief executive on the state record', 'Department of State', e.officer_address, '', ''); if (e.process_name) addPerson(e.process_name, 'Receives legal papers for the company', 'Department of State', e.process_address, '', ''); if (e.agent) addPerson(e.agent, 'Registered agent', 'Department of State', e.agent_address, '', ''); }
+  // one line per name and role; the newest filing wins, and a phone number found on any filing is kept
+  const merged = new Map();
+  for (const x of people) { const k = `${x.name.toUpperCase()}|${x.source}`, old = merged.get(k); if (!old) merged.set(k, { ...x }); else { if (x.date > old.date) Object.assign(old, { role: x.role, address: x.address || old.address, date: x.date }); if (!old.phone && x.phone) old.phone = x.phone; if (!old.address && x.address) old.address = x.address; } }
+  const portfolio = reg.contacts.length ? await part(() => sameOwnerBuildings(reg.contacts, bbl).then((r) => [r])) : { ok: true, rows: [] };
   const motivation = { score, level: score >= 50 ? 'High' : score >= 25 ? 'Moderate' : 'Low', reasons: pts.map(([points, text]) => ({ points, text })) };
   return {
     motivation, signals, liens: lienRows, litigation, evictions, owner_company: ent.rows[0] || null, owner_is_company: !!(lot && isCompany(lot.owner)),
     bbl: String(bbl), bin: hasBin ? String(bin) : '', ...splitBbl(bbl), borough_name: BORO[String(bbl)[0]], fetched_at: new Date().toISOString(),
     lot, sources: { lot: pluto.ok, documents: docs.ok, dob: dob.ok, ecb: ecb.ok, permits: permits.ok, hpd: hpd.ok, owners: owners.ok, comps: sold.ok, liens: liens.ok, litigation: lit.ok, evictions: evi.ok, company: ent.ok },
     hpd: hpd.rows.slice(0, 100), hpd_open: { A: 0, B: 0, C: 0, I: 0, ...hpd.rows.filter((v) => v.open).reduce((a, v) => ({ ...a, [v.cls]: (a[v.cls] || 0) + 1 }), {}) }, hpd_total: hpd.rows.length,
-    registration: reg, comps: sold.rows,
+    registration: reg, comps: sold.rows, people: [...merged.values()], portfolio: portfolio.rows[0] || null,
     last_sale: sale && { date: sale.date, amount: sale.amount, buyer: sale.party2, seller: sale.party1 },
     last_deed: deeds[0] ? { date: deeds[0].date, buyer: deeds[0].party2 } : null,
     deeds, mortgages: docs.rows.filter((d) => ['MTGE', 'AGMT', 'ASST', 'SAT', 'CORRM', 'M&CON', 'SPRD'].includes(d.type)),
