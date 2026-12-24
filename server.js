@@ -29,7 +29,7 @@ const CFG = {
   proPriceLabel: env('PRO_PRICE_LABEL', '$29.99 / month'), contactEmail: env('CONTACT_EMAIL'),
   stripeKey: env('STRIPE_SECRET_KEY'), stripePrice: env('STRIPE_PRICE_ID'),
   stripeWebhookSecret: env('STRIPE_WEBHOOK_SECRET'), stripeTrialDays: Number(env('STRIPE_TRIAL_DAYS', '0')),
-  autoNews: env('AUTO_NEWS', '1') !== '0', newsMinPrice: Number(env('NEWS_MIN_PRICE', '2000000')) || 2000000,
+  autoNews: env('AUTO_NEWS', '1') !== '0', newsLoanMin: Number(env('NEWS_MIN_LOAN', '10000000')) || 10000000, newsMinPrice: Number(env('NEWS_MIN_PRICE', '2000000')) || 2000000,
   dealEmails: env('DEAL_EMAILS', '1') !== '0', mailingAddress: env('MAILING_ADDRESS'),
   resendKey: env('RESEND_API_KEY'), emailFrom: env('EMAIL_FROM', 'BLDGDESK <deals@bldgdesk.com>'),
   earlyHours: Number(env('EARLY_ACCESS_HOURS', '24')), listingDays: Number(env('LISTING_DAYS', '45')),
@@ -442,15 +442,15 @@ function broadcastDeals() {
 function weeklyNews() {
   const deals = q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND published_at > datetime('now','-7 days') ORDER BY published_at DESC LIMIT 5`).all();
   const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT ?`).all(kind, n);
-  const sales = pick('sale', 10), filings = pick('filing', 10), reports = pick('report', 5);
-  if (!sales.length && !filings.length && !reports.length) return null;
+  const sales = pick('sale', 10), loansN = pick('loan', 10), filings = pick('filing', 10), reports = pick('report', 5);
+  if (!sales.length && !filings.length && !reports.length && !loansN.length) return null;
   const items = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
   const day = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
-  const parts = [`${CFG.siteName} weekly: New York building sales and filed plans\nWeek ending ${day}`,
+  const parts = [`${CFG.siteName} weekly: New York building sales, financing and filed plans\nWeek ending ${day}`,
     deals.length ? `NEW OFF-MARKET DEALS\n\n${deals.map((l) => `${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, usd(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n${CFG.baseUrl}${dealPath(l)}`).join('\n\n')}\n\nThe address, documents and seller open after you sign that deal's confidentiality agreement.` : '',
-    sales.length ? `RECORDED SALES\n\n${items(sales)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
+    sales.length ? `SALES\n\n${items(sales)}` : '', loansN.length ? `FINANCING\n\n${items(loansN)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
     `All news: ${CFG.baseUrl}/news\nAll deals: ${CFG.baseUrl}/deals`].filter(Boolean);
-  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}${deals.length ? `, ${deals.length} new ${deals.length === 1 ? 'deal' : 'deals'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length, deals: deals.length };
+  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}${deals.length ? `, ${deals.length} new ${deals.length === 1 ? 'deal' : 'deals'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length, deals: deals.length };
 }
 const weeklyReaders = () => q("SELECT * FROM users WHERE disabled=0 AND news_emails=1 AND email NOT LIKE ?").all(`%@${WA_ONLY}`).filter(canEmail);
 function sendWeeklyNews(force) {
@@ -1179,10 +1179,10 @@ route('GET', '/api/stats', () => {
 // A public page for a building that has already been written about. It holds only what those articles say, taken from public records, and never points to a deal.
 const BORO_WORDS = '(the Bronx|Manhattan|Brooklyn|Queens|Staten Island)';
 function building(bbl) {
-  const rows = q(`SELECT id, title, body, kind, created_at FROM news WHERE bbl=? AND kind IN ('sale','filing') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 20`).all(String(bbl));
+  const rows = q(`SELECT id, title, body, kind, created_at FROM news WHERE bbl=? AND kind IN ('sale','filing','loan') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 20`).all(String(bbl));
   if (!rows.length) return null;
   let address = '', borough = '';
-  for (const r of rows) { const m = String(r.body).match(new RegExp(`(?:bought|building at|to alter) (.{3,80}?) in ${BORO_WORDS}\\b`)); if (m) { address = m[1]; borough = m[2]; break; } }
+  for (const r of rows) { const m = String(r.body).match(new RegExp(`(?:bought|building at|to alter|secured by) (.{3,80}?) in ${BORO_WORDS}\\b`)); if (m) { address = m[1]; borough = m[2]; break; } }
   if (!address) return null;
   return { bbl: String(bbl), address, borough, articles: rows.map((r) => ({ id: r.id, title: r.title, kind: r.kind, created_at: r.created_at, lead: String(r.body).split(/\n+/)[0] })) };
 }
@@ -1837,7 +1837,11 @@ route('DELETE', '/api/forum/posts/(\\d+)', (ctx, id) => {
 });
 route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx); q('UPDATE topics SET pinned=? WHERE id=?').run((await readJson(ctx.req)).pinned ? 1 : 0, Number(id)); return { ok: true }; });
 const NEWS_LIVE = "COALESCE(status,'live')='live'";
-route('GET', '/api/news', () => ({ news: q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all() }));
+route('GET', '/api/news', (ctx) => {
+  const kind = { sales: 'sale', financing: 'loan', plans: 'filing' }[str(ctx.url.searchParams.get('kind'), 12)];
+  return { news: kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(),
+    counts: Object.fromEntries(q(`SELECT kind, COUNT(*) c FROM news WHERE ${NEWS_LIVE} GROUP BY kind`).all().map((r) => [r.kind, r.c])) };
+});
 route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404) }));
 // Members send leads; nothing is published until an admin reads it and decides.
 const newsFields = (b) => {
@@ -1898,6 +1902,32 @@ function filingArticle(x) {
     x.description ? `The application describes the work as: "${sentence(x.description)}"` : '',
     'A filing is an application, not an approval. Figures are taken from the application as filed and can change before a permit is issued.'].filter(Boolean).join('\n\n') };
 }
+// Financing news is written from mortgages recorded against whole buildings. Lenders and company borrowers are named as recorded; individuals are not.
+function loanArticle(x) {
+  const addr = titleCase(x.address), boro = /bronx/i.test(x.borough) ? 'the Bronx' : x.borough, lender = titleCase(x.to.names.slice(0, 2).join(' and '));
+  const borrower = x.from.names.length ? titleCase(x.from.names.slice(0, 2).join(' and ')) : 'a private borrower', more = x.lots > 1 ? ` and ${x.lots - 1} other ${x.lots === 2 ? 'lot' : 'lots'}` : '';
+  const kind = x.lots > 1 || !x.type || x.type === 'property' || x.type === 'portfolio' ? '' : ` ${x.type}`, an = /^[aeiou]/i.test(x.type || '') ? 'an' : 'a';
+  const facts = x.lots > 1 ? [] : [x.units ? `${x.units} ${x.units === 1 ? 'unit' : 'units'}` : '', x.sqft ? `${x.sqft.toLocaleString('en-US')} square feet` : ''].filter(Boolean);
+  const when = new Date(`${x.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  return { title: line(`${lender} lends ${millions(x.amount)} on ${addr}${kind} in ${boro}`, 160),
+    body: [`${lender} made a $${x.amount.toLocaleString('en-US')} loan to ${borrower} secured by ${addr} in ${boro}${more}, according to a mortgage recorded with the New York City Department of Finance on ${when}.`,
+      kind && facts.length ? `City records describe the property as ${an} ${x.type} with ${facts.join(' and ')}.` : '',
+      'The figure is the mortgage amount as recorded. When an existing loan is refinanced and consolidated, only the new money is recorded as a mortgage, so the full loan can be larger.'].filter(Boolean).join('\n\n') };
+}
+let loansNewsBusy = false;
+async function refreshLoansNews() {
+  if (loansNewsBusy || !CFG.nycData || !CFG.autoNews) return 0; loansNewsBusy = true; let added = 0;
+  try {
+    if (!tape('MTGE')) await refreshTapes();
+    const rows = ((tape('MTGE') || {}).rows || []).filter((x) => x.amount >= CFG.newsLoanMin && x.to.names.length && x.address && x.recorded > new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10));
+    for (const x of rows.slice(0, 40).reverse()) {
+      if (added >= 15 || q("SELECT 1 FROM news WHERE ref=?").get(`loan:${x.doc_id}`)) continue;
+      const a = loanArticle(x);
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'loan', ?, ?)").run(a.title, a.body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(x.doc_id)}`, `loan:${x.doc_id}`, x.lots === 1 ? x.bbl : ''); added++;
+    }
+  } catch (e) { console.error('[loans news]', e.message); } finally { loansNewsBusy = false; }
+  return added;
+}
 let filingsBusy = false;
 async function refreshFilingsNews() {
   if (filingsBusy || !CFG.nycData || !CFG.autoNews) return 0; filingsBusy = true; let added = 0;
@@ -1929,7 +1959,7 @@ async function refreshSalesNews() {
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
 route('GET', '/api/admin/news/weekly', (ctx) => { needAdmin(ctx); const w = weeklyNews(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(); return { readers: weeklyReaders().length, asked: q('SELECT COUNT(*) c FROM users WHERE news_emails=1 AND disabled=0').get().c, preview: w, last: last ? JSON.parse(last.json) : null }; });
 route('POST', '/api/admin/news/weekly', (ctx) => { const u = needAdmin(ctx); rateLimit(`weekly:${u.id}`, 3, 86400000); return sendWeeklyNews(true); });
-route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() + await refreshFilingsNews() }; });
+route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() + await refreshFilingsNews() + await refreshLoansNews() }; });
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
 
 
@@ -1974,7 +2004,7 @@ function prerender(pathname) {
   let m;
   if (pathname === '/news') {
     const rows = q(`SELECT id, title, created_at FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 60`).all();
-    return { title: `New York City building sales and market news | ${CFG.siteName}`, desc: 'Recorded building sales across New York City, written from city deed records, and market news.',
+    return { title: `New York City building sales, financing and filed plans | ${CFG.siteName}`, desc: 'Building sales, new loans and filed building plans across New York City, written from city records.',
       html: `<h1>News</h1><ul>${rows.map((r) => `<li><a href="/news/${r.id}">${h(r.title)}</a></li>`).join('')}</ul>` };
   }
   if ((m = pathname.match(/^\/news\/(\d+)$/))) {
@@ -2144,7 +2174,7 @@ if (require.main === module) {
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
     if (tapesDue()) refreshTapes();
-    if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
+    if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshLoansNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
   };
   hourly(); setInterval(hourly, 3600000).unref();
@@ -2153,4 +2183,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
