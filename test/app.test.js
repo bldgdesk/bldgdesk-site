@@ -447,8 +447,7 @@ test('sales news is written from recorded deeds, names companies only, and has i
 
 test('borough pages, tax lien list, lender match, seller score, map points and watch alerts', async () => {
   const r = (await admin.get('/api/nyc/property/3000010001?bin=3000001')).data.report;
-  assert.ok(r.motivation.score >= 25 && r.motivation.score <= 100, `score ${r.motivation.score}`); assert.equal(r.motivation.level, 'Moderate');
-  assert.ok(r.motivation.reasons.some((x) => /Last mortgage recorded/.test(x.text)) && r.motivation.reasons.every((x) => x.points > 0));
+  assert.equal(r.motivation, undefined, 'no score is published');
   const d = (await admin.get('/api/nyc/distressed?borough=3')).data; assert.equal(d.month, '2026-05-01'); assert.equal(d.lots[0].address, '1 TEST PLACE'); assert.equal(d.lots[0].type, 'walk-up apartment building'); assert.equal(d.full, true);
   assert.equal((await fetch(`${BASE}/api/nyc/distressed?borough=3`)).status, 401, 'members only');
   const lm = (await admin.get('/api/nyc/lender-match?borough=3&group=multifamily&band=b')).data;
