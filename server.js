@@ -1568,6 +1568,21 @@ async function refreshRankings() {
   catch (e) { console.error('[rankings]', e.message); } finally { rankingsBusy = false; }
 }
 function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).built_at) > 20 * 3600000; }
+// The transactions and loans lists: the latest deeds and mortgages recorded against whole buildings. Rebuilt daily in the background, like the rankings.
+let tapesBusy = false;
+async function refreshTapes() {
+  if (tapesBusy || !CFG.nycData) return; tapesBusy = true;
+  try { for (const t of ['DEED', 'MTGE']) { const r = await nyc.recentDocs(t); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?, ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(`tape:${t}`, JSON.stringify(r)); } }
+  catch (e) { console.error('[tapes]', e.message); } finally { tapesBusy = false; }
+}
+const tape = (t) => { try { const row = q('SELECT json FROM nyc_cache WHERE key=?').get(`tape:${t}`); return row ? JSON.parse(row.json) : null; } catch { return null; } };
+function tapesDue() { const d = tape('DEED'), m = tape('MTGE'); return !d || !m || Date.now() - Date.parse(d.built_at) > 20 * 3600000; }
+route('GET', '/api/nyc/tape/(deeds|loans)', (ctx, which) => {
+  const u = needNyc(ctx), r = tape(which === 'loans' ? 'MTGE' : 'DEED');
+  if (!r) { refreshTapes(); return { building: true }; }
+  const full = paid(u);
+  return { ...r, rows: full ? r.rows : r.rows.slice(0, 25), total: r.rows.length, full };
+});
 route('GET', '/api/nyc/rankings', (ctx) => {
   const u = needNyc(ctx), row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get();
   if (!row) { refreshRankings(); return { building: true }; }
@@ -1609,6 +1624,23 @@ route('GET', '/api/nyc/borough/([a-z-]+)', async (ctx, slug) => {
   rateLimit(`boro:${ctx.ip}`, 120, 3600000);
   let sales = null; try { sales = await day1(`borosales:${b.code}`, () => nyc.boroughSales(b.code)); } catch { /* the page still shows deals and news */ }
   return { borough: b.name, slug: b.slug, deals: boroDeals(b).map(teaser), sales, news: q("SELECT id, title, created_at FROM news WHERE kind='sale' AND bbl LIKE ? ORDER BY id DESC LIMIT 12").all(`${b.code}%`), boroughs: BOROUGHS.map((x) => ({ slug: x.slug, name: x.name })) };
+});
+// The Data page's front: this month's sales in each borough, the largest of them, the busiest lenders and buyers, and the newest filed plans.
+// Everything comes from copies already kept for the borough, rankings and news pages, so it costs nothing extra to show.
+let overviewAt = 0, overviewVal = null;
+route('GET', '/api/nyc/overview', async (ctx) => {
+  if (!CFG.nycData) bad('Not found.', 404);
+  rateLimit(`ov:${ctx.ip}`, 240, 3600000);
+  if (overviewVal && Date.now() - overviewAt < 1800000) return overviewVal;
+  const boroughs = (await Promise.all(BOROUGHS.map(async (b) => { try { const s = await day1(`borosales:${b.code}`, () => nyc.boroughSales(b.code)), r = s && s.report; return r ? { name: b.name, slug: b.slug, month: r.month, sales: r.sales, volume: r.volume, median_price: r.median_price, median_ppsf: r.median_ppsf, top: r.top.map((x) => ({ ...x, borough: b.name })) } : null; } catch { return null; } }))).filter(Boolean);
+  const order = ['manhattan', 'brooklyn', 'queens', 'bronx', 'staten-island']; boroughs.sort((a, b) => order.indexOf(a.slug) - order.indexOf(b.slug));
+  const month = boroughs.map((b) => b.month).sort().pop() || '';
+  let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
+  const top5 = (rows) => (rows || []).slice(0, 5).map((x) => ({ name: x.name, count: x.count, volume: x.volume }));
+  const out = { month, boroughs: boroughs.map(({ top, ...b }) => b), top_sales: boroughs.filter((b) => b.month === month).flatMap((b) => b.top).sort((a, b) => b.price - a.price).slice(0, 8),
+    lenders: top5(rk.lenders), buyers: top5(rk.buyers), deeds: ((tape('DEED') || {}).rows || []).slice(0, 6), loans: ((tape('MTGE') || {}).rows || []).slice(0, 6), filings: q(`SELECT id, title, created_at FROM news WHERE kind='filing' AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 6`).all(), sales_news: q(`SELECT id, title, created_at FROM news WHERE kind='sale' AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 6`).all() };
+  if (boroughs.length) { overviewVal = out; overviewAt = Date.now(); }
+  return out;
 });
 route('GET', '/api/nyc/map', async (ctx) => {
   const u = needNyc(ctx), p = ctx.url.searchParams, layer = str(p.get('layer'), 12), b = boroBy(p.get('borough') || '3') || bad('Choose a borough.');
@@ -1986,7 +2018,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|alerts|about|building\/\d{10}|deals\/\d+-[a-z0-9-]*|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|alerts|about|transactions|loans|building\/\d{10}|deals\/\d+-[a-z0-9-]*|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
 // The app's files carry a version in their address, so browsers can keep them for a year and still pick up every deploy.
 const VERSION = sha(['app.js', 'styles.css', 'features.css'].map((f) => { try { return fs.readFileSync(path.join(STATIC, f)); } catch { return ''; } }).join('|')).slice(0, 10);
 const ZIPPED = /^(text\/|application\/(json|xml|manifest\+json|rss\+xml)|image\/svg)/;
@@ -2110,6 +2142,7 @@ if (require.main === module) {
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
+    if (tapesDue()) refreshTapes();
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
   };
@@ -2119,4 +2152,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };

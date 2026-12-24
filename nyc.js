@@ -167,6 +167,34 @@ async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Se
   return picked.filter((p) => p.address && !p.house); // one- and two-family houses are not news
 }
 
+// The latest deeds or mortgages recorded against whole buildings, newest first, for the transactions and loans lists.
+// Left out: condo and co-op units, one- and two-family houses, partial interests, and deeds with the same name on both sides.
+// Companies and institutions are named as recorded; private individuals are not named.
+async function recentDocs(type, { min = 2000000, max_docs = 500, days = 150 } = {}) {
+  const kind = type === 'MTGE' ? 'MTGE' : 'DEED', since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  const docs = (await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='${kind}' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: String(max_docs) }))
+    .filter((d) => { const p = n(d.percent_trans); return (!d.doc_type || d.doc_type === kind) && (n(d.document_amt) || 0) >= min && (kind === 'MTGE' || p === null || p === 0 || p >= 100); });
+  const ids = docs.map((d) => d.document_id), legals = [], parties = [], chunks = [];
+  for (let i = 0; i < ids.length; i += 40) chunks.push(ids.slice(i, i + 40));
+  for (let i = 0; i < chunks.length; i += 3) {
+    const got = await Promise.all(chunks.slice(i, i + 3).flatMap((c) => [soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(c), $limit: '1000' }), soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(c), $limit: '1000' })]));
+    got.forEach((rows, k) => (k % 2 ? parties : legals).push(...rows));
+  }
+  const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' '), SKIP = /MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/, rows = [];
+  for (const d of docs) {
+    const ls = legals.filter((l) => l.document_id === d.document_id); if (!ls.length || ls.some((l) => tidy(l.unit))) continue;
+    const lots = [...new Set(ls.map((l) => `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`))], l = ls[0], bbl = validBbl(lots[0]) ? lots[0] : '';
+    const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))].filter((x) => !SKIP.test(x));
+    const a = names('1'), b = names('2'); if (!a.length || !b.length || (kind === 'DEED' && b.some((x) => a.includes(x)))) continue;
+    const shown = (list) => { const cos = list.filter(isEntity); return { names: cos.slice(0, 3), people: list.length - cos.length }; };
+    rows.push({ doc_id: d.document_id, amount: n(d.document_amt), recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), borough: BORO[l.borough] || '', address: tidy(`${l.street_number || ''} ${l.street_name || ''}`), bbl, lots: lots.length, from: shown(a), to: shown(b) });
+  }
+  const pluto = await plutoLots(rows.map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
+  for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.type = classLabel(lot.bldgclass); r.units = n(lot.unitstotal); r.sqft = n(lot.bldgarea); }
+  const kept = rows.filter((r) => r.address && !/^[ABR]/i.test(r.cls)).map(({ cls, ...r }) => r);
+  return { built_at: new Date().toISOString(), type: kind, min, from: kept.length ? kept[kept.length - 1].recorded : since, rows: kept };
+}
+
 // Plans newly filed with the Department of Buildings: new buildings, full demolitions and conversions that change a building's use or size.
 // Only first filings count (the number ends -I1), and one- and two-family houses, garages and small jobs are left out.
 async function recentFilings({ days = 12, limit = 15, skip = new Set() } = {}) {
@@ -411,5 +439,5 @@ async function selfCheck(address = '350 Fifth Avenue, Manhattan') {
   await step('air rights screen', async () => `${(await airRights({ borough: '1', limit: 5 })).length} rows`);
   return out;
 }
-module.exports = { recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
