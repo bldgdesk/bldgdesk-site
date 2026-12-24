@@ -51,6 +51,10 @@ before(async () => {
     }
     if (u.pathname === '/geo/search') return j({ features: [{ properties: { label: '1 TEST PLACE, Brooklyn, NY, USA', borough: 'Brooklyn', postalcode: '11201', addendum: { pad: { bbl: '3000010001', bin: '3000001' } } } }] });
     const ds = u.pathname.split('/').pop().replace('.json', '');
+    if (ds === 'w9ak-ipjd') return j([
+      { job_filing_number: 'M01-I1', filing_status: 'Pending', filing_date: '2026-12-22T00:00:00.000', house_no: '142', street_name: 'WEST   30 STREET', borough: 'Manhattan', bbl: '1008050087', job_type: 'New Building', initial_cost: '0', total_construction_floor_area: '103356', building_type: 'Other', proposed_no_of_stories: '30', proposed_dwelling_units: '99', owner_s_business_name: 'E 53 STREET LLC', owner_type: 'Corporation', job_description: 'PROPOSED MIXED USE NEW BUILDING' },
+      { job_filing_number: 'Q02-I1', filing_status: 'Pending', filing_date: '2026-12-22T00:00:00.000', house_no: '166-50GAR', street_name: '21 ROAD', borough: 'Queens', job_type: 'New Building', total_construction_floor_area: '380', building_type: '1 Family', proposed_dwelling_units: '0', owner_s_business_name: 'Not Applicable', owner_type: 'Individual', job_description: 'ONE CAR GARAGE' },
+      { job_filing_number: 'B03-I1', filing_status: 'Pending', filing_date: '2026-12-21T00:00:00.000', house_no: '9', street_name: 'ELM STREET', borough: 'Brooklyn', job_type: 'Full Demolition', building_type: 'Other', existing_stories: '4', existing_dwelling_units: '8', owner_s_business_name: 'Not Applicable', owner_type: 'Individual', job_description: 'FULL DEMOLITION' }]);
     if (ds === '64uk-42ks') return j([{ bbl: '3000010001', zipcode: '11201', bldgclass: 'C4', address: '1 TEST PLACE', ownername: 'TEST PLACE LLC', latitude: '40.6931', longitude: '-73.9897', lotarea: '4000', bldgarea: '10000', builtfar: '2.5', residfar: '6', commfar: '2', facilfar: '6.5', zonedist1: 'R8', unused: '14000', borough: 'BK' }]);
     if (ds === '8h5j-fqxa') return j([{ document_id: 'D1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }, { document_id: 'M1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }]);
     if (ds === 'bnx9-e6tj') return j([{ document_id: 'D1', doc_type: 'DEED', document_date: '2015-06-01T00:00:00.000', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '7000000' }, { document_id: 'M1', doc_type: 'MTGE', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '4500000' }]);
@@ -316,7 +320,7 @@ test('hardening: bad input, edits after approval, own-deal offers, kept records'
   assert.equal(edited.data.listing.status, 'pending', 'changing reviewed text sends a live deal back to review'); assert.equal(edited.data.listing.seller_verified, false);
   await admin.post(`/api/admin/listings/${dealId}/review`, { action: 'approve' });
   const page = (await client().get(`/deals/${dealId}`)).data;
-  assert.equal((page.match(/<title>/g) || []).length, 1); assert.ok(page.includes('content="Great deal $` http-equiv=refresh'), 'listing text stays inside the description attribute, so it cannot add a redirect');
+  assert.equal((page.match(/<title>/g) || []).length, 1); assert.ok(/<meta name="description" content="[^"<>]*Great deal \$` http-equiv=refresh/.test(page), 'listing text stays inside the description attribute, so it cannot add a redirect');
   assert.equal((await buyer.get(`/api/listings/${dealId}`)).status, 200, 'a buyer who signed keeps access after a re-review');
   await seller.post(`/api/listings/${dealId}/status`, { status: 'withdrawn' });
   assert.equal((await seller.del(`/api/listings/${dealId}`)).data.kept_records, true);
@@ -402,7 +406,7 @@ test('WhatsApp: connect by code, new deals, assistant with tools, stop and hand-
   q("UPDATE users SET wa_last_in=datetime('now','-2 days') WHERE id=?").run(w.id); q('UPDATE listings SET broadcast_at=NULL WHERE id=?').run(id);
   mark = WA.length; app.broadcastDeals(); for (let i = 0; i < 80 && WA.length === mark; i++) await new Promise((res) => setTimeout(res, 25));
   m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'template'); assert.equal(m.template.name, 'new_deal'); assert.equal(m.template.components[0].parameters.length, 3);
-  assert.match((await inbound('15550001111', 'what is new?')).text.body, /passed your message/, 'without an AI key a person is told');
+  assert.match((await inbound('15550001111', 'what is new?')).text.body, /Your message is with the/, 'without an AI key a person is told');
   process.env.ANTHROPIC_API_KEY = 'test-key'; process.env.ANTHROPIC_BASE = `http://localhost:${MOCK_PORT}`;
   const listed = (await inbound('15550001111', 'show me deals')).text.body; assert.match(listed, /Warehouse by the port/); assert.ok(!/1 Test Place|sam@example\.com|555-0100/.test(listed), 'the assistant is never given the address or the seller');
   assert.match(AI[AI.length - 1].system, /automated assistant/);
@@ -412,6 +416,10 @@ test('WhatsApp: connect by code, new deals, assistant with tools, stop and hand-
   assert.match(q('SELECT body FROM messages WHERE listing_id=? AND buyer_id=? ORDER BY id DESC').get(id, w.id).body, /Request for a call[\s\S]*Tuesday 2pm/, 'the seller sees the request in the deal room');
   assert.match((await inbound('15550001111', '', 'image')).text.body, /only read text/);
   assert.match((await inbound('15550001111', 'TEAM')).text.body, /passed this to/);
+  const chat = (await admin.get('/api/admin/whatsapp')).data.chats.find((x) => x.email === 'wa@example.com'); assert.ok(chat && chat.window_open && chat.messages.length > 1, 'the team sees the whole chat');
+  mark = WA.length; assert.equal((await admin.post('/api/admin/whatsapp/reply', { user_id: chat.user_id, body: 'Happy to help. What size deal are you after?' })).status, 200);
+  assert.equal(WA.length, mark + 1, 'the team reply goes out on WhatsApp'); assert.equal((await w.post('/api/admin/whatsapp/reply', { user_id: chat.user_id, body: 'x' })).status, 403);
+  assert.equal((await admin.post('/api/admin/whatsapp/reply', { user_id: chat.user_id, body: 'Call the owner on 212-555-0199' })).status, 409, 'a reply with contact details asks first');
   const adm = (await admin.get('/api/admin/whatsapp')).data; assert.equal(adm.on, true); assert.ok(adm.requests.some((r) => r.kind === 'team')); assert.ok(adm.requests.some((r) => r.kind === 'call'));
   assert.equal((await w.get('/api/admin/whatsapp')).status, 403);
   assert.match((await inbound('15550001111', 'Stop')).text.body, /will not send you deals/);
@@ -494,3 +502,111 @@ test('public text and WhatsApp replies never identify a property or the people b
   assert.equal(identifies('Offered by SAM  SELLER of Harbor.', ['Sam Seller']), 'a name or contact detail');
 });
 
+
+test('plans filed with the Department of Buildings become news; houses and garages do not', async () => {
+  assert.equal(await app.refreshFilingsNews(), 2, 'the tower and the demolition, not the garage');
+  assert.equal(await app.refreshFilingsNews(), 0, 'the same filing is not written up twice');
+  const items = (await (await fetch(`${BASE}/api/news`)).json()).news.filter((x) => x.kind === 'filing');
+  const tower = items.find((x) => x.ref === 'M01-I1'), demo = items.find((x) => x.ref === 'B03-I1');
+  assert.equal(tower.title, 'Plans filed for 30-story, 99-unit building at 142 West 30th Street in Manhattan');
+  assert.match(tower.body, /^E 53 Street LLC filed plans/); assert.match(tower.body, /not an approval/);
+  assert.equal(demo.title, 'Demolition plans filed for 9 Elm Street in Brooklyn'); assert.match(demo.body, /^The owner filed plans to demolish the 4-story building/, 'an individual owner is not named');
+});
+
+test('an email is enough to get deals; signing creates the account; the short listing form; area, questions and public pages', async () => {
+  // a fresh public deal
+  const s9 = await member('s9@example.com', 'Nine Seller', 'seller');
+  const id = (await s9.post('/api/listings', { ...DEAL, title: 'Six-story elevator building near the bridge', address: '77 Quiet Lane, Brooklyn NY', owner_of_record: 'Quiet Lane Owner LLC' })).data.listing.id;
+  await s9.post(`/api/listings/${id}/status`, { status: 'pending', accept_listing_terms: true }); await admin.post(`/api/admin/listings/${id}/review`, { action: 'approve' });
+  await admin.post(`/api/admin/listings/${id}/review`, { action: 'open' });
+
+  // email-only subscriber
+  const v = client(), sub = await v.post('/api/subscribe', { email: 'Reader@Example.com', source: 'home' });
+  assert.equal(sub.status, 200); assert.match(sub.data.whatsapp.link, /^https:\/\/wa\.me\/12125550100\?text=JOIN/);
+  const row = () => q('SELECT * FROM users WHERE email=?').get('reader@example.com');
+  assert.equal(row().lite, 1); assert.equal((await v.get('/api/subscribe')).data.subscribed, true);
+  assert.equal((await v.get('/api/me')).data.user, null, 'a subscriber is not signed in');
+  assert.equal((await client().post('/api/subscribe', { email: 'nope' })).status, 400);
+  assert.equal((await client().post('/api/subscribe', { email: 's9@example.com' })).data.member, true, 'a member is told to sign in');
+  const again = await client().post('/api/subscribe', { email: 'reader@example.com' });
+  assert.equal(again.data.whatsapp, null, 'another browser cannot attach its WhatsApp to the address');
+  await app.waInbound({ from: '15550009911', id: 'wamid.sub1', type: 'text', text: { body: `join ${sub.data.whatsapp.code}` } });
+  assert.equal(row().wa_phone, '15550009911'); assert.equal((await v.get('/api/subscribe')).data.whatsapp, true);
+  q("UPDATE listings SET broadcast_at=NULL WHERE id=?").run(id);
+  assert.ok(app.broadcastDeals().emails.includes('reader@example.com'), 'a subscriber is emailed the deal when it is public');
+  const up = await v.post('/api/auth/signup', { email: 'reader@example.com', name: 'Rea Der', password: 'a-long-password-1', accept_terms: true });
+  assert.equal(up.status, 200); assert.equal(row().lite, 0); assert.equal(row().wa_phone, '15550009911', 'the same browser keeps its WhatsApp link');
+  await client().post('/api/subscribe', { email: 'taken@example.com' }); q("UPDATE users SET wa_phone='15550009922', email_verified=1 WHERE email='taken@example.com'").run();
+  app.CFG.requireVerified = true;
+  const thief = client(); await thief.post('/api/auth/signup', { email: 'taken@example.com', name: 'Not Them', password: 'a-long-password-1', accept_terms: true });
+  const t = q("SELECT * FROM users WHERE email='taken@example.com'").get();
+  assert.equal(t.wa_phone, ''); assert.equal(t.email_verified, 0, 'signing up over someone else\'s subscription starts unconfirmed and without their WhatsApp');
+
+  // sign and create the account in one step
+  const j = client(), jr = await j.post(`/api/listings/${id}/join`, { name: 'Jo Signer', email: 'jo@example.com', password: 'a-long-password-1', agree: true, accept_terms: true });
+  assert.equal(jr.status, 200, JSON.stringify(jr.data)); assert.equal(jr.data.signed, false);
+  let view = (await j.get(`/api/listings/${id}`)).data.listing;
+  assert.equal(view.pending_signature, true); assert.equal(view.address, undefined, 'the room stays shut until the email is confirmed');
+  assert.equal((await j.get(`/files/${'0'.repeat(32)}`)).status, 404);
+  const done = await j.post('/api/auth/verify', { token: app.makeToken(jr.data.user.id, 'verify', 1) });
+  assert.equal(done.data.opened.length, 1); assert.match(done.data.opened[0].path, new RegExp(`^/deals/${id}-six-story`));
+  view = (await j.get(`/api/listings/${id}`)).data.listing;
+  assert.equal(view.address, '77 Quiet Lane, Brooklyn NY'); assert.equal(view.access.signed, true);
+  assert.equal((await client().post(`/api/listings/${id}/join`, { name: 'Jo Signer', email: 'jo@example.com', password: 'a-long-password-1', agree: true, accept_terms: true })).status, 409);
+  assert.equal((await client().post(`/api/listings/${id}/join`, { name: 'No Tick', email: 'nt@example.com', password: 'a-long-password-1', accept_terms: true })).status, 400);
+  app.CFG.requireVerified = false;
+
+  // the short listing form
+  const n = client(), st = await n.post('/api/listings/start', { lister_capacity: 'owner', asset_type: 'Multifamily', address: '5 Hidden Row, Queens NY', city: 'Queens', state: 'NY', price: '4.2M', units: 12, owner_of_record: 'Hidden Row LLC', contact_name: 'Newt Owner', contact_email: 'newt@example.com', contact_phone: '555-0199', accept_terms: true });
+  assert.equal(st.status, 200, JSON.stringify(st.data)); assert.equal(st.data.user.role, 'seller'); assert.equal(st.data.set_password, true);
+  const draft = (await n.get(`/api/listings/${st.data.id}`)).data.listing;
+  assert.equal(draft.status, 'draft'); assert.equal(draft.title, '12-unit multifamily property in Queens'); assert.equal(draft.price, 4200000);
+  const early = await n.post(`/api/listings/${st.data.id}/status`, { status: 'pending', accept_listing_terms: true });
+  assert.equal(early.status, 400); assert.match(early.data.error, /Finish the deal form/);
+  assert.equal((await client().post('/api/listings/start', { lister_capacity: 'owner', asset_type: 'Multifamily', address: '5 Hidden Row', city: 'Queens', price: 1e6, contact_name: 'X Y', contact_email: 'x@example.com', accept_terms: true })).status, 400, 'the owner of record is still required');
+  assert.equal((await client().get(`/api/listings/${st.data.id}`)).status, 404, 'a draft is private');
+
+  // area filter and new this week
+  const inB = (await client().get('/api/listings?area=brooklyn')).data, out = (await client().get('/api/listings?area=outside')).data;
+  assert.ok(inB.listings.some((l) => l.id === id)); assert.ok(!out.listings.some((l) => l.id === id)); assert.ok(inB.new_week >= 1);
+  assert.equal(inB.listings.find((l) => l.id === id).is_new, true);
+
+  // a question to the desk goes to the team, never the lister
+  assert.equal((await client().post(`/api/listings/${id}/ask`, { question: 'Is it delivered vacant?' })).status, 400);
+  const ask = await client().post(`/api/listings/${id}/ask`, { email: 'curious@example.com', question: 'Is it delivered vacant?', alerts: true });
+  assert.equal(ask.status, 200); assert.equal(ask.data.subscribed, true);
+  assert.equal((await admin.get('/api/admin/questions')).data.questions[0].email, 'curious@example.com');
+  assert.equal(q("SELECT COUNT(*) c FROM notifications WHERE user_id=? AND kind='question'").get(s9.id).c, 0);
+  assert.equal((await s9.get('/api/admin/questions')).status, 403);
+
+  // public pages: address-free, compressed, with a contact card
+  const pg = await fetch(`${BASE}/deals/${id}-whatever`, { headers: { 'Accept-Encoding': 'gzip' } }), html = await pg.text();
+  assert.equal(pg.status, 200); assert.equal(pg.headers.get('content-encoding'), 'gzip');
+  assert.match(html, new RegExp(`<link rel="canonical" href="http://localhost/deals/${id}-six-story-elevator-building-near-the-bridge-brooklyn">`));
+  assert.match(html, /application\/ld\+json/); assert.ok(!/Quiet Lane/i.test(html), 'no address or owner in the public page');
+  assert.match(html, /app\.js\?v=[0-9a-f]{10}/);
+  const js = await fetch(`${BASE}/app.js?v=x`); assert.match(js.headers.get('cache-control'), /immutable/);
+  assert.match((await client().get('/contact.vcf')).data, /TEL;TYPE=CELL:\+12125550100/);
+  const ctx = (await client().get(`/api/listings/${id}/context`)).data; assert.ok(Array.isArray(ctx.others));
+  assert.ok((await client().get('/api/stats')).data.deals >= 1);
+
+  // a building page exists only for a building already written about, and never mentions a deal
+  q("INSERT INTO news (title, body, kind, ref, bbl) VALUES ('10 Main Street in Brooklyn sells for $9M', 'Acme Holdings LLC bought 10 Main Street in Brooklyn from a private seller for $9,000,000, according to a deed.', 'sale', 'doc-bp1', '3077770077')").run();
+  const bp = (await client().get('/api/buildings/3077770077')).data.building;
+  assert.equal(bp.address, '10 Main Street'); assert.equal(bp.borough, 'Brooklyn'); assert.equal(bp.articles.length, 1);
+  assert.equal((await client().get('/api/buildings/3999990001')).status, 404);
+  const bh = await fetch(`${BASE}/building/3077770077`); assert.equal(bh.status, 200); assert.match(await bh.text(), /<h1>10 Main Street<\/h1>/);
+  assert.equal((await fetch(`${BASE}/building/3999990001`)).status, 404);
+});
+
+test('WhatsApp alone is enough: JOIN subscribes a new number, and an email can be added by reply', async () => {
+  const before = WA.length;
+  await app.waInbound({ from: '15550007701', id: 'wamid.wj1', type: 'text', text: { body: 'JOIN' } });
+  const u = () => q("SELECT * FROM users WHERE wa_phone='15550007701'").get();
+  assert.equal(u().lite, 1); assert.ok(u().wa_optin_at); assert.equal(u().deal_emails, 0); assert.ok(WA.length > before, 'a welcome is sent');
+  await app.waInbound({ from: '15550007701', id: 'wamid.wj2', type: 'text', text: { body: 'Pat@Example.com' } });
+  assert.equal(u().email, 'pat@example.com'); assert.equal(u().deal_emails, 1);
+  assert.equal((await client().get('/api/config')).data.whatsappJoin.link, 'https://wa.me/12125550100?text=JOIN');
+  await app.waInbound({ from: '15550007701', id: 'wamid.wj3', type: 'text', text: { body: 'stop' } });
+  assert.equal(u().wa_optin_at, null);
+});
