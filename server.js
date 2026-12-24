@@ -440,17 +440,16 @@ function broadcastDeals() {
 }
 // The weekly email: the week's recorded sales and filed plans, with any new deals first. Sent on Tuesdays to people who asked for it.
 function weeklyNews() {
-  const deals = q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND published_at > datetime('now','-7 days') ORDER BY published_at DESC LIMIT 5`).all();
   const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT ?`).all(kind, n);
   const sales = pick('sale', 10), loansN = pick('loan', 10), filings = pick('filing', 10), reports = pick('report', 5);
   if (!sales.length && !filings.length && !reports.length && !loansN.length) return null;
   const items = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
   const day = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
   const parts = [`${CFG.siteName} weekly: New York building sales, financing and filed plans\nWeek ending ${day}`,
-    deals.length ? `NEW OFF-MARKET DEALS\n\n${deals.map((l) => `${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, usd(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n${CFG.baseUrl}${dealPath(l)}`).join('\n\n')}\n\nThe address, documents and seller open after you sign that deal's confidentiality agreement.` : '',
     sales.length ? `SALES\n\n${items(sales)}` : '', loansN.length ? `FINANCING\n\n${items(loansN)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
-    `All news: ${CFG.baseUrl}/news\nAll deals: ${CFG.baseUrl}/deals`].filter(Boolean);
-  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}${deals.length ? `, ${deals.length} new ${deals.length === 1 ? 'deal' : 'deals'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length, deals: deals.length };
+    `All news: ${CFG.baseUrl}/news`,
+    `OFF-MARKET DEALS\n\nWe also send off-market buildings for sale, by email or WhatsApp, the day each one is listed. Free.\nSign up: ${CFG.baseUrl}/alerts`].filter(Boolean);
+  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length };
 }
 const weeklyReaders = () => q("SELECT * FROM users WHERE disabled=0 AND news_emails=1 AND email NOT LIKE ?").all(`%@${WA_ONLY}`).filter(canEmail);
 function sendWeeklyNews(force) {
