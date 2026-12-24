@@ -670,6 +670,7 @@ test('financing news is written from recorded mortgages and names companies only
   assert.equal(sale([ppl({ date: '2015-03-01' })]), 'New LLC buys A for $2M from Old Owner LLC', 'an old filing is not');
   assert.equal(sale([ppl(), ppl({ name: 'John Doe' })]), 'New LLC buys A for $2M from Old Owner LLC', 'two different signers: neither is named');
   assert.equal(app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { parties: [{ side: 'Buyer', name: 'NEW LLC', address: '1 MAIN ST', also_address: 'C/O BIG SPONSOR GROUP, 9 WEST ST, NEW YORK, NY', also_on: 'mortgage' }] }), 'Big Sponsor Group buys A for $2M', 'the parent a buyer names on its purchase mortgage is used');
+  assert.equal(app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { parties: [{ side: 'Seller', name: 'OLD LLC', address: '1 MAIN ST', also_address: 'C/O PAUL HASTINGS LLP, 75 EAST 55TH STREET' }] }), 'Old LLC sells A for $2M', 'a law firm in a c/o is not the seller');
   assert.equal(sale([ppl({ name: 'N/A N/A' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a placeholder is not a name');
   assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .* according to 3 mortgages .*: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
