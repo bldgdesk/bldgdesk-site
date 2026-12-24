@@ -340,10 +340,8 @@ async function deal(id) {
   // On a phone the action bar steps aside while the agreement itself is on screen.
   const bar = $('.side'), nd = $('#nda'); if (bar && nd && 'IntersectionObserver' in window) new IntersectionObserver((es) => bar.classList.toggle('away', es[0].isIntersecting)).observe(nd);
   if (!a.owner) api('GET', `/api/listings/${id}/context`).then((c) => {
-    const box = $('#ctx'); if (!box || location.pathname.indexOf(`/deals/${id}`) !== 0) return; const m = c.market;
-    box.innerHTML = `${m ? `<h2>${esc(m.name)} market</h2><div class="stats four"><div><b>${m.sales.toLocaleString('en-US')}</b>Building sales</div><div><b>${short(m.volume)}</b>Total volume</div><div><b>${short(m.median_price)}</b>Median price</div><div><b>${m.median_ppsf ? `$${m.median_ppsf.toLocaleString('en-US')}` : '—'}</b>Median per sq ft</div></div>
-      <p class="muted small">Building sales recorded across ${esc(m.name)} in ${ym(m.month)}, from city records. These are borough-wide figures and say nothing about where this building is. <a href="/nyc/${m.slug}">More on ${esc(m.name)}</a></p>` : ''}
-      ${c.others.length ? `<h2>Other deals on the desk</h2><table class="list"><tbody>${c.others.map((o) => `<tr data-href="${o.path}"><td><a href="${o.path}">${esc(o.title)}</a>${o.is_new ? '<span class="tag new">New</span>' : ''}<div class="muted small">${esc(o.city)}, ${o.state} | ${esc(o.asset_type)} | ${size(o)}</div></td><td class="right"><b>${short(o.price)}</b><div class="muted small">${o.cap_rate ? `${pct(o.cap_rate)} cap` : ''}</div></td></tr>`).join('')}</tbody></table><p class="pager"><a href="/deals">See every deal</a></p>` : ''}`;
+    const box = $('#ctx'); if (!box || location.pathname.indexOf(`/deals/${id}`) !== 0) return;
+    box.innerHTML = `${c.others.length ? `<h2>Other deals on the desk</h2><table class="list"><tbody>${c.others.map((o) => `<tr data-href="${o.path}"><td><a href="${o.path}">${esc(o.title)}</a>${o.is_new ? '<span class="tag new">New</span>' : ''}<div class="muted small">${esc(o.city)}, ${o.state} | ${esc(o.asset_type)} | ${size(o)}</div></td><td class="right"><b>${short(o.price)}</b><div class="muted small">${o.cap_rate ? `${pct(o.cap_rate)} cap` : ''}</div></td></tr>`).join('')}</tbody></table><p class="pager"><a href="/deals">See every deal</a></p>` : ''}`;
   }).catch(() => {});
   dealExtras(l);
   if (a.owner) await ownerPanel(l); else if (a.signed) buyerPanel(l);
