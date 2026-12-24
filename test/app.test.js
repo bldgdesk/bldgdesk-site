@@ -434,14 +434,14 @@ test('sales news is written from recorded deeds, names companies only, and has i
   assert.equal(await app.refreshSalesNews(), 0, 'the same deed is not written up twice');
   const n = (await (await fetch(`${BASE}/api/news`)).json()).news.find((x) => x.kind === 'sale');
   assert.equal(n.title, '1 Test Place walk-up apartment building in Brooklyn sells for $7M'); assert.equal(n.bbl, '3000010001');
-  assert.match(n.body, /^Test Place LLC bought 1 Test Place in Brooklyn from Seller Co for \$7,000,000, according to a deed recorded/);
+  assert.match(n.body, /^Test Place LLC bought 1 Test Place in Brooklyn from Seller Co for \$7,000,000, a deed recorded June 9, 2015 shows\./);
   const page = await fetch(`${BASE}/news/${n.id}`); assert.equal(page.status, 200); assert.match(await page.text(), /<h1>1 Test Place walk-up apartment building in Brooklyn sells for \$7M<\/h1>/);
   assert.equal((await fetch(`${BASE}/news/99999`)).status, 404); assert.equal((await fetch(`${BASE}/data`)).status, 200);
   assert.match(await (await fetch(`${BASE}/sitemap.xml`)).text(), new RegExp(`/news/${n.id}<`));
   const a = app.saleArticle({ address: '950 LEGGETT AVENUE', borough: 'Bronx', price: 2500000, recorded: '2026-12-18', buyers: ['SMITH, JOHN'], sellers: ['LEGGETT HOLDINGS LLC'], type: 'industrial building', units: 1, sqft: 12000, year: 1931, prior: { price: 1736000, year: 2025 } });
   assert.equal(a.title, '950 Leggett Avenue industrial building in the Bronx sells for $2.5M, up 44% since 2025');
   assert.match(a.body, /^John Smith bought 950 Leggett Avenue in the Bronx from Leggett Holdings LLC/, 'a person on the deed is named, first name first');
-  assert.match(a.body, /as an industrial building with 1 unit, 12,000 square feet, built in 1931/);
+  assert.match(a.body, /is an industrial building with 1 unit, 12,000 square feet, built in 1931/);
   assert.equal((await other.post('/api/admin/news/refresh')).status, 403);
 });
 
@@ -508,7 +508,7 @@ test('plans filed with the Department of Buildings become news; houses and garag
   const items = (await (await fetch(`${BASE}/api/news`)).json()).news.filter((x) => x.kind === 'filing');
   const tower = items.find((x) => x.ref === 'M01-I1'), demo = items.find((x) => x.ref === 'B03-I1');
   assert.equal(tower.title, 'Plans filed for 30-story, 99-unit building at 142 West 30th Street in Manhattan');
-  assert.match(tower.body, /^E 53 Street LLC filed plans/); assert.match(tower.body, /not an approval/);
+  assert.match(tower.body, /^E 53 Street LLC filed plans/); assert.doesNotMatch(tower.body, /not an approval|according to/, 'no disclaimers in the story');
   assert.equal(demo.title, 'Demolition plans filed for 9 Elm Street in Brooklyn'); assert.match(demo.body, /^The owner filed plans to demolish the 4-story building/, 'an individual owner is not named');
 });
 
@@ -646,7 +646,7 @@ test('transactions and loans lists are built from recorded deeds and mortgages',
 test('financing news is written from recorded mortgages and names companies only', async () => {
   const a = app.loanArticle({ doc_id: 'D1', amount: 69500000, recorded: '2026-11-30', borough: 'Manhattan', address: '165 EAST 56 STREET', bbl: '1013110033', lots: 1, type: 'office building', units: 7, sqft: 59400, from: { names: [], people: 2 }, to: { names: ['JPMORGAN CHASE BANK NATIONAL ASSOCIATION'], people: 0 } });
   assert.equal(a.title, 'Jpmorgan Chase Bank National Association lends $69.5M on 165 East 56 Street office building in Manhattan');
-  assert.match(a.body, /to a private borrower secured by 165 East 56 Street in Manhattan/); assert.match(a.body, /only the new money is recorded/);
+  assert.match(a.body, /to a private borrower secured by 165 East 56 Street in Manhattan/); assert.doesNotMatch(a.body, /only the new money is recorded|according to/);
   q("INSERT INTO news (title, body, kind, ref, bbl) VALUES (?,?, 'loan', 'loan:D1', '1013110033')").run(a.title, a.body);
   const fin = await client().get('/api/news?kind=financing'); assert.ok(fin.data.news.length >= 1 && fin.data.news.every((n) => n.kind === 'loan')); assert.ok(fin.data.counts.loan >= 1);
   assert.ok((await client().get('/api/news?kind=sales')).data.news.every((n) => n.kind === 'sale'));
@@ -674,5 +674,5 @@ test('financing news is written from recorded mortgages and names companies only
   assert.equal(sale([ppl({ name: 'N/A N/A' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a placeholder is not a name');
   assert.equal(sale([ppl()]), 'New LLC buys A for $2M from Old Owner LLC (Jane Roe)', 'a signer for the exact company is named beside it');
   assert.equal(sale([]), 'New LLC buys A for $2M from Old Owner LLC (Jane Roe)', 'and is remembered when a later record names no one');
-  assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .* according to 3 mortgages .*: \$240,000,000, \$105,000,000 and \$55,000,000\./);
+  assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .*, 3 mortgages recorded .* show: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
