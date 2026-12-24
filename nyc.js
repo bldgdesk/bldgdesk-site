@@ -520,28 +520,11 @@ async function newsExtra(bbl, kind, docId) {
     const sides = kind === 'loan' ? [['Borrower', doc.party1_at], ['Lender', doc.party2_at]] : [['Seller', doc.party1_at], ['Buyer', doc.party2_at]];
     for (const [side, list] of sides) for (const x of (list || []).slice(0, 3)) { const co = isEntity(x.name.toUpperCase()); parties.push({ side, name: co ? x.name : personName(x.name), address: co ? x.address : '', person: !co }); } // a person's own address is left out
     // The same company on other city filings: who signed for it there.
-    for (const x of parties.filter((y) => y.side !== 'Lender' && y.side !== 'Seller' && !y.person).slice(0, 2)) {
+    for (const x of parties.filter((y) => y.side !== 'Lender' && !y.person).slice(0, 3)) {
       const nm = x.name.toUpperCase().replace(/'/g, "''");
       const hits = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,filing_date', $where: `upper(owner_s_business_name)='${nm}'`, $order: 'filing_date DESC', $limit: '3' }));
       for (const h of hits || []) add(person(h.owner_first_name, h.owner_last_name), 'Signed a building application as owner', x.name, 'Buildings Department', String(h.filing_date || '').slice(0, 10));
     }
-  }
-  // Who stands behind a company that has no filings of its own: the people on housing registrations at the very address
-  // it gave on the document. A suite must match when the document gives one; without a suite, only a small office counts.
-  const NORM = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9 ]/g, ' ').replace(/\b(LLC|INC|CORP|CO|LP|LTD|THE)\b/g, ' ').replace(/\s+/g, ' ').trim();
-  const mine = parties.filter((y) => (y.side === 'Buyer' || y.side === 'Borrower') && !y.person);
-  for (const p of people) if (kind === 'filing' || (p.for && mine.some((y) => NORM(y.name) === NORM(p.for) || (NORM(p.for).length > 5 && NORM(y.address).includes(NORM(p.for)))))) p.tie = 'party';
-  for (const y of mine.slice(0, 2)) {
-    if (people.some((p) => p.tie === 'party') || !y.address) break;
-    const seg = y.address.toUpperCase().split(',').map((t) => t.trim()).find((t) => /^\d/.test(t)) || '', zip = (y.address.match(/\b(\d{5})(?:-?\d{4})?\s*$/) || [])[1];
-    const house = (seg.match(/^(\d+(?:-\d+)?)\b/) || [])[1], rest = seg.replace(/^\S+\s+/, ''), suite = (rest.match(/\b(?:SUITE|STE|APT|UNIT|RM|ROOM|FL|FLOOR|#)\s*#?\s*([A-Z0-9-]+)/) || [])[1] || '';
-    const key = (rest.match(/\b(\d+)(?:ST|ND|RD|TH)?\b/) || [])[1] || (rest.split(' ').find((w) => w.length >= 5 && !/^(NORTH|SOUTH|STREET|AVENUE|SUITE|FLOOR)$/.test(w)) || '');
-    if (!house || !zip || !key) continue;
-    const rows = await part(() => soda(DS.hpdcontacts, { $select: 'firstname,lastname,businessapartment', $where: `businesshousenumber='${house}' AND businesszip like '${zip}%' AND upper(businessstreetname) like '%${key.replace(/'/g, '')}%' AND type in ('HeadOfficer','IndividualOwner','Officer')`, $limit: '200' }));
-    const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
-    for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
-    if (!tally.size || (!suite && tally.size > 3)) continue;
-    for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2)) { const k = `${t.name.toUpperCase()}|addr`; if (seen.has(k)) continue; seen.add(k); people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${y.side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', count: t.count, of: y.name }); }
   }
   const num = (v) => { const x = n(v); return x && x > 0 ? x : null; };
   // What the recorded history adds: the seller's own purchase, or what stood behind a new loan.
@@ -558,6 +541,39 @@ async function newsExtra(bbl, kind, docId) {
     }
   }
   if (L && num(L.residfar) && num(L.builtfar) != null && num(L.lotarea)) { const spare = Math.round((n(L.residfar) - (n(L.builtfar) || 0)) * n(L.lotarea)); if (spare >= 1000) deal.unused_sqft = spare; }
+  // Put a person beside each company on the document wherever the records allow it. In order of confidence:
+  // a filing made in that company's own name; a filing on this lot made while that side owned it; a filing by the
+  // company it gave as its contact (c/o); and the people on housing registrations filed from the very address it gave.
+  const NORM = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9 ]/g, ' ').replace(/\b(LLC|INC|CORP|CO|LP|LTD|THE)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const cos = parties.filter((y) => !y.person), principal = (p) => /^(Signed|Head officer|Officer)/.test(p.role), docDate = deal.date || '';
+  const yearsApart = (a2, b2) => Math.abs(new Date(a2) - new Date(b2)) / 31557600000;
+  for (const p of people) {
+    if (kind === 'filing') { p.tie = 'party'; continue; }
+    if (!principal(p)) continue;
+    const hit = p.for && cos.find((y) => NORM(y.name) === NORM(p.for) || (NORM(p.for).length > 5 && NORM(y.address).includes(NORM(p.for))));
+    if (hit) { p.tie = 'party'; p.side = hit.side; continue; }
+    if (!p.date || !docDate || yearsApart(p.date, docDate) > 3) continue;
+    if (kind === 'sale' && p.source === 'Housing registration' && p.date < docDate && cos.some((y) => y.side === 'Seller')) { p.tie = 'lot'; p.side = 'Seller'; }
+    if (kind === 'loan' && !deal.with_sale && cos.some((y) => y.side === 'Borrower')) { p.tie = 'lot'; p.side = 'Borrower'; }
+  }
+  for (const side of kind === 'loan' ? ['Borrower', 'Lender'] : kind === 'sale' ? ['Buyer', 'Seller'] : []) {
+    const y = cos.find((c) => c.side === side); if (!y || !y.address || people.some((p) => p.side === side)) continue;
+    const via = (y.address.match(/C\/O[:.]?\s*([^,]{4,60})/i) || [])[1];
+    if (via) {
+      const hits = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,owner_s_business_name,filing_date', $where: `upper(owner_s_business_name) like '${NORM(via).replace(/'/g, '')}%'`, $order: 'filing_date DESC', $limit: '3' }));
+      for (const h of hits || []) { const nm = person(h.owner_first_name, h.owner_last_name), k = `${nm.toUpperCase()}|co|${side}`; if (!nm || seen.has(k)) continue; seen.add(k); people.unshift({ name: nm, role: 'Signed a building application as owner', for: tidy(h.owner_s_business_name), source: 'Buildings Department', date: String(h.filing_date || '').slice(0, 10), tie: 'co', side }); }
+      if (people.some((p) => p.side === side)) continue;
+    }
+    const seg = y.address.toUpperCase().split(',').map((t) => t.trim()).find((t) => /^\d/.test(t)) || '', zip = (y.address.match(/\b(\d{5})(?:-?\d{4})?\s*$/) || [])[1];
+    const house = (seg.match(/^(\d+(?:-\d+)?)\b/) || [])[1], rest = seg.replace(/^\S+\s+/, ''), suite = (rest.match(/\b(?:SUITE|STE\.?|APT\.?|UNIT|RM|ROOM|FL|FLOOR|#)\s*#?\s*([A-Z0-9-]+)/) || [])[1] || '';
+    const key = (rest.match(/\b(\d+)(?:ST|ND|RD|TH)?\b/) || [])[1] || (rest.split(' ').find((w) => w.length >= 5 && !/^(NORTH|SOUTH|STREET|AVENUE|SUITE|FLOOR)$/.test(w)) || '');
+    if (!house || !zip || !key) continue;
+    const rows = await part(() => soda(DS.hpdcontacts, { $select: 'firstname,lastname,businessapartment', $where: `businesshousenumber='${house}' AND businesszip like '${zip}%' AND upper(businessstreetname) like '%${key.replace(/'/g, '')}%' AND type in ('HeadOfficer','IndividualOwner','Officer')`, $limit: '200' }));
+    const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
+    for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
+    if (!tally.size || (!suite && tally.size > 3)) continue;
+    for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2)) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
+  }
   return {
     deal,
     lat: L ? num(L.latitude) : null, lng: L && n(L.longitude) ? n(L.longitude) : null,
