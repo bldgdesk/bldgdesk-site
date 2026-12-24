@@ -1450,7 +1450,7 @@ document.addEventListener('click', (e) => { if (!e.target.closest) return; if (e
 // The News pages offer what they are about: the week's sales and filed plans in one email.
 const setNews = async (on) => { const u = S.me; S.me = (await api('PATCH', '/api/me', { name: u.name, company: u.company, phone: u.phone, all_cash: u.all_cash, buyer_profile: u.buyer_profile, news_emails: on })).user; };
 function newsLine(source) {
-  const pitch = "<span><b>The week's New York sales, financing and filed plans, in one email.</b> Every Tuesday, with any new off-market deals first. Free.</span>";
+  const pitch = "<span><b>The week's New York sales, financing and filed plans, in one email.</b> Every Tuesday. Free.</span>";
   if (S.me) return S.me.news_emails ? '' : `<div class="cta-slim news">${pitch}<button type="button" class="btn sm" data-newson>Get the weekly email</button></div>`;
   return store.get('newsSub') ? '' : `<div class="cta-slim news">${pitch}${captureForm(source, 'Get the weekly email', true)}</div>`;
 }
