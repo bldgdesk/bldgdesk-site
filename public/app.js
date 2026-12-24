@@ -148,7 +148,7 @@ async function home() {
   const site = esc(S.cfg.siteName), figs = st && st.deals >= 10 && st.sales >= 100 ? [[st.deals.toLocaleString('en-US'), 'off-market deals live now'], st.asking && [short(st.asking), 'total asking price of live deals'], [st.sales.toLocaleString('en-US'), 'NYC building sales reported in News'], st.filings >= 100 && [st.filings.toLocaleString('en-US'), 'new building plans reported in News']].filter(Boolean) : [];
   main.innerHTML = `
   <section class="hero">
-    <div><h1>Off-market buildings, on one desk.</h1></div>
+    <div><h1>Off-market deals, straight to you.</h1></div>
     <div><p>Buildings for sale that are never advertised, offered by owners and their brokers. Free to browse. The address opens when you sign.</p>
       <div class="row"><a class="btn" href="/deals">${total > 1 ? `Browse ${total} deals` : 'Browse deals'}</a><a class="btn ghost" href="/alerts">Get deal alerts</a></div>
       <p class="owner">Own a building? <a href="/list">Sell it quietly.</a> No public listing and no address shown. Buyers sign before they see it.</p></div>
@@ -1171,19 +1171,16 @@ async function newsItem(id) {
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
 }
 async function dataPage() {
-  const st = await api('GET', '/api/stats').catch(() => null), n = (v) => Number(v).toLocaleString('en-US');
-  const tile = (href, title, text, fig) => `<a class="tile" href="${href}"><b>${title}</b>${fig ? `<em>${fig}</em>` : ''}<span>${text}</span></a>`;
+  const tile = (href, title, text) => `<a class="tile" href="${href}"><b>${title}</b><span>${text}</span></a>`;
   main.innerHTML = `<h1>Data</h1><p class="lede">Market intelligence on every lot in New York City, read live from city and state records.</p>
-  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.', 'Every lot, five boroughs')}
-  ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.', 'Past 12 months')}
+  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.')}
+  ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.')}
   ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
   ${tile('/lender-match', 'Find a lender', 'Lenders ranked by the loans they have recorded on property like yours, with the loans that prove it.')}
   ${tile('/distressed', 'Distressed buildings', 'Buildings on the most recent city tax lien sale list, by borough.')}
-  ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}
-  ${tile('/news', 'Recorded sales and filed plans', 'Building sales and new-building, demolition and conversion plans, written up each day.', st && (st.sales || st.filings) ? `${n(st.sales)} sales and ${n(st.filings)} filings so far` : '')}</div>
+  ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}</div>
   <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
-  <section class="about"><h2>About the data</h2><p>Nothing here is estimated. Ownership, deeds and mortgages come from the Department of Finance's ACRIS system, sales from its rolling sales file, lot and building facts from City Planning's PLUTO, violations and permits from Buildings and from Housing Preservation and Development, and company filings from the New York Department of State. Records are read when you ask for them, so a page is as current as the city's own files.</p></section>
-  ${S.me ? '' : alertsBand('data', true)}`;
+  <p class="muted small">Sources: NYC Department of Finance (ACRIS, rolling sales, lien sale lists), City Planning (PLUTO), Buildings, Housing Preservation and Development, and the New York Department of State. Recorded sales and filed plans are written up each day in <a href="/news">News</a>.</p>`;
 }
 async function buildingPage(bbl) {
   let b; try { b = (await api('GET', `/api/buildings/${bbl}`)).building; } catch { main.innerHTML = '<div class="empty"><h1>Building page not found</h1><p class="muted">We publish a page for a building once a recorded sale or a filed plan has been written up.</p><a class="btn" href="/news">See the news</a></div>'; return; }
