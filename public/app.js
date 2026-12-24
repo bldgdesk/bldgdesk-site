@@ -1211,10 +1211,15 @@ async function newsItem(id) {
     // The names go into the story itself, right under the opening paragraph.
     const side = sale ? 'Buyer' : 'Borrower', who = x.parties.filter((p) => p.side === side), fixAddr = (t) => titleCase(t).replace(/, ([A-Za-z]{2}), (\d{5})\d*/, (m, st, z) => `, ${st.toUpperCase()} ${z}`).replace(/\bC\/o:?/g, 'c/o');
     // In the story text, a person is named only when the filing ties them to the buyer or borrower itself, or to the company it gave as its address. A filed plan names the people on that filing.
-    const signers = x.people.filter((p) => p.tie === 'party' && /^(Signed|Head officer|Officer)/.test(p.role)).slice(0, 3), near = x.people.filter((p) => p.tie === 'address').slice(0, 2), lead = [], co = (t) => titleCase(t).replace(/\bLlc\b/g, 'LLC');
-    for (const p of who.filter((y) => y.address).slice(0, 2)) lead.push(`${co(p.name)}, the ${side.toLowerCase()}, gave its address as ${fixAddr(p.address)}.`);
-    if (signers.length) lead.push(`City filings ${n.kind === 'filing' ? 'for the project' : `tied to the ${side.toLowerCase()}`} name ${signers.map((p) => `${titleCase(p.name)}${p.for ? `, ${/^Signed/.test(p.role) ? 'who signed as owner for' : `${p.role.toLowerCase()} of`} ${co(p.for)}` : ''}${my(p.date) ? ` (${my(p.date)})` : ''}`).join('; ')}.`);
-    if (near.length) lead.push(`${near.map((p) => titleCase(p.name)).join(' and ')} ${near.length > 1 ? 'are' : 'is'} named as head officer on ${near.reduce((t, p) => t + (p.count || 1), 0) > 1 ? 'housing registrations' : 'a housing registration'} filed from that same address.`);
+    // Under the opening paragraph: for each side of the deal, the address it gave and the people the records put beside it.
+    const lead = [], co = (t) => titleCase(t).replace(/\bLlc\b/g, 'LLC').replace(/\bLp\b/g, 'LP'), sides = n.kind === 'filing' ? [''] : sale ? ['Buyer', 'Seller'] : ['Borrower', 'Lender'];
+    const say = (p) => `${titleCase(p.name)}${p.tie === 'address' ? `, head officer on ${p.count > 1 ? `${p.count} housing registrations` : 'a housing registration'} filed from that address`
+      : p.for ? `, ${/^Signed/.test(p.role) ? 'who signed city filings as owner for' : `${p.role.toLowerCase()} of`} ${co(p.for)}` : `, ${p.role.toLowerCase()}`}${p.tie !== 'address' && my(p.date) ? ` (${my(p.date)})` : ''}`;
+    for (const sd of sides) {
+      const y = x.parties.find((p) => p.side === sd && !p.person), ppl = x.people.filter((p) => p.tie && (n.kind === 'filing' ? /^(Signed|Head officer|Officer)/.test(p.role) : p.side === sd)).slice(0, 2);
+      if (y && y.address && (sd === 'Buyer' || sd === 'Borrower' || ppl.length)) lead.push(`${co(y.name)}, the ${sd.toLowerCase()}, gave its address as ${fixAddr(y.address)}.`);
+      if (ppl.length) lead.push(`${n.kind === 'filing' ? 'The filing names' : `On the ${sd.toLowerCase()}'s side, city records name`} ${ppl.map(say).join('; ')}.`);
+    }
     if (lead.length && $('#nxlead')) $('#nxlead').innerHTML = `<p>${esc(lead.join(' '))}</p>`;
     $('#nx').innerHTML = `${numbersHtml}${facts.length ? `<h2>${x.multi ? 'The first lot' : 'The building'}</h2><table class="list nxfacts"><tbody>${facts.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${esc(String(v))}</td></tr>`).join('')}</tbody></table>` : ''}
       ${x.parties.length ? `<h2>On the recorded document</h2><div class="scroll"><table class="list"><thead><tr><th>Party</th><th>Company</th><th>Address given on the document</th></tr></thead><tbody>${x.parties.map((p) => `<tr><td class="nowrap">${esc(p.side)}</td><td><b>${esc(titleCase(p.name))}</b></td><td class="small">${esc(titleCase(p.address).replace(/, ([A-Za-z]{2}), (\d{5})/, (m, st, z) => `, ${st.toUpperCase()} ${z}`)) || '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}
