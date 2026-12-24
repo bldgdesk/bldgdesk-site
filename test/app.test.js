@@ -618,7 +618,7 @@ test('the weekly news email goes to people who asked for it, and one link stops 
   assert.equal(q("SELECT news_emails FROM users WHERE email='jo@example.com'").get().news_emails, 0, 'nobody is signed up without asking');
   const m = await member('wkm@example.com', 'Wee Kly'); await m.patch('/api/me', { name: 'Wee Kly', news_emails: true });
   assert.equal((await m.get('/api/me')).data.user.news_emails, true);
-  const w = app.weeklyNews(); assert.match(w.text, /SALES\n/); assert.match(w.text, /1 Week Street in Queens/); assert.ok(!/Quiet Lane|Hidden Row/.test(w.text), 'no addresses of deals');
+  const w = app.weeklyNews(); assert.match(w.text, /SALES\n/); assert.match(w.text, /1 Week Street in Queens/); assert.ok(!/Quiet Lane|Hidden Row/.test(w.text), 'no addresses of deals'); assert.ok(!/NEW OFF-MARKET DEALS|\/deals\//.test(w.text), 'no single deal is named'); assert.match(w.text, /\/alerts/, 'ends with a way to sign up for deals');
   assert.equal(app.sendWeeklyNews().skipped || app.sendWeeklyNews().sent >= 0, true);
   const sent = app.sendWeeklyNews(true); assert.ok(sent.sent >= 2);
   assert.equal(app.sendWeeklyNews().sent, 0, 'not twice in a week');
