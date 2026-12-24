@@ -1532,6 +1532,13 @@ route('POST', '/api/listings/(\\d+)/analyst', async (ctx, id) => {
 });
 
 const needNyc = (ctx) => { if (!CFG.nycData) bad('Property records are not turned on.', 404); return needUser(ctx); };
+// Suggestions under the address box. Open to everyone, like the box itself; the report still asks for an account.
+route('GET', '/api/nyc/suggest', async (ctx) => {
+  const text = str(ctx.url.searchParams.get('q'), 80).replace(/\s+/g, ' ').trim();
+  if (!CFG.nycData || text.length < 3) return { results: [] };
+  rateLimit(`nycsg:${ctx.ip}`, 400, 3600000);
+  try { return { results: await cached(`suggest:${text.toLowerCase()}`, () => nyc.suggest(text)) }; } catch { return { results: [] }; }
+});
 route('GET', '/api/nyc/search', async (ctx) => {
   const u = needNyc(ctx), text = str(ctx.url.searchParams.get('q'), 120);
   if (text.length < 4) bad('Enter a street address in New York City.');
@@ -1584,7 +1591,7 @@ async function refreshTapes() {
   tapesBusy = false;
 }
 const tape = (t) => { try { const row = q('SELECT json FROM nyc_cache WHERE key=?').get(`tape:${t}`); return row ? JSON.parse(row.json) : null; } catch { return null; } };
-function tapesDue() { const d = tape('DEED'), m = tape('MTGE'); return !d || !m || d.v !== 2 || m.v !== 2 || Date.now() - Math.min(Date.parse(d.built_at), Date.parse(m.built_at)) > 20 * 3600000; }
+function tapesDue() { const d = tape('DEED'), m = tape('MTGE'); return !d || !m || d.v !== 3 || m.v !== 3 || Date.now() - Math.min(Date.parse(d.built_at), Date.parse(m.built_at)) > 20 * 3600000; }
 route('GET', '/api/nyc/tape/(deeds|loans)', (ctx, which) => {
   const u = needNyc(ctx), r = tape(which === 'loans' ? 'MTGE' : 'DEED');
   if (!r) { refreshTapes(); return { building: true }; }
@@ -1858,13 +1865,13 @@ const extraBusy = new Map();
 async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
-  if (old && old.v === 2 && old.at > Date.now() - 30 * 86400000) return old;
+  if (old && old.v === 3 && old.at > Date.now() - 30 * 86400000) return old;
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? String(n.ref).replace(/^loan:/, '') : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 2, at: Date.now(), ...x };
+      const val = { v: 3, at: Date.now(), ...x };
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
   })();
@@ -1911,7 +1918,7 @@ route('POST', '/api/admin/news/(\\d+)/decide', async (ctx, id) => {
 const millions = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : `$${Math.round(v / 1e3)}K`);
 const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv)\b/g, (m) => m.toUpperCase());
 function saleArticle(x) {
-  const who = (names, word) => { const cos = names.filter(nyc.isEntity); return cos.length ? titleCase(cos.slice(0, 2).join(' and ')) : `a private ${word}`; };
+  const who = (names, word) => { const cos = names.filter(nyc.isEntity), use = cos.length ? cos : names.map(nyc.personName); return use.length ? titleCase(use.slice(0, 2).join(' and ')) : `a private ${word}`; };
   const addr = titleCase(x.address), buyer = who(x.buyers, 'buyer'), seller = who(x.sellers, 'seller'), boro = x.borough === 'Bronx' ? 'the Bronx' : x.borough, an = /^[aeiou]/i.test(x.type) ? 'an' : 'a';
   const change = x.prior && x.prior.price && x.prior.year ? (x.price - x.prior.price) / x.prior.price : null;
   const moved = change === null || Math.abs(change) < 0.03 || change > 9 || change < -0.9 ? '' : change >= 1 ? `, ${(x.price / x.prior.price).toFixed(1)}x its ${x.prior.year} price` : `, ${change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}% since ${x.prior.year}`;
@@ -1930,7 +1937,7 @@ function saleArticle(x) {
 const sentence = (t) => { const s = t === t.toUpperCase() ? t.toLowerCase() : t; return s.replace(/(^|[.!?]\s+)([a-z])/g, (m, a, b) => a + b.toUpperCase()).replace(/[\s.]+$/, '') + (t.length >= 220 ? '…' : '.'); };
 function filingArticle(x) {
   const addr = titleCase(x.address).replace(/\b(\d+) (Street|Avenue|Road|Drive|Place)\b/g, (m, d, w) => `${d}${['th', 'st', 'nd', 'rd'][(d % 100 > 10 && d % 100 < 14) || d % 10 > 3 ? 0 : d % 10]} ${w}`);
-  const boro = /bronx/i.test(x.borough) ? 'the Bronx' : titleCase(x.borough), owner = x.owner ? titleCase(x.owner) : 'The owner';
+  const boro = /bronx/i.test(x.borough) ? 'the Bronx' : titleCase(x.borough), owner = x.owner ? `${titleCase(x.owner)}${x.owner_signer ? ` (${titleCase(x.owner_signer)} signed as owner)` : ''}` : 'The owner';
   const when = new Date(`${x.filed}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   const size = [x.stories ? `${x.stories}-story` : '', x.units ? `${x.units}-unit` : ''].filter(Boolean).join(', ');
   const facts = [x.area ? `${x.area.toLocaleString('en-US')} square feet of construction floor area` : '', x.cost >= 100000 ? `an estimated cost of $${Math.round(x.cost).toLocaleString('en-US')}` : ''].filter(Boolean);
@@ -2231,7 +2238,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":2,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":3,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {

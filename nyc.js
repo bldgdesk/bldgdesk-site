@@ -46,6 +46,12 @@ async function search(text) {
   }).filter((x) => validBbl(x.bbl));
 }
 
+// Address suggestions while someone types: the city's own address matcher, tuned for partial input.
+async function suggest(text) {
+  const d = await get(`${GEO}/autocomplete?${new URLSearchParams({ text, size: '7' })}`);
+  return (d.features || []).map((f) => { const p = f.properties || {}, pad = (p.addendum && p.addendum.pad) || {}, bin = String(pad.bin || '');
+    return { label: String(p.name || p.label || '').slice(0, 120), borough: String(p.borough || '').slice(0, 40), bbl: String(pad.bbl || ''), bin: validBin(bin) ? bin : '' }; }).filter((x) => validBbl(x.bbl)).slice(0, 6);
+}
 async function acris(bbl) {
   const legals = await soda(DS.legals, { ...splitBbl(bbl), $limit: '400' });
   const ids = [...new Set(legals.map((l) => l.document_id).filter(Boolean))].slice(0, 150);
@@ -146,6 +152,7 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
 // Left out: partial interests, deeds covering several lots or a condo unit, and deeds where the same name is on both sides.
 const CLASS_NAMES = { A: 'one-family house', B: 'two-family house', C: 'walk-up apartment building', D: 'elevator apartment building', E: 'warehouse', F: 'industrial building', G: 'garage', H: 'hotel', I: 'health facility', K: 'retail building', L: 'loft building', M: 'house of worship', O: 'office building', S: 'mixed-use building', V: 'development site', W: 'school building' };
 const classLabel = (c) => CLASS_NAMES[String(c || '').charAt(0).toUpperCase()] || 'property';
+const personName = (v) => { const t = tidy(v), m = t.match(/^([^,]+),\s*(.+)$/); return m ? tidy(`${m[2]} ${m[1]}`) : t; };
 const isEntity = (name) => !/\b(FAMILY|REVOCABLE|IRREVOCABLE|LIVING|TESTAMENTARY|ESTATE OF|AS TRUSTEE|TRUSTEE)\b/i.test(String(name || '')) && (isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || '')));
 // The city refreshes its deed file about once a month, so the window is wide and deeds already written up are passed in as `skip`.
 async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Set() } = {}) {
@@ -204,13 +211,14 @@ async function recentDocs(type, { min = 2000000, max_docs = 500, days = 150 } = 
     const lots = [...new Set(ls.map((l) => `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`))], l = ls[0], bbl = validBbl(lots[0]) ? lots[0] : '';
     const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))].filter((x) => !SKIP.test(x));
     const a = names('1'), b = names('2'); if (!a.length || !b.length || (kind === 'DEED' && b.some((x) => a.includes(x)))) continue;
-    const shown = (list) => { const cos = list.filter(isEntity); return { names: cos.slice(0, 3), people: list.length - cos.length }; };
+    // Everyone on the document is named as recorded: companies first, then people (the register writes them surname first).
+    const shown = (list) => { const cos = list.filter(isEntity), ppl = list.filter((x) => !isEntity(x)).map(personName); return { names: [...cos, ...ppl].slice(0, 3), people: ppl.length }; };
     rows.push({ doc_id: d.document_id, amount: n(d.document_amt), recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), borough: BORO[l.borough] || '', address: streetAddr(l), bbl, lots: lots.length, from: shown(a), to: shown(b) });
   }
   const pluto = await plutoLots(rows.map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
   for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.type = r.lots > 1 ? 'portfolio' : classLabel(lot.bldgclass); r.units = r.lots > 1 ? null : n(lot.unitstotal); r.sqft = r.lots > 1 ? null : n(lot.bldgarea); }
   const kept = rows.filter((r) => r.address && !/^[ABR]/i.test(r.cls)).map(({ cls, ...r }) => r);
-  return { v: 2, built_at: new Date().toISOString(), type: kind, min, from: kept.length ? kept[kept.length - 1].recorded : since, rows: kept };
+  return { v: 3, built_at: new Date().toISOString(), type: kind, min, from: kept.length ? kept[kept.length - 1].recorded : since, rows: kept };
 }
 
 // Plans newly filed with the Department of Buildings: new buildings, full demolitions and conversions that change a building's use or size.
@@ -227,9 +235,9 @@ async function recentFilings({ days = 12, limit = 15, skip = new Set() } = {}) {
     if (kind === 'new' && units < 4 && area < 10000) continue;
     if (kind === 'demolition' && was < 3 && (n(r.existing_stories) || 0) < 3) continue;
     if (kind === 'conversion' && Math.abs(units - was) < 4 && cost < 5000000) continue;
-    const co = tidy(r.owner_s_business_name), named = co.length > 3 && !/^(not applicable|n\/?a|none)$/i.test(co) && isEntity(co.toUpperCase()); // a company is named as filed; a person is not
+    const co = tidy(r.owner_s_business_name), named = co.length > 3 && !/^(not applicable|n\/?a|none)$/i.test(co) && isEntity(co.toUpperCase()); const pers = tidy(`${r.owner_first_name || ''} ${r.owner_last_name || ''}`); // a company is named as filed; a person is not
     const bblKey = validBbl(r.bbl) ? `${kind}:${r.bbl}` : ''; if (kind === 'demolition' && bblKey) { if (skip.has(bblKey)) continue; skip.add(bblKey); } // one demolition story per lot
-    out.push({ id, kind, borough: tidy(r.borough), address: tidy(`${r.house_no} ${r.street_name}`), bbl: validBbl(r.bbl) ? String(r.bbl) : '', filed: dobDate(r.filing_date), units, was, area: Math.round(area), cost, stories: n(r.proposed_no_of_stories), was_stories: n(r.existing_stories), owner: named ? co : '', description: tidy(r.job_description).slice(0, 220) });
+    out.push({ id, kind, borough: tidy(r.borough), address: tidy(`${r.house_no} ${r.street_name}`), bbl: validBbl(r.bbl) ? String(r.bbl) : '', filed: dobDate(r.filing_date), units, was, area: Math.round(area), cost, stories: n(r.proposed_no_of_stories), was_stories: n(r.existing_stories), owner: named ? co : (pers.length > 3 && !/^(n\/?a|none)/i.test(pers) ? pers : ''), owner_signer: named && pers.length > 3 ? pers : '', description: tidy(r.job_description).slice(0, 220) });
     if (out.length >= limit) break;
   }
   return out;
@@ -510,9 +518,9 @@ async function newsExtra(bbl, kind, docId) {
   const parties = [], doc = docId && docs ? docs.find((d) => d.id === docId) : null;
   if (doc) {
     const sides = kind === 'loan' ? [['Borrower', doc.party1_at], ['Lender', doc.party2_at]] : [['Seller', doc.party1_at], ['Buyer', doc.party2_at]];
-    for (const [side, list] of sides) for (const x of (list || []).slice(0, 3)) if (isEntity(x.name.toUpperCase())) parties.push({ side, name: x.name, address: x.address });
+    for (const [side, list] of sides) for (const x of (list || []).slice(0, 3)) { const co = isEntity(x.name.toUpperCase()); parties.push({ side, name: co ? x.name : personName(x.name), address: co ? x.address : '', person: !co }); } // a person's own address is left out
     // The same company on other city filings: who signed for it there.
-    for (const x of parties.filter((y) => y.side !== 'Lender' && y.side !== 'Seller').slice(0, 2)) {
+    for (const x of parties.filter((y) => y.side !== 'Lender' && y.side !== 'Seller' && !y.person).slice(0, 2)) {
       const nm = x.name.toUpperCase().replace(/'/g, "''");
       const hits = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,filing_date', $where: `upper(owner_s_business_name)='${nm}'`, $order: 'filing_date DESC', $limit: '3' }));
       for (const h of hits || []) add(person(h.owner_first_name, h.owner_last_name), 'Signed a building application as owner', x.name, 'Buildings Department', String(h.filing_date || '').slice(0, 10));
@@ -545,5 +553,5 @@ async function feedState() {
   const [m, f] = await Promise.all([soda(DS.master, { $select: 'max(good_through_date) as through, max(recorded_datetime) as newest' }), soda(DS.filings, { $select: 'max(filing_date) as newest' })]);
   return { register_through: String((m[0] || {}).through || (m[0] || {}).newest || '').slice(0, 10), filings_newest: String((f[0] || {}).newest || '').slice(0, 19) };
 }
-module.exports = { feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { suggest, personName, feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
