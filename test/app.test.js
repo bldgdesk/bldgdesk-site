@@ -7,7 +7,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'om-test-'));
 const MOCK_PORT = 39000 + Math.floor(Math.random() * 900);
 Object.assign(process.env, { DATA_DIR: DIR, PORT: '0', NODE_ENV: 'test', TRUST_PROXY: '1', REQUIRE_VERIFIED_EMAIL: '0', BASE_URL: 'http://localhost', STRIPE_WEBHOOK_SECRET: 'whsec_test',
-  EARLY_ACCESS_HOURS: '24', FREE_BUY_BOXES: '3', NYC_FREE_REPORTS: '1', NYC_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYS_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYC_RETRY_MS: '5', NYC_GEO_BASE: `http://localhost:${MOCK_PORT}/geo`, RESEND_API_KEY: '', STRIPE_SECRET_KEY: '',
+  EARLY_ACCESS_HOURS: '24', FREE_BUY_BOXES: '3', NYC_FREE_REPORTS: '1', GEOCODE_BASE: `http://localhost:${MOCK_PORT}/census`, AERIAL_NY_BASE: `http://localhost:${MOCK_PORT}/aerial`, AERIAL_US_BASE: `http://localhost:${MOCK_PORT}/aerial`, NYC_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYS_SODA_BASE: `http://localhost:${MOCK_PORT}`, NYC_RETRY_MS: '5', NYC_GEO_BASE: `http://localhost:${MOCK_PORT}/geo`, RESEND_API_KEY: '', STRIPE_SECRET_KEY: '',
   WHATSAPP_NUMBER: '+1 (212) 555-0100', WHATSAPP_PHONE_ID: 'PH1', WHATSAPP_TOKEN: 'wa-token', WHATSAPP_APP_SECRET: 'wa-secret', WHATSAPP_VERIFY_TOKEN: 'wa-verify', WHATSAPP_DEAL_TEMPLATE: 'new_deal', WHATSAPP_API_BASE: `http://localhost:${MOCK_PORT}` });
 const app = require('../server');
 const q = (s) => app.db.prepare(s);
@@ -49,6 +49,8 @@ before(async () => {
         j({});
       }); return;
     }
+    if (u.pathname === '/census/locations/onelineaddress') return j({ result: { addressMatches: [{ coordinates: { x: -73.98765, y: 40.69321 } }] } });
+    if (u.pathname === '/aerial/export') { SRC.aerial = (SRC.aerial || []).concat(u.searchParams.get('bbox')); res.writeHead(200, { 'Content-Type': 'image/jpeg' }); return res.end(Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(6000, 1)])); }
     if (u.pathname === '/geo/search') return j({ features: [{ properties: { label: '1 TEST PLACE, Brooklyn, NY, USA', borough: 'Brooklyn', postalcode: '11201', addendum: { pad: { bbl: '3000010001', bin: '3000001' } } } }] });
     const ds = u.pathname.split('/').pop().replace('.json', '');
     if (ds === 'w9ak-ipjd') return j([
@@ -744,4 +746,18 @@ test('payoffs, loan transfers and condo declarations become stories; a block can
   for (let i = 0; i < 200; i++) q("INSERT INTO wa_messages (phone, direction, body) VALUES ('1', 'out', '[template] x')").run();
   assert.equal(app.waCapOk('template'), false, 'nothing is sent past the ceiling'); assert.equal(q("SELECT json FROM nyc_cache WHERE key LIKE 'wacap:%'").get().json, '100');
   q("DELETE FROM wa_messages WHERE body='[template] x'").run();
+});
+
+test('a deal with no photos shows aerial views: the area for everyone, the property only in the deal room', async () => {
+  q("UPDATE listings SET status='live', public_at=NULL, deleted_at=NULL WHERE id=?").run(dealId);
+  q("DELETE FROM files WHERE listing_id=? AND kind='photo'").run(dealId);
+  const anon = client(), pub = (await anon.get(`/api/listings/${dealId}`)).data.listing;
+  assert.deepEqual(pub.aerials.map((x) => x.url), [`/files/aerial/${dealId}/area.jpg`]);
+  assert.equal((await anon.get(`/files/aerial/${dealId}/site.jpg`)).status, 403, 'the close view needs a signed agreement');
+  assert.equal((await fetch(`${BASE}/files/aerial/${dealId}/area.jpg`)).status, 200);
+  const [w, s0, e, n] = SRC.aerial[SRC.aerial.length - 1].split(',').map(Number), cx = (w + e) / 2, cy = (s0 + n) / 2;
+  assert.ok(Math.abs(cx - -73.99) < 1e-6 && Math.abs(cy - 40.69) < 1e-6, 'the public view is centred on a grid point, not on the property');
+  assert.ok(e - w > 0.02, 'and covers a wide area');
+  const own = (await admin.get(`/api/listings/${dealId}`)).data.listing;
+  assert.equal(own.aerials.length, 2); assert.equal((await admin.get(`/files/aerial/${dealId}/site.jpg`)).status, 200);
 });
