@@ -441,18 +441,33 @@ function broadcastDeals() {
 // The weekly email: the week's recorded sales and filed plans, with any new deals first. Sent on Tuesdays to people who asked for it.
 // The weekly email as a designed page: the logo, one column, the week's headlines by section, and a sign-up block for deals.
 // Email programs ignore style sheets, so every style sits on its own element. {{STOP}} is replaced with each reader's own link.
-function weeklyHtml(day, sections, intro, title = 'Plans filed this week') {
-  const ink = '#14211b', brand = '#0f3d2e', muted = '#55635b', rule = '#cfd8d2', font = "font-family:Helvetica,Arial,sans-serif;";
-  const item = (r, last) => `<tr><td style="padding:14px 0;${last ? '' : `border-bottom:1px solid ${rule};`}"><a href="${CFG.baseUrl}/news/${r.id}" style="${font}font-size:16px;line-height:1.35;font-weight:bold;color:${ink};text-decoration:none">${h(r.title)}</a></td></tr>`;
-  const section = ([title, rows]) => (rows.length ? `<tr><td style="padding:30px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;font-weight:bold;color:${brand}">${h(title)}</td><td align="right" style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;color:${muted}">${rows.length}</td></tr>${rows.map((r, i) => `<tr><td colspan="2"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${item(r, i === rows.length - 1)}</table></td></tr>`).join('')}</table></td></tr>` : '');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><title>${h(CFG.siteName)} weekly</title></head>
+function weeklyHtml(day, sections, intro, title = 'Plans filed this week', { featured = null, boards = [] } = {}) {
+  const ink = '#14211b', brand = '#0f3d2e', muted = '#55635b', rule = '#cfd8d2', tint = '#e6efe9', font = "font-family:Helvetica,Arial,sans-serif;";
+  const card = (r) => r.card || newsCard(r);
+  // The headline with whoever acted set in green, the way a deal sheet leads with the name.
+  const headline = (t) => { const m = String(t).match(/^(.+?) (buys|sells|lends|files) (.+)$/); return m ? `<span style="color:${brand}">${h(m[1])}</span> ${h(m[2])} ${h(m[3])}` : h(t); };
+  const pill = (t) => (t ? `<span style="display:inline-block;background:${tint};color:${brand};${font}font-size:11px;font-weight:bold;padding:3px 7px;margin-left:8px;vertical-align:middle">${h(t)}</span>` : '');
+  const item = (r, last) => { const c = card(r); return `<tr><td style="padding:16px 0;${last ? '' : `border-bottom:1px solid ${rule};`}">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="${font}font-size:22px;line-height:1.1;font-weight:bold;color:${ink}">${h(c.amount || '')}${pill(c.tag)}</td><td align="right" style="${font}font-size:12px;color:${muted}">${h(c.place)}</td></tr></table>
+<div style="padding:7px 0 0"><a href="${CFG.baseUrl}/news/${r.id}" style="${font}font-size:15px;line-height:1.4;font-weight:bold;color:${ink};text-decoration:none">${headline(r.title)}</a></div></td></tr>`; };
+  const button = (label, href) => `<a href="${href}" style="display:inline-block;border:1px solid ${brand};color:${brand};${font}font-size:14px;font-weight:bold;text-decoration:none;padding:10px 18px">${h(label)}</a>`;
+  const section = ([name, rows, more]) => (rows.length ? `<tr><td style="padding:34px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="border-top:2px solid ${ink};padding:12px 0 0;${font}font-size:22px;font-weight:bold;color:${ink}">${h(name)}</td><td align="right" style="border-top:2px solid ${ink};padding:12px 0 0;${font}font-size:13px;color:${muted}">${rows.length}</td></tr>${rows.map((r, i) => `<tr><td colspan="2"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${item(r, i === rows.length - 1)}</table></td></tr>`).join('')}${more ? `<tr><td colspan="2" style="padding:6px 0 0">${button(more[0], more[1])}</td></tr>` : ''}</table></td></tr>` : '');
+  const lead = featured ? (() => { const c = card(featured); return `<tr><td style="padding:26px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${tint}"><tr><td style="padding:24px 24px 26px">
+<div style="${font}font-size:12px;font-weight:bold;color:${brand}">Largest deal</div>
+<div style="padding:8px 0 0;${font}font-size:40px;line-height:1;font-weight:bold;color:${ink}">${h(c.amount)}</div>
+<div style="padding:8px 0 0;${font}font-size:13px;color:${muted}">${h([c.tag, c.place].filter(Boolean).join(' | '))}</div>
+<div style="padding:12px 0 18px;${font}font-size:17px;line-height:1.35;font-weight:bold;color:${ink}">${headline(featured.title)}</div>
+<a href="${CFG.baseUrl}/news/${featured.id}" style="display:inline-block;background:${brand};color:#ffffff;${font}font-size:14px;font-weight:bold;text-decoration:none;padding:11px 18px">View the full deal</a></td></tr></table></td></tr>`; })() : '';
+  const board = ([name, rows]) => (rows.length ? `<td valign="top" width="50%" style="padding:0 10px 0 0"><div style="${font}font-size:13px;font-weight:bold;color:${brand};padding:0 0 6px">${h(name)}</div>${rows.map((r, i) => `<div style="${font}font-size:14px;line-height:1.35;color:${ink};padding:7px 0;border-top:1px solid ${rule}"><b>${i + 1}.</b> ${h(titleCase(r.name))}<br><span style="font-size:12px;color:${muted}">${r.count} ${r.count === 1 ? 'deal' : 'deals'}, ${millions(r.volume)}</span></div>`).join('')}</td>` : '');
+  const boardsHtml = boards.some(([, rows]) => rows.length) ? `<tr><td style="padding:34px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td colspan="2" style="border-top:2px solid ${ink};padding:12px 0 12px;${font}font-size:22px;font-weight:bold;color:${ink}">Most active, past 12 months</td></tr><tr>${boards.map(board).join('')}</tr><tr><td colspan="2" style="padding:14px 0 0">${button('See the full rankings', `${CFG.baseUrl}/data`)}</td></tr></table></td></tr>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><title>${h(CFG.siteName)} news</title></head>
 <body style="margin:0;padding:0;background:#ffffff"><div style="display:none;max-height:0;overflow:hidden;opacity:0">${h(intro)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff"><tr><td align="center" style="padding:0 20px">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px">
-<tr><td style="padding:22px 0 14px;border-bottom:1px solid ${ink}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td><a href="${CFG.baseUrl}"><img src="${CFG.baseUrl}/logo-email.png" width="196" height="48" alt="${h(CFG.siteName)}" style="display:block;border:0"></a></td><td align="right" style="${font}font-size:13px;color:${muted}">${h(day)}</td></tr></table></td></tr>
+<tr><td style="padding:22px 0 14px;border-bottom:1px solid ${ink}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td><a href="${CFG.baseUrl}"><img src="${CFG.baseUrl}/logo-email.png" width="196" height="48" alt="${h(CFG.siteName)}" style="display:block;border:0"></a></td><td align="right"><a href="${CFG.baseUrl}/list" style="display:inline-block;background:${brand};color:#ffffff;${font}font-size:13px;font-weight:bold;text-decoration:none;padding:9px 14px">List a deal</a></td></tr></table></td></tr>
 <tr><td style="padding:30px 0 0;${font}font-size:30px;line-height:1.1;font-weight:bold;color:${ink}">${h(title)}</td></tr>
-${sections.map(section).join('')}
-<tr><td style="padding:22px 0 0;${font}font-size:14px"><a href="${CFG.baseUrl}/news" style="color:${ink};font-weight:bold">All news</a></td></tr>
+<tr><td style="padding:8px 0 0;${font}font-size:14px;color:${muted}">${h(day)}</td></tr>
+${lead}${sections.map(section).join('')}${boardsHtml}
 <tr><td style="padding:34px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${brand}"><tr><td style="padding:26px 26px 28px">
 <div style="${font}font-size:22px;line-height:1.2;font-weight:bold;color:#ffffff">Off-market deals, straight to you.</div>
 <div style="padding:8px 0 18px;${font}font-size:15px;line-height:1.5;color:#dfe8e3">We also send buildings for sale that are never advertised, by email or WhatsApp, the day each one is listed. Free.</div>
@@ -466,23 +481,28 @@ const newsFoot = () => [`All news: ${CFG.baseUrl}/news`, `OFF-MARKET DEALS\n\nWe
 const newsItems = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
 const longDate = (d) => new Date(d).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
 function weeklyNews() {
-  const filings = q(`SELECT id, title FROM news WHERE kind='filing' AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT 15`).all();
+  const filings = q(`SELECT * FROM news WHERE kind='filing' AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT 15`).all();
   if (!filings.length) return null;
   const day = `Week ending ${longDate(Date.now())}`, count = `${filings.length} ${filings.length === 1 ? 'plan' : 'plans'} filed`;
   return { subject: `${CFG.siteName} weekly: ${count} in New York City`, filings: filings.length,
     text: [`${CFG.siteName} weekly: plans filed in New York City\n${day}`, `FILED PLANS\n\n${newsItems(filings)}`, ...newsFoot()].join('\n\n\n'),
-    html: weeklyHtml(day, [['Filed plans', filings]], `${count} this week.`, 'Plans filed this week') };
+    html: weeklyHtml(day, [['Filed plans', filings, ['See all filed plans', `${CFG.baseUrl}/news?kind=plans`]]], `${count} this week.`, 'Plans filed this week') };
 }
 function recordsNews(days = 4) {
-  const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now', ?) ORDER BY id DESC LIMIT ?`).all(kind, `-${Number(days)} days`, n);
-  const sales = pick('sale', 20), loansN = pick('loan', 20), reports = pick('report', 5);
+  // Largest first, the way a deal sheet reads.
+  const pick = (kind, n) => q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now', ?) ORDER BY id DESC LIMIT 200`).all(kind, `-${Number(days)} days`).map((r) => ({ ...r, card: newsCard(r) })).sort((a, b) => b.card.value - a.card.value).slice(0, n);
+  const total = (kind) => q(`SELECT COUNT(*) c FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now', ?)`).get(kind, `-${Number(days)} days`).c;
+  const sales = pick('sale', 10), loansN = pick('loan', 10), reports = pick('report', 5), nSales = total('sale'), nLoans = total('loan');
   if (!sales.length && !loansN.length) return null;
   const fs = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), through = fs ? JSON.parse(fs.json).register_through : '';
   const label = through ? `Recorded through ${longDate(`${through}T12:00:00Z`)}` : longDate(Date.now());
-  const count = [sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : '', loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''].filter(Boolean).join(' and ');
-  return { subject: `${CFG.siteName}: ${count}, newly recorded`, sales: sales.length, loans: loansN.length,
+  const count = [nSales ? `${nSales} building ${nSales === 1 ? 'sale' : 'sales'}` : '', nLoans ? `${nLoans} ${nLoans === 1 ? 'loan' : 'loans'}` : ''].filter(Boolean).join(' and ');
+  const featured = [...sales, ...loansN].sort((a, b) => b.card.value - a.card.value)[0], rest = (rows) => rows.filter((r) => r.id !== featured.id);
+  let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
+  const top = (rows) => (rk.v === 7 ? (rows || []).slice(0, 5) : []);
+  return { subject: `${featured.card.amount} ${featured.kind === 'sale' ? 'sale' : 'loan'} tops ${count} in New York City`, sales: nSales, loans: nLoans,
     text: [`${CFG.siteName}: new sales and financing in New York City\n${label}`, sales.length ? `SALES\n\n${newsItems(sales)}` : '', loansN.length ? `FINANCING\n\n${newsItems(loansN)}` : '', reports.length ? `MONTHLY REPORTS\n\n${newsItems(reports)}` : '', ...newsFoot()].filter(Boolean).join('\n\n\n'),
-    html: weeklyHtml(label, [['Sales', sales], ['Financing', loansN], ['Monthly reports', reports]], `${count}, newly recorded.`, 'New sales and financing') };
+    html: weeklyHtml(label, [['Sales', rest(sales), ['See all sales', `${CFG.baseUrl}/news?kind=sales`]], ['Loans', rest(loansN), ['See all loans', `${CFG.baseUrl}/news?kind=financing`]], ['Monthly reports', reports]], `${count}, newly recorded.`, 'New sales and financing', { featured, boards: [['Buyers', top(rk.buyers)], ['Lenders', top(rk.lenders)]] }) };
 }
 const sendNewsTo = (readers, w) => { for (const u of readers) { const stop = `${unsubLink(u)}&t=news`;
   sendEmail(u.email, w.subject, `${w.text}\n\n--\nYou get this because you asked for ${CFG.siteName} news by email.\nStop it: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
@@ -1897,10 +1917,20 @@ route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx)
 const NEWS_LIVE = "COALESCE(status,'live')='live'";
 route('GET', '/api/news', (ctx) => {
   const kind = { sales: 'sale', financing: 'loan', plans: 'filing' }[str(ctx.url.searchParams.get('kind'), 12)];
-  return { news: (kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all()).map((n) => { const { extra, ...rest } = n; return rest; }),
+  return { news: (kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all()).map((n) => { const { extra, ...rest } = n; return { ...rest, card: newsCard(n) }; }),
     counts: Object.fromEntries(q(`SELECT kind, COUNT(*) c FROM news WHERE ${NEWS_LIVE} GROUP BY kind`).all().map((r) => [r.kind, r.c])) };
 });
-const newsRow = (n) => { const { extra, ...rest } = n; return rest; };
+// What a list or an email shows beside a headline: the dollar figure, the kind of property and where it is.
+const TAGS = [[/walk-up|elevator|apartment/i, 'Multifamily'], [/office/i, 'Office'], [/retail/i, 'Retail'], [/mixed-use/i, 'Mixed-use'], [/hotel/i, 'Hotel'], [/warehouse|industrial|garage/i, 'Industrial'], [/loft/i, 'Loft'], [/development site/i, 'Dev site'], [/health|school|worship/i, 'Institutional']];
+function newsCard(n) {
+  let x = null; try { x = n.extra ? JSON.parse(n.extra) : null; } catch { x = null; }
+  const amt = (String(n.title).match(/\$[\d.,]+[KMB]\b/) || [''])[0], cls = (x && x.facts && x.facts.class) || '';
+  const tag = n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
+  const boro = (String(n.title).match(/\b(Manhattan|Brooklyn|Queens|the Bronx|Staten Island)\b/) || [''])[0].replace(/^the /, '');
+  const value = amt ? Number(amt.replace(/[$,KMB]/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[amt.slice(-1)] || 1) : 0;
+  return { amount: amt, value, tag, place: [(x && x.site && x.site.neighborhood) || '', boro].filter(Boolean).join(', ') };
+}
+const newsRow = (n) => { const { extra, ...rest } = n; return { ...rest, card: newsCard(n) }; };
 route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: newsRow(q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404)) }));
 // The photo position, building facts and names for one story, read from city records once and kept with the story.
 const extraBusy = new Map();
@@ -1939,9 +1969,9 @@ function namedHeadline(n, x) {
   let t = String(n.title).replace(/ \(The\)(?= )/g, ''), m, out = '';
   // A headline that already carries names is taken back to its plain form first, so every story is named the same way.
   if (n.kind === 'sale' && (m = t.match(/^.+? buys (.+) for (\$[\d.,]+[KMB]?)(?: from .+?)?((?:, (?:up|down|[\d.]+x) .*)?)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
-  else if (n.kind === 'sale' && !/ sells for /.test(t) && (m = t.match(/^.+? sells (.+) for (\$[\d.,]+[KMB]?)(.*)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
+  else if (n.kind === 'sale' && !/ sells? for /.test(t) && (m = t.match(/^.+? sells (.+) for (\$[\d.,]+[KMB]?)(.*)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
   else if (n.kind === 'loan' && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) to .+ on (.+)$/))) t = `${m[1]} lends ${m[2]} on ${m[3]}`;
-  if (n.kind === 'sale' && (m = t.match(/^(.+) sells for (\$[\d.,]+[KMB]?)(.*)$/))) {
+  if (n.kind === 'sale' && (m = t.match(/^(.+) sells? for (\$[\d.,]+[KMB]?)(.*)$/))) {
     const b = of('Buyer'), sl = of('Seller');
     const tries = b ? [`${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}${m[3]}`, `${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}`, `${b} buys ${m[1]} for ${m[2]}`] : sl ? [`${sl} sells ${m[1]} for ${m[2]}${m[3]}`, `${sl} sells ${m[1]} for ${m[2]}`] : [];
     out = tries.find((h) => h.length <= 150) || tries.find((h) => h.length <= 190) || '';
@@ -2023,6 +2053,17 @@ route('POST', '/api/admin/news/(\\d+)/decide', async (ctx, id) => {
 // Sales news is written from deeds recorded with the city. Companies are named as recorded; private individuals are not named.
 const millions = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : `$${Math.round(v / 1e3)}K`);
 const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv)\b/g, (m) => m.toUpperCase());
+// Stories say what the record shows in as few words as it takes. The same rewrite is applied once to stories written before it.
+function plainBody(body) {
+  return String(body || '')
+    .replace(/, according to (a deed|a mortgage|\d+ mortgages) recorded with the New York City Department of Finance on ([A-Z][a-z]+ \d{1,2}, \d{4})/g, (m, what, when) => `, ${what} recorded ${when} ${/^\d/.test(what) ? 'show' : 'shows'}`)
+    .replace(/, according to an application filed with the New York City Department of Buildings on ([A-Z][a-z]+ \d{1,2}, \d{4})/g, ', an application filed with the Buildings Department on $1 shows')
+    .replace(/City records describe the property as (an?) /g, (m, an) => `The property is ${an} `)
+    .replace(/\n*Figures are taken from city records as filed\. A recorded price can reflect a transfer that was not an open-market sale\./g, '')
+    .replace(/\n*A filing is an application, not an approval\. Figures are taken from the application as filed and can change before a permit is issued\./g, '')
+    .replace(/\n*The figure is the mortgage amount as recorded\. When an existing loan is refinanced and consolidated, only the new money is recorded as a mortgage, so the full loan can be larger\./g, '')
+    .trim();
+}
 function saleArticle(x) {
   const who = (names, word) => { const cos = names.filter(nyc.isEntity), use = cos.length ? cos : names.map(nyc.personName); return use.length ? titleCase(use.slice(0, 2).join(' and ')) : `a private ${word}`; };
   const addr = titleCase(x.address), buyer = who(x.buyers, 'buyer'), seller = who(x.sellers, 'seller'), boro = x.borough === 'Bronx' ? 'the Bronx' : x.borough, an = /^[aeiou]/i.test(x.type) ? 'an' : 'a';
@@ -2030,13 +2071,14 @@ function saleArticle(x) {
   const moved = change === null || Math.abs(change) < 0.03 || change > 9 || change < -0.9 ? '' : change >= 1 ? `, ${(x.price / x.prior.price).toFixed(1)}x its ${x.prior.year} price` : `, ${change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}% since ${x.prior.year}`;
   const facts = [x.units ? `${x.units} ${x.units === 1 ? 'unit' : 'units'}` : '', x.sqft ? `${x.sqft.toLocaleString('en-US')} square feet` : '', x.year ? `built in ${x.year}` : ''].filter(Boolean);
   const when = new Date(`${x.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-  const at = x.type === 'property' ? '' : ` ${x.type}`;
+  const multi = x.lots > 1, more = multi ? ` and ${x.lots - 1} other ${x.lots === 2 ? 'lot' : 'lots'}` : '';
+  const at = multi || x.type === 'property' ? '' : ` ${x.type}`;
   return {
-    title: line(`${addr}${at} in ${boro} sells for ${millions(x.price)}${moved}`, 160),
-    body: [`${buyer.charAt(0).toUpperCase()}${buyer.slice(1)} bought ${addr} in ${boro} from ${seller} for $${x.price.toLocaleString('en-US')}, according to a deed recorded with the New York City Department of Finance on ${when}.`,
-      x.type !== 'property' || facts.length ? `City records describe the property as ${an} ${x.type}${facts.length ? ` with ${facts.join(', ')}` : ''}.` : '',
-      x.prior && x.prior.price && x.prior.year ? `It last changed hands in ${x.prior.year} for $${x.prior.price.toLocaleString('en-US')}.` : '',
-      'Figures are taken from city records as filed. A recorded price can reflect a transfer that was not an open-market sale.'].filter(Boolean).join('\n\n'),
+    title: line(`${addr}${more}${at} in ${boro} ${multi ? 'sell' : 'sells'} for ${millions(x.price)}${multi ? '' : moved}`, 160),
+    body: plainBody([`${buyer.charAt(0).toUpperCase()}${buyer.slice(1)} bought ${addr}${more} in ${boro} from ${seller} for $${x.price.toLocaleString('en-US')}, according to a deed recorded with the New York City Department of Finance on ${when}.`,
+      multi ? `The deed covers ${x.lots} tax lots sold together.` : x.type !== 'property' || facts.length ? `City records describe the property as ${an} ${x.type}${facts.length ? ` with ${facts.join(', ')}` : ''}.` : '',
+      !multi && x.prior && x.prior.price && x.prior.year ? `It last changed hands in ${x.prior.year} for $${x.prior.price.toLocaleString('en-US')}.` : '',
+      'Figures are taken from city records as filed. A recorded price can reflect a transfer that was not an open-market sale.'].filter(Boolean).join('\n\n')),
   };
 }
 // Filing news is written from job applications filed with the Department of Buildings. Companies are named as filed; individuals are not.
@@ -2051,10 +2093,10 @@ function filingArticle(x) {
   const lead = x.kind === 'demolition' ? `${owner} filed plans to demolish the ${x.was_stories ? `${x.was_stories}-story ` : ''}building at ${addr} in ${boro}${x.was ? `, which has ${x.was} dwelling ${x.was === 1 ? 'unit' : 'units'}` : ''}`
     : x.kind === 'new' ? `${owner} filed plans for a new ${size ? `${size} ` : ''}building at ${addr} in ${boro}`
     : `${owner} filed plans to alter ${addr} in ${boro}${x.units !== x.was ? `, taking it from ${x.was} dwelling ${x.was === 1 ? 'unit' : 'units'} to ${x.units}` : ''}`;
-  return { title: line(title, 160), body: [`${lead}, according to an application filed with the New York City Department of Buildings on ${when}.`,
+  return { title: line(title, 160), body: plainBody([`${lead}, according to an application filed with the New York City Department of Buildings on ${when}.`,
     facts.length && x.kind !== 'demolition' ? `The filing lists ${facts.join(' and ')}.` : '',
     x.description ? `The application describes the work as: "${sentence(x.description)}"` : '',
-    'A filing is an application, not an approval. Figures are taken from the application as filed and can change before a permit is issued.'].filter(Boolean).join('\n\n') };
+    'A filing is an application, not an approval. Figures are taken from the application as filed and can change before a permit is issued.'].filter(Boolean).join('\n\n')) };
 }
 // Financing news is written from mortgages recorded against whole buildings. Lenders and company borrowers are named as recorded; individuals are not.
 function loanArticle(x, parts = []) {
@@ -2065,11 +2107,11 @@ function loanArticle(x, parts = []) {
   const facts = x.lots > 1 ? [] : [x.units ? `${x.units} ${x.units === 1 ? 'unit' : 'units'}` : '', x.sqft ? `${x.sqft.toLocaleString('en-US')} square feet` : ''].filter(Boolean);
   const when = new Date(`${x.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   return { title: line(`${lender} lends ${millions(total)} on ${addr}${kind} in ${boro}`, 160),
-    body: [several ? `${lender} made loans totaling $${total.toLocaleString('en-US')} to ${borrower} secured by ${addr} in ${boro}${more}, according to ${parts.length} mortgages recorded with the New York City Department of Finance on ${when}: ${parts.map((p, i2) => `${i2 && i2 === parts.length - 1 ? 'and ' : ''}$${p.amount.toLocaleString('en-US')}`).join(parts.length > 2 ? ', ' : ' ').replace(', and ', ' and ')}.`
+    body: plainBody([several ? `${lender} made loans totaling $${total.toLocaleString('en-US')} to ${borrower} secured by ${addr} in ${boro}${more}, according to ${parts.length} mortgages recorded with the New York City Department of Finance on ${when}: ${parts.map((p, i2) => `${i2 && i2 === parts.length - 1 ? 'and ' : ''}$${p.amount.toLocaleString('en-US')}`).join(parts.length > 2 ? ', ' : ' ').replace(', and ', ' and ')}.`
       : `${lender} made a $${x.amount.toLocaleString('en-US')} loan to ${borrower} secured by ${addr} in ${boro}${more}, according to a mortgage recorded with the New York City Department of Finance on ${when}.`,
       several ? 'Mortgages recorded together by one lender on one property are usually parts of a single financing, such as separate notes.' : '',
       kind && facts.length ? `City records describe the property as ${an} ${x.type} with ${facts.join(' and ')}.` : '',
-      'The figure is the mortgage amount as recorded. When an existing loan is refinanced and consolidated, only the new money is recorded as a mortgage, so the full loan can be larger.'].filter(Boolean).join('\n\n') };
+      'The figure is the mortgage amount as recorded. When an existing loan is refinanced and consolidated, only the new money is recorded as a mortgage, so the full loan can be larger.'].filter(Boolean).join('\n\n')) };
 }
 let loansNewsBusy = false;
 // Mortgages recorded the same day by the same lender to the same borrower on the same property are one financing: one story.
@@ -2118,7 +2160,7 @@ let newsBusy = false;
 async function refreshSalesNews() {
   if (newsBusy || !CFG.nycData || !CFG.autoNews) return 0; newsBusy = true; let added = 0;
   try {
-    const done = new Set(); for (const r of q("SELECT ref, bbl FROM news WHERE kind='sale'").all()) { done.add(r.ref); done.add(r.bbl); }
+    const done = new Set(q("SELECT ref FROM news WHERE kind='sale'").all().map((r) => r.ref)); // by document, so a building that sells again gets a new story
     const sales = await nyc.recentSales({ min: CFG.newsMinPrice, skip: done });
     for (const x of sales.reverse()) {
       if (q("SELECT 1 FROM news WHERE ref=? OR (kind='sale' AND bbl=? AND created_at > datetime('now','-60 days'))").get(x.doc_id, x.bbl)) continue;
@@ -2389,6 +2431,7 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
+    try { for (const r of q("SELECT id, body FROM news WHERE kind IN ('sale','loan','filing')").all()) { const b = plainBody(r.body); if (b !== r.body) q('UPDATE news SET body=? WHERE id=?').run(b, r.id); } } catch (e) { console.error('[news wording]', e.message); }
     setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":16,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));

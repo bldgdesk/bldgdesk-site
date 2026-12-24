@@ -171,27 +171,35 @@ const personName = (v) => {
 };
 const isEntity = (name) => !/\b(FAMILY|REVOCABLE|IRREVOCABLE|LIVING|TESTAMENTARY|ESTATE OF|AS TRUSTEE|TRUSTEE)\b/i.test(String(name || '')) && (isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || '')));
 // The city refreshes its deed file about once a month, so the window is wide and deeds already written up are passed in as `skip`.
-async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Set() } = {}) {
+async function recentSales({ min = 2000000, days = 50, limit = 30, skip = new Set() } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-  const docs = (await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='DEED' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: '600' }))
-    .filter((d) => { const p = n(d.percent_trans); return !skip.has(d.document_id) && (!d.doc_type || d.doc_type === 'DEED') && (n(d.document_amt) || 0) >= min && (p === null || p === 0 || p >= 100); }).slice(0, 120);
-  const ids = docs.map((d) => d.document_id), legals = [], parties = [];
-  for (let i = 0; i < ids.length; i += 40) {
-    legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
-    parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids.slice(i, i + 40)), $limit: '1000' }));
-  }
   const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
   const picked = [];
-  for (const d of docs) {
-    const ls = legals.filter((l) => l.document_id === d.document_id), lots = new Set(ls.map((l) => `${l.borough}-${l.block}-${l.lot}`));
-    if (lots.size !== 1 || ls.some((l) => tidy(l.unit))) continue;
-    const l = ls[0], bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`;
-    if (!validBbl(bbl) || skip.has(bbl) || picked.some((p) => p.bbl === bbl)) continue;
-    const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))];
-    const sellers = names('1'), buyers = names('2');
-    if (!buyers.length || !sellers.length || buyers.some((b) => sellers.includes(b))) continue;
-    picked.push({ doc_id: d.document_id, bbl, borough: BORO[l.borough] || '', address: streetAddr(l), price: n(d.document_amt), date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), buyers, sellers });
-    if (picked.length >= limit) break;
+  // The register is read a page at a time, newest first, until enough new sales are found or the window is exhausted, so a large
+  // monthly release is worked through to its end instead of stopping at its newest few hundred deeds.
+  for (let offset = 0; offset < 4200 && picked.length < limit; offset += 600) {
+    const page = await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type='DEED' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC, document_id', $limit: '600', $offset: String(offset) });
+    const docs = page.filter((d) => { const p = n(d.percent_trans); return !skip.has(d.document_id) && (!d.doc_type || d.doc_type === 'DEED') && (n(d.document_amt) || 0) >= min && (p === null || p === 0 || p >= 100); });
+    for (let i = 0; i < docs.length && picked.length < limit; i += 40) {
+      const part = docs.slice(i, i + 40), ids = part.map((d) => d.document_id);
+      const [legals, parties] = await Promise.all([
+        soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids), $limit: '2000' }),
+        soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids), $limit: '2000' }),
+      ]);
+      for (const d of part) {
+        const ls = legals.filter((l) => l.document_id === d.document_id), lots = new Set(ls.map((l) => `${l.borough}-${l.block}-${l.lot}`));
+        // Whole buildings only: one lot, or several lots sold together as a portfolio. Condo and co-op units are left out.
+        if (!lots.size || lots.size > 60 || ls.some((l) => tidy(l.unit))) continue;
+        const l = ls.find((y) => streetAddr(y)) || ls[0], bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`;
+        if (!validBbl(bbl) || picked.some((p) => p.bbl === bbl)) continue;
+        const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))];
+        const sellers = names('1'), buyers = names('2');
+        if (!buyers.length || !sellers.length || buyers.some((b) => sellers.includes(b))) continue;
+        picked.push({ doc_id: d.document_id, bbl, lots: lots.size, borough: BORO[l.borough] || '', address: streetAddr(l), price: n(d.document_amt), date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), buyers, sellers });
+        if (picked.length >= limit) break;
+      }
+    }
+    if (page.length < 600) break;
   }
   if (!picked.length) return [];
   const pluto = await plutoLots(picked.map((p) => p.bbl), 'bbl,address,bldgclass,unitstotal,bldgarea,yearbuilt').catch(() => new Map());
@@ -200,12 +208,13 @@ async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Se
     if (!p.address && lot.address) p.address = tidy(lot.address);
     p.house = /^[AB]/i.test(lot.bldgclass || '');
     Object.assign(p, { type: classLabel(lot.bldgclass), units: n(lot.unitstotal), sqft: n(lot.bldgarea), year: n(lot.yearbuilt) });
+    if (p.lots > 1) continue; // a portfolio has no single earlier price
     try {
       const prior = (await acris(p.bbl)).find((x) => x.type === 'DEED' && x.id !== p.doc_id && (x.amount || 0) >= 100000 && (x.pct === null || x.pct === 0 || x.pct >= 100) && (x.recorded || x.date) < p.recorded);
       if (prior) p.prior = { price: prior.amount, year: Number(String(prior.date || prior.recorded).slice(0, 4)) || null };
     } catch { /* the article simply leaves the earlier sale out */ }
   }
-  return picked.filter((p) => p.address && !p.house); // one- and two-family houses are not news
+  return picked.filter((p) => p.address && (!p.house || p.lots > 1)); // one- and two-family houses are not news
 }
 
 // The latest deeds or mortgages recorded against whole buildings, newest first, for the transactions and loans lists.
