@@ -83,7 +83,7 @@ function nav() {
       ? '<a class="btn sm push" href="/list">List a deal</a>' + dash + '<button class="linkbtn" id="logout">Sign out</button>'
       : `<a class="push" href="/list"${cur('/list') ? ' aria-current="page"' : ''}>List a deal</a>` + a('/login', 'Sign in') + '<a class="btn sm" href="/signup">Create account</a>');
   const lo = $('#logout'); if (lo) lo.onclick = async () => { await api('POST', '/api/auth/logout'); S.me = null; S.unread = 0; go('/'); };
-  const ct = $('#contact'); if (ct) ct.innerHTML = S.cfg.contactEmail ? '<a href="/contact">Contact</a>' : '';
+  const ct = $('#contact'); if (ct) { ct.innerHTML = (S.cfg.contactEmail ? '<a href="/contact">Contact</a>' : '') + (S.me ? '<a href="/" id="logout2" class="phone-only">Sign out</a>' : '<a href="/signup" class="phone-only">Create account</a>'); const l2 = $('#logout2'); if (l2) l2.onclick = (e) => { e.preventDefault(); e.stopPropagation(); $('#logout').click(); }; }
 }
 
 // ------------------------------------------------------------ the tape
@@ -927,7 +927,8 @@ function pricing() {
   main.innerHTML = `<h1>Pricing</h1><p class="muted">Listing a deal is always free.</p>
   <div class="plans"><div><h2>Free</h2><p class="p">$0</p><ul><li>Browse every deal</li><li>Sign confidentiality agreements and open deal rooms: address, documents and seller's notes</li><li>Message sellers through the site and submit offers</li><li>${c.freeBoxes} buy boxes with deal alerts</li><li>Early access to deals that match your buy boxes</li><li>List your own deals</li><li>Lender directory and loan requests</li><li>No charge to browse or offer. A buyer who closes on a deal found here pays ${esc(S.cfg.siteName)} ${esc(String(c.feePct))}% of the purchase price at closing, as set out in the confidentiality agreement</li>${c.nycData ? `<li>${c.nycFreeReports} New York City property reports a day</li>` : ''}</ul>${S.me ? '' : '<a class="btn ghost" href="/signup">Create account</a>'}</div>
   <div><h2>Pro</h2><p class="p">${esc(c.proPriceLabel)}</p><ul><li>Everything in Free</li><li>The seller's direct phone and email in every deal room you open</li>${c.earlyHours ? `<li>Every new deal ${c.earlyHours} hours before it opens to all members</li>` : ''}<li>Up to 20 buy boxes</li>${c.nycData ? '<li>Unlimited New York City property reports and the air rights screen</li>' : ''}</ul>
-  ${pro ? '<p><b>You are on Pro.</b></p>' : c.billingEnabled ? '<button class="btn" id="up">Upgrade to Pro</button>' : c.contactEmail ? `<a class="btn" href="mailto:${esc(c.contactEmail)}?subject=${encodeURIComponent('Pro membership')}">Request Pro by email</a>` : '<p class="muted">Online sign-up for Pro opens soon.</p>'}</div></div>`;
+  ${pro ? '<p><b>You are on Pro.</b></p>' : c.billingEnabled ? '<button class="btn" id="up">Upgrade to Pro</button>' : '<button class="btn" id="reqpro">Request Pro</button><p class="muted small">Card payment opens soon. Until then we set you up by email.</p>'}</div></div>`;
+  const rq = $('#reqpro'); if (rq) rq.onclick = async () => { if (needLogin()) return; try { await api('POST', '/api/billing/request'); rq.outerHTML = '<p class="note info">Request sent. We will email you to set up Pro.</p>'; } catch (e) { toast(e.message, true); } };
   const up = $('#up'); if (up) up.onclick = async () => { if (needLogin()) return; try { location.href = (await api('POST', '/api/billing/checkout')).url; } catch (e) { toast(e.message, true); } };
 }
 const DRAFT = () => (S.me && S.me.role === 'admin' ? '<p class="note">Admin note, not shown to members: this text is a starting draft. Have your attorney review and replace it before launch.</p>' : '');

@@ -213,3 +213,6 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
   .doclist td:nth-child(2){grid-column:1} .doclist td:nth-child(3),.doclist td:nth-child(4){grid-column:1/-1;font-size:.875rem}
   .doclist td[data-label]:nth-child(3)::before,.doclist td[data-label]:nth-child(4)::before{content:attr(data-label) ": ";color:var(--muted)}
 }
+.phone-only{display:none!important}
+#contact{display:contents}
+@media screen and (max-width:860px){ .phone-only{display:block!important} #nav #logout,#nav a[href="/signup"]{display:none} #nav{gap:0 16px} }
