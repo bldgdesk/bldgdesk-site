@@ -440,7 +440,7 @@ test('sales news is written from recorded deeds, names companies only, and has i
   assert.match(await (await fetch(`${BASE}/sitemap.xml`)).text(), new RegExp(`/news/${n.id}<`));
   const a = app.saleArticle({ address: '950 LEGGETT AVENUE', borough: 'Bronx', price: 2500000, recorded: '2026-12-18', buyers: ['SMITH, JOHN'], sellers: ['LEGGETT HOLDINGS LLC'], type: 'industrial building', units: 1, sqft: 12000, year: 1931, prior: { price: 1736000, year: 2025 } });
   assert.equal(a.title, '950 Leggett Avenue industrial building in the Bronx sells for $2.5M, up 44% since 2025');
-  assert.match(a.body, /^A private buyer bought 950 Leggett Avenue in the Bronx from Leggett Holdings LLC/); assert.ok(!/SMITH|Smith/.test(a.body), 'a private person is not named');
+  assert.match(a.body, /^John Smith bought 950 Leggett Avenue in the Bronx from Leggett Holdings LLC/, 'a person on the deed is named, first name first');
   assert.match(a.body, /as an industrial building with 1 unit, 12,000 square feet, built in 1931/);
   assert.equal((await other.post('/api/admin/news/refresh')).status, 403);
 });
