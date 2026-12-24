@@ -239,7 +239,7 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 /* News list as a ledger: the figure, the kind of property, the place, then the headline. */
 .ledger article{padding:18px 0;border-bottom:1px solid var(--rule)} .ledger article:first-child{border-top:2px solid var(--ink)}
 .lg-top{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap} .lg-amt{font-size:1.5rem;line-height:1.1} .lg-place{margin-left:auto;text-align:right}
-.ledger h2{font-size:1.0625rem;line-height:1.35;margin:8px 0 4px} .ledger h2 a{color:var(--ink);text-decoration:none} .ledger h2 a:hover{text-decoration:underline}
+.ledger h2{font-size:1.1875rem;line-height:1.3;margin:0 0 6px} .ledger h2 a{color:var(--ink);text-decoration:none} .ledger h2 a:hover{text-decoration:underline}
 .ledger p{margin:0} .actor{color:var(--brand)}
 /* The four figures a reader wants first, under a story's headline. */
 .factbox{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:18px 0 6px;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);max-width:640px}
