@@ -38,8 +38,10 @@ async function sendChecked(payload) {
 const sendText = (to, body) => send({ to, type: 'text', text: { preview_url: true, body: String(body).slice(0, 4000) } });
 // Template text may not hold line breaks, tabs or long runs of spaces.
 const flat = (s) => String(s).replace(/\s+/g, ' ').trim().slice(0, 900);
+// Meta files a template under the exact language it was approved in ("en" and "en_US" are different), so a refused send is tried once in the other.
+const tpl = (to, params, code) => send({ to, type: 'template', template: { name: TEMPLATE, language: { code }, components: [{ type: 'body', parameters: params.map((t) => ({ type: 'text', text: flat(t) })) }] } });
 const sendTemplate = (to, params) => !TEMPLATE ? Promise.resolve(false)
-  : send({ to, type: 'template', template: { name: TEMPLATE, language: { code: LANG }, components: [{ type: 'body', parameters: params.map((t) => ({ type: 'text', text: flat(t) })) }] } });
+  : tpl(to, params, LANG).then((ok) => ok || (/^en/.test(LANG) ? tpl(to, params, LANG === 'en' ? 'en_US' : 'en') : false));
 
 const TOOLS = [
   { name: 'list_deals', description: 'List the live deals this member can see, newest first. Public facts only.', input_schema: { type: 'object', properties: { state: { type: 'string', description: 'Two-letter state code to filter by, optional' }, asset_type: { type: 'string', description: 'Asset type to filter by, optional' } } } },

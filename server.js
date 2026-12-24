@@ -813,7 +813,7 @@ const WA_CAP = Number(env('WA_MONTHLY_CAP', '20')), WA_RATE = { template: Number
 function waSpend() {
   const c = (w) => q(`SELECT COUNT(*) c FROM wa_messages WHERE direction='out' AND body ${w} AND created_at >= date('now','start of month')`).get().c;
   const templates = c("LIKE '[template]%'"), replies = c("NOT LIKE '[template]%'");
-  return { templates, replies, spent: Math.round((templates * WA_RATE.template + replies * WA_RATE.reply) * 100) / 100, cap: WA_CAP };
+  return { template_set: wa.hasTemplate(), templates, replies, spent: Math.round((templates * WA_RATE.template + replies * WA_RATE.reply) * 100) / 100, cap: WA_CAP };
 }
 const waCapOk = (kind) => { const ok = waSpend().spent + WA_RATE[kind] <= WA_CAP; if (!ok) console.error('[whatsapp held] monthly ceiling reached'); return ok; };
 const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
