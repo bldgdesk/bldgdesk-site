@@ -252,3 +252,9 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .cosplit{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 28px} .cosplit h2{font-size:1.0625rem}
 @media (max-width:720px){.pcards{grid-template-columns:1fr} .cosplit{grid-template-columns:1fr}}
 #nx{margin-bottom:22px}
+
+/* Line charts. */
+.chart{margin:10px 0 18px;max-width:760px} .chart svg{display:block;width:100%;height:auto}
+.ch-grid{stroke:var(--rule);stroke-width:1} .ch-label{font:11px var(--sans);fill:var(--muted)}
+.ch-line{fill:none;stroke-width:2;stroke-linejoin:round} .ch-0{stroke:#0f3d2e;background:#0f3d2e} .ch-1{stroke:#7a8f86;background:#7a8f86} .ch-2{stroke:#b26a1b;background:#b26a1b} .ch-3{stroke:#2f5f8a;background:#2f5f8a} .ch-4{stroke:#8a3f5e;background:#8a3f5e}
+.ch-key{display:inline-block;width:14px;height:3px;margin:0 6px 3px 12px;vertical-align:middle} .ch-key:first-child{margin-left:0}
