@@ -1881,7 +1881,9 @@ route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
     if (other.length >= 6 || r.doc_id === self || !r[side].names.some((nm) => names.has(String(nm).toUpperCase()))) continue;
     other.push({ what, address: r.address, borough: r.borough, more: r.lots > 1 ? r.lots - 1 : 0, amount: r.amount, date: r.recorded, bbl: r.lots === 1 ? r.bbl : '' });
   }
-  const { v, at, ...rest } = x; return { extra: { ...rest, other } };
+  const { v, at, ...rest } = x, multi = /\band \d+ other lots?\b/.test(n.body);
+  if (multi && rest.deal) { rest.deal = { ...rest.deal }; delete rest.deal.per_sf; delete rest.deal.per_unit; delete rest.deal.unused_sqft; } // one lot's size says nothing about a loan on several
+  return { extra: { ...rest, other, multi } };
 });
 // Members send leads; nothing is published until an admin reads it and decides.
 const newsFields = (b) => {
@@ -1963,7 +1965,7 @@ async function refreshLoansNews() {
     for (const x of rows.slice(0, 40).reverse()) {
       if (added >= 15 || q("SELECT 1 FROM news WHERE ref=?").get(`loan:${x.doc_id}`)) continue;
       const a = loanArticle(x);
-      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'loan', ?, ?)").run(a.title, a.body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(x.doc_id)}`, `loan:${x.doc_id}`, x.lots === 1 ? x.bbl : ''); added++;
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'loan', ?, ?)").run(a.title, a.body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(x.doc_id)}`, `loan:${x.doc_id}`, x.bbl || ''); added++;
     }
   } catch (e) { console.error('[loans news]', e.message); } finally { loansNewsBusy = false; }
   return added;
@@ -2244,6 +2246,7 @@ if (require.main === module) {
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
+    try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
