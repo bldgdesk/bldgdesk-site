@@ -1848,10 +1848,34 @@ route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx)
 const NEWS_LIVE = "COALESCE(status,'live')='live'";
 route('GET', '/api/news', (ctx) => {
   const kind = { sales: 'sale', financing: 'loan', plans: 'filing' }[str(ctx.url.searchParams.get('kind'), 12)];
-  return { news: kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(),
+  return { news: (kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all()).map((n) => { const { extra, ...rest } = n; return rest; }),
     counts: Object.fromEntries(q(`SELECT kind, COUNT(*) c FROM news WHERE ${NEWS_LIVE} GROUP BY kind`).all().map((r) => [r.kind, r.c])) };
 });
-route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404) }));
+const newsRow = (n) => { const { extra, ...rest } = n; return rest; };
+route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: newsRow(q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404)) }));
+// The photo position, building facts and names for one story, read from city records once and kept with the story.
+const extraBusy = new Map();
+async function newsExtra(n) {
+  if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
+  let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
+  if (old && old.v === 1 && old.at > Date.now() - 30 * 86400000) return old;
+  if (extraBusy.has(n.id)) return extraBusy.get(n.id);
+  const p = (async () => {
+    try {
+      const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? String(n.ref).replace(/^loan:/, '') : n.ref);
+      if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
+      const val = { v: 1, at: Date.now(), ...x };
+      q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); return val;
+    } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
+  })();
+  extraBusy.set(n.id, p); return p;
+}
+route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
+  const n = q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404);
+  if (!n.extra) rateLimit(`nx:${ctx.ip}`, 60, 3600000);
+  const x = await newsExtra(n); if (!x) return { extra: null };
+  const { v, at, ...rest } = x; return { extra: rest };
+});
 // Members send leads; nothing is published until an admin reads it and decides.
 const newsFields = (b) => {
   const title = line(b.title, 160), body = str(b.body, 8000); let url = line(b.url, 300);
@@ -2000,7 +2024,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 const SECURITY = {
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
   ...(CFG.prod ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org https://orthos.its.ny.gov; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 // Plain HTML for search engines and link previews. The browser app replaces it once it loads.
 const h = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2193,6 +2217,8 @@ if (require.main === module) {
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     checkFeeds().catch((e) => console.error(e));
     (async () => { if (rankingsDue()) await refreshRankings(); if (tapesDue()) await refreshTapes(); })().catch((e) => console.error(e));
+    // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     if (CFG.autoNews && !q("SELECT 1 FROM news WHERE kind='loan'").get()) refreshLoansNews().catch((e) => console.error(e)); // the first financing stories do not wait for the daily news run
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshLoansNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));

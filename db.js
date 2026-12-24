@@ -130,7 +130,7 @@ function open(dataDir) {
   addCol('users', 'pof_verified', 'INTEGER NOT NULL DEFAULT 0'); addCol('users', 'ref_code', "TEXT DEFAULT ''");
   addCol('users', 'referred_by', 'INTEGER'); addCol('users', 'last_digest_at', 'TEXT');
   addCol('saved_props', 'snapshot', "TEXT DEFAULT ''"); addCol('saved_props', 'checked_at', 'TEXT');
-  addCol('news', 'kind', "TEXT DEFAULT ''"); addCol('news', 'ref', "TEXT DEFAULT ''"); addCol('news', 'bbl', "TEXT DEFAULT ''"); addCol('news', 'status', "TEXT DEFAULT 'live'"); addCol('news', 'user_id', 'INTEGER');
+  addCol('news', 'kind', "TEXT DEFAULT ''"); addCol('news', 'extra', "TEXT DEFAULT ''"); addCol('news', 'ref', "TEXT DEFAULT ''"); addCol('news', 'bbl', "TEXT DEFAULT ''"); addCol('news', 'status', "TEXT DEFAULT 'live'"); addCol('news', 'user_id', 'INTEGER');
   db.exec("CREATE INDEX IF NOT EXISTS news_ref ON news(ref)");
   addCol('users', 'wa_phone', "TEXT DEFAULT ''"); addCol('users', 'wa_optin_at', 'TEXT'); addCol('users', 'wa_last_in', 'TEXT');
   addCol('users', 'wa_code', "TEXT DEFAULT ''"); addCol('users', 'wa_code_at', 'TEXT');

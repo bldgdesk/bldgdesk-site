@@ -475,5 +475,55 @@ async function selfCheck(address = '350 Fifth Avenue, Manhattan') {
   await step('air rights screen', async () => `${(await airRights({ borough: '1', limit: 5 })).length} rows`);
   return out;
 }
-module.exports = { recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+// What city records add to a news story about one lot: where it is (for the aerial photo), the building's basic facts,
+// the companies on the recorded document with the address each gave, and the people named on city filings acting for a company
+// or as the architect or engineer. A person who bought, sold or borrowed in their own name is never listed.
+async function newsExtra(bbl, kind, docId) {
+  const part = async (fn) => { try { return await fn(); } catch { return null; } };
+  const sp = splitBbl(bbl), boro = BORO[String(bbl)[0]] || '';
+  const person = (f, l) => { const t = tidy(`${f || ''} ${l || ''}`); return /^(n\/?a|none|not applicable|owner)?$/i.test(t) || t.length < 4 ? '' : t; };
+  const company = (c) => { const t = tidy(c); return t.length > 3 && !/^(n\/?a|none|not applicable|owner|individual|self)$/i.test(t) ? t : ''; };
+  const [lot, docs, now, jobs, reg] = await Promise.all([
+    part(() => soda(DS.pluto, { bbl: String(bbl), $limit: '1' })),
+    kind === 'filing' ? null : part(() => acris(bbl)),
+    part(() => soda(DS.filings, kind === 'filing' && docId ? { job_filing_number: docId, $limit: '1' } : { bbl: String(bbl), $order: 'filing_date DESC', $limit: '8' })),
+    kind === 'filing' ? null : part(() => soda(DS.jobs, { $select: 'owner_s_first_name,owner_s_last_name,owner_s_business_name,applicant_s_first_name,applicant_s_last_name,applicant_professional_title,latest_action_date', $where: `borough='${boro.toUpperCase()}' AND block='${sp.block.padStart(5, '0')}' AND lot='${sp.lot.padStart(5, '0')}'`, $order: 'job__ DESC', $limit: '12' })),
+    kind === 'filing' ? null : part(() => hpdContacts(bbl)),
+  ]);
+  const L = lot && lot[0], people = [], seen = new Set();
+  const add = (name, role, forCo, source, date) => { if (!name) return; const k = `${name.toUpperCase()}|${source}`; if (seen.has(k) || people.length >= 14) return; seen.add(k); people.push({ name, role, for: forCo || '', source, date: date || '' }); };
+  for (const f of now || []) {
+    const co = company(f.owner_s_business_name), d = String(f.filing_date || f.current_status_date || '').slice(0, 10);
+    if (co) add(person(f.owner_first_name, f.owner_last_name), 'Signed the building application as owner', co, 'Buildings Department', d);
+    const title = { RA: 'Architect', PE: 'Engineer' }[tidy(f.applicant_professional_title).toUpperCase()];
+    if (title) add(person(f.applicant_first_name, f.applicant_last_name), `${title} who filed the plans`, company(f.applicant_business_name), 'Buildings Department', d);
+  }
+  for (const j of jobs || []) {
+    const co = company(j.owner_s_business_name), d = dobDate(j.latest_action_date);
+    if (co) add(person(j.owner_s_first_name, j.owner_s_last_name), 'Signed a building application as owner', co, 'Buildings Department', d);
+  }
+  if (reg && reg.contacts) {
+    const owner = (reg.contacts.find((c) => c.role === 'Owner (company)') || {}).name || '';
+    for (const c of reg.contacts) if (owner && c.name !== owner && /^(Head officer|Officer|Managing agent|Site manager)/.test(c.role) && !isEntity(c.name.toUpperCase())) add(c.name, c.role, c.role.startsWith('Managing') || c.role.startsWith('Site') ? '' : owner, 'Housing registration', reg.registered);
+  }
+  // The companies on the recorded deed or mortgage, with the address each gave on it.
+  const parties = [], doc = docId && docs ? docs.find((d) => d.id === docId) : null;
+  if (doc) {
+    const sides = kind === 'loan' ? [['Borrower', doc.party1_at], ['Lender', doc.party2_at]] : [['Seller', doc.party1_at], ['Buyer', doc.party2_at]];
+    for (const [side, list] of sides) for (const x of (list || []).slice(0, 3)) if (isEntity(x.name.toUpperCase())) parties.push({ side, name: x.name, address: x.address });
+    // The same company on other city filings: who signed for it there.
+    for (const x of parties.filter((y) => y.side !== 'Lender' && y.side !== 'Seller').slice(0, 2)) {
+      const nm = x.name.toUpperCase().replace(/'/g, "''");
+      const hits = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,filing_date', $where: `upper(owner_s_business_name)='${nm}'`, $order: 'filing_date DESC', $limit: '3' }));
+      for (const h of hits || []) add(person(h.owner_first_name, h.owner_last_name), 'Signed a building application as owner', x.name, 'Buildings Department', String(h.filing_date || '').slice(0, 10));
+    }
+  }
+  const num = (v) => { const x = n(v); return x && x > 0 ? x : null; };
+  return {
+    lat: L ? num(L.latitude) : null, lng: L && n(L.longitude) ? n(L.longitude) : null,
+    facts: L ? { built: num(L.yearbuilt), floors: num(L.numfloors), units: num(L.unitstotal), sqft: num(L.bldgarea), lot_sqft: num(L.lotarea), zoning: tidy(L.zonedist1), class: classLabel(tidy(L.bldgclass)) || '', far_built: num(L.builtfar), far_allowed: num(L.residfar) } : null,
+    parties, people,
+  };
+}
+module.exports = { newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
