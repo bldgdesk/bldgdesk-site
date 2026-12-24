@@ -386,7 +386,7 @@ function dealExtras(l) {
   const dq = $('#deskq'); if (dq) onSubmit(dq, async (o) => { const r = await api('POST', `/api/listings/${l.id}/ask`, o); if (r.subscribed) store.set('subscribed', '1'); dq.outerHTML = `<p class="note info" role="status"><b>Sent.</b> We will answer by email, usually within one business day.${r.confirm ? ' We also sent a link to confirm your email for deal alerts.' : ''}</p>`; });
   const gp = $('#copypost'); if (gp) gp.onclick = async () => { try { await navigator.clipboard.writeText(gp.dataset.post); toast('Post copied. Paste it into your WhatsApp group.'); } catch { toast(gp.dataset.post); } };
   const wc = $('#wacopy'); if (wc) wc.onclick = async () => { try { await navigator.clipboard.writeText($('#wapost').textContent); toast('Post copied'); } catch { toast('Select the text and copy it'); } };
-  const wt = $('#watest'); if (wt) wt.onclick = async () => { const x = await api('POST', `/api/admin/listings/${l.id}/wa-test`, {}); toast(x.sent ? `Sent as ${x.how}.` : x.why); };
+  const wt = $('#watest'); if (wt) wt.onclick = async () => { const x = await api('POST', `/api/admin/listings/${l.id}/wa-test`, {}); toast(x.sent ? `Sent as ${x.how} to the number ending ${x.ending}.` : x.why); };
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
   const f = $('#askf'); if (f) onSubmit(f, async (o) => { const out = $('#askout'); out.textContent = 'Working on it. This takes a few seconds.'; try { out.textContent = (await api('POST', `/api/listings/${l.id}/analyst`, o)).answer; } catch (e) { out.textContent = ''; throw e; } });
 }
