@@ -649,4 +649,8 @@ test('financing news is written from recorded mortgages and names companies only
   assert.ok((await client().get('/api/news?kind=sales')).data.news.every((n) => n.kind === 'sale'));
   assert.equal((await client().get('/api/buildings/1013110033')).data.building.address, '165 East 56 Street');
   assert.match(app.weeklyNews().text, /FINANCING/);
+  const part = (id, amount) => ({ doc_id: id, amount, recorded: '2026-11-19', borough: 'Manhattan', address: '350 PARK AVENUE', bbl: '1012870033', lots: 1, type: 'office building', units: 2, sqft: 536992, from: { names: ['350 PARK EAT LLC'], people: 0 }, to: { names: ['350 PARK LENDER LLC'], people: 0 } });
+  const parts = [part('P1', 240000000), part('P2', 105000000), part('P3', 55000000)], one = app.loanArticle(parts[0], parts);
+  assert.equal(one.title, '350 Park Lender LLC lends $400M on 350 Park Avenue office building in Manhattan', 'pieces of one financing make one story');
+  assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .* according to 3 mortgages .*: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
