@@ -1962,7 +1962,7 @@ function prerender(pathname) {
   if (pathname === '/alerts') return { title: `Off-market deal alerts by email and WhatsApp | ${CFG.siteName}`, desc: 'New off-market buildings sent to your email and WhatsApp the day they are listed. Free.', html: '<h1>New off-market deals, sent to you</h1><p>Enter your email to get each new deal the day it is listed. Add WhatsApp in one tap.</p>' };
   if (pathname === '/' || pathname === '/deals') {
     return { title: pathname === '/' ? `${CFG.siteName}: off-market buildings for sale` : `Off-market buildings for sale | ${CFG.siteName}`, desc: 'Off-market buildings offered by owners and their brokers. Free to browse. The address opens when you sign a confidentiality agreement.',
-      html: `<h1>${pathname === '/' ? 'Off-market buildings, on one desk.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
+      html: `<h1>${pathname === '/' ? 'Off-market deals, straight to you.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
   }
   if (pathname === '/markets') {
     const rows = q(`SELECT state, COUNT(*) c FROM listings WHERE ${PUBLIC_LIVE} GROUP BY state ORDER BY state`).all();
