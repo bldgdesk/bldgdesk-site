@@ -158,7 +158,13 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
 // Left out: partial interests, deeds covering several lots or a condo unit, and deeds where the same name is on both sides.
 const CLASS_NAMES = { A: 'one-family house', B: 'two-family house', C: 'walk-up apartment building', D: 'elevator apartment building', E: 'warehouse', F: 'industrial building', G: 'garage', H: 'hotel', I: 'health facility', K: 'retail building', L: 'loft building', M: 'house of worship', O: 'office building', S: 'mixed-use building', V: 'development site', W: 'school building' };
 const classLabel = (c) => CLASS_NAMES[String(c || '').charAt(0).toUpperCase()] || 'property';
-const personName = (v) => { const t = tidy(v), m = t.match(/^([^,]+),\s*(.+)$/); return m ? tidy(`${m[2]} ${m[1]}`) : t; };
+const personName = (v) => {
+  // Deeds list a person as "LAST, FIRST", sometimes with a title or a court role mixed in ("GUTIERREZ, ESQ., AS REFEREE, RICHARD M.").
+  let t = tidy(v); const role = (t.match(/\bAS\s+(REFEREE|TRUSTEE|EXECUTOR|EXECUTRIX|ADMINISTRATOR|ADMINISTRATRIX|RECEIVER)\b/i) || [])[1];
+  t = tidy(t.replace(/,?\s*\bAS\s+(REFEREE|TRUSTEE|EXECUTOR|EXECUTRIX|ADMINISTRATOR|ADMINISTRATRIX|RECEIVER)\b/ig, '').replace(/,?\s*\bESQ(UIRE)?\b\.?/ig, '').replace(/\s*,\s*(,\s*)+/g, ', ').replace(/^[,\s]+|[,\s]+$/g, ''));
+  const m = t.match(/^([^,]+),\s*(.+)$/), n = m ? tidy(`${m[2]} ${m[1]}`) : t;
+  return role ? `${n} (${role.toLowerCase()})` : n;
+};
 const isEntity = (name) => !/\b(FAMILY|REVOCABLE|IRREVOCABLE|LIVING|TESTAMENTARY|ESTATE OF|AS TRUSTEE|TRUSTEE)\b/i.test(String(name || '')) && (isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || '')));
 // The city refreshes its deed file about once a month, so the window is wide and deeds already written up are passed in as `skip`.
 async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Set() } = {}) {

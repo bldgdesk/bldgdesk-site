@@ -1908,26 +1908,35 @@ const extraBusy = new Map();
 // address stay in the story text, where the basis can be stated.
 function namedHeadline(n, x) {
   const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) ? titleCase(v) : ''; };
-  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); return y ? (co(y) || (y.person ? titleCase(y.name) : '')) : ''; };
-  const t = String(n.title); let m, out = '';
-  if (n.kind === 'sale' && (m = t.match(/^(.+) sells for (\$[\d.,]+[KMB]?)(.*)$/))) { const b = of('Buyer'), sl = of('Seller'); out = b ? `${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}${m[3]}` : sl ? `${sl} sells ${m[1]} for ${m[2]}${m[3]}` : ''; }
-  else if (n.kind === 'loan' && !/ lends \S+ to /.test(t) && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) on (.+)$/))) { const b = of('Borrower'); out = b ? `${m[1]} lends ${m[2]} to ${b} on ${m[3]}` : ''; }
+  // The firm behind the entity when the record names one, otherwise the party exactly as the document names it.
+  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); return y ? (co(y) || titleCase(y.person ? nyc.personName(y.name) : y.name)) : ''; };
+  let t = String(n.title), m, out = '';
+  // A headline that already carries names is taken back to its plain form first, so every story is named the same way.
+  if (n.kind === 'sale' && (m = t.match(/^.+? buys (.+) for (\$[\d.,]+[KMB]?)(?: from .+?)?((?:, (?:up|down|[\d.]+x) .*)?)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
+  else if (n.kind === 'sale' && !/ sells for /.test(t) && (m = t.match(/^.+? sells (.+) for (\$[\d.,]+[KMB]?)(.*)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
+  else if (n.kind === 'loan' && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) to .+ on (.+)$/))) t = `${m[1]} lends ${m[2]} on ${m[3]}`;
+  if (n.kind === 'sale' && (m = t.match(/^(.+) sells for (\$[\d.,]+[KMB]?)(.*)$/))) {
+    const b = of('Buyer'), sl = of('Seller');
+    const tries = b ? [`${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}${m[3]}`, `${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}`, `${b} buys ${m[1]} for ${m[2]}`] : sl ? [`${sl} sells ${m[1]} for ${m[2]}${m[3]}`, `${sl} sells ${m[1]} for ${m[2]}`] : [];
+    out = tries.find((h) => h.length <= 170) || '';
+  }
+  else if (n.kind === 'loan' && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) on (.+)$/))) { const b = of('Borrower'); out = b ? `${m[1]} lends ${m[2]} to ${b} on ${m[3]}` : ''; }
   else if (n.kind === 'filing' && (m = t.match(/^(Demolition plans|Plans) filed (for|to convert) (.+)$/))) {
     const p = (x.people || []).find((y) => /^Signed/.test(y.role)), who = p ? (p.for && nyc.isEntity(p.for.toUpperCase()) ? titleCase(p.for) : titleCase(p.name)) : '';
     out = who ? `${who} files ${m[1] === 'Plans' ? 'plans' : 'demolition plans'} ${m[2]} ${m[3]}` : '';
   }
-  return out && out.length <= 170 ? out : '';
+  return out && out.length <= 190 && out !== String(n.title) ? out : '';
 }
 async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
-  if (old && old.v === 9 && old.at > Date.now() - 30 * 86400000) return old;
+  if (old && old.v === 10 && old.at > Date.now() - 30 * 86400000) return old;
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 9, at: Date.now(), ...x }, head = namedHeadline(n, x);
+      const val = { v: 10, at: Date.now(), ...x }, head = namedHeadline(n, x);
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); if (head) q('UPDATE news SET title=? WHERE id=?').run(head, n.id);
       return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
@@ -2329,7 +2338,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":9,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":10,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {
@@ -2344,7 +2353,7 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
-    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":9,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
+    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":10,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
