@@ -299,7 +299,7 @@ async function deal(id) {
       ${l.sqft && l.units ? `<div><dt>Building area</dt><dd>${l.sqft.toLocaleString()} SF</dd></div>` : ''}
       ${l.year_built ? `<div><dt>Year built</dt><dd>${l.year_built}</dd></div>` : ''}
     </dl>
-    ${l.photos.length ? `<div class="photos">${l.photos.map((p) => `<img src="${p.url}" alt="Photo of the property" loading="lazy">`).join('')}</div>` : ''}
+    ${l.photos.length ? `<div class="photos">${l.photos.map((p) => `<img src="${p.url}" alt="Photo of the property" loading="lazy">`).join('')}</div>`  : (l.aerials || []).length ? `<div class="photos aerials">${l.aerials.map((p) => `<figure><img src="${p.url}" alt="${esc(p.name)}" loading="lazy" width="1200" height="720"><figcaption class="muted small">${esc(p.name)}</figcaption></figure>`).join('')}</div>` : ''}
     <p class="pre">${esc(l.summary)}</p>
     <section class="room" id="room">
       <header><h2>Deal room</h2><span class="tag ${locked ? 'stamp' : 'live'}">${locked ? 'Confidential' : 'Open to you'}</span></header>
@@ -344,6 +344,7 @@ async function deal(id) {
     ${a.owner ? '' : `<div class="how"><h3>How the deal room works</h3><ol><li>Sign this deal's confidentiality agreement.</li><li>The address, documents and seller's notes open.</li><li>Message the ${l.deal_type === 'broker' ? 'listing broker' : 'seller'} and make an offer here.</li></ol>
       <p class="small muted">${esc(l.deal_type_label)}${l.coop ? `. Buyers' brokers: ${l.coop === 'open' ? 'welcome' : 'principals only'}` : ''}. Free to browse and to offer. A buyer who closes pays ${esc(S.cfg.siteName)} ${esc(String(S.cfg.feePct))}% of the price at closing.</p></div>`}
   </aside></div>${a.owner ? '<div id="after"></div>' : ''}`;
+  $$('.aerials img').forEach((im) => { im.onerror = () => { const f = im.closest('figure'); if (f) f.remove(); }; });
   const w = $('#watch'); if (w) w.onclick = () => act(w, async () => { if (needLogin()) return; await api(l.watching ? 'DELETE' : 'POST', `/api/listings/${id}/watch`); toast(l.watching ? 'Removed from watchlist' : 'Saved to watchlist'); render(); });
   const nf = $('#ndaform'); if (nf) onSubmit(nf, async (o) => { const r = await api('POST', `/api/listings/${id}/nda`, o); toast(r.listing && r.listing.approval === 'pending' ? 'Signed. The lister will review your request.' : 'Signed. The deal room is open.'); render(); });
   const jf = $('#joinform'); if (jf) onSubmit(jf, async (o) => {
@@ -979,7 +980,7 @@ const legal = {
     <h2>Authority</h2><p>You are the owner of the property, or you are authorised in writing by the owner to offer it, or you are the owner's licensed listing broker. You will give us evidence of that if we ask.</p>
     <h2>Accuracy</h2><p>The information and documents you post are accurate to the best of your knowledge, you have the right to share them, and you will correct them if they change.</p>
     <h2>Availability</h2><p>You will confirm when asked that the property is still available, and mark it under contract, sold or withdrawn promptly.</p>
-    <h2>Buyers</h2><p>Buyers who sign the confidentiality, non-circumvention and fee agreement receive the address, your documents and your contact details. You can see everyone who signed.</p>
+    <h2>Buyers</h2><p>Buyers who sign the confidentiality, non-circumvention and fee agreement receive the address, your documents and your contact details. You choose for each deal whether that happens as soon as a buyer signs or only after you approve the buyer. You can see everyone who signed.</p>
     <h2>${site} fee</h2><p>Listing is free and ${site} charges the lister nothing. ${site} earns a fee of ${fee}% of the gross purchase price, paid by the buyer at closing, on a sale of the property to any buyer who signed for it through the site, if the closing is within 24 months of that signature. You agree that the fee may be shown on the closing statement, and you will tell us when the property goes under contract with such a buyer, and the price and date when it closes.</p>
     <h2>Non-circumvention</h2><p>For 24 months after a buyer signs for your deal, you will not arrange or complete a sale of the property to that buyer, or to anyone acting with it, in a way intended to avoid the ${site} fee. Your own commission and your agreement with the owner are not affected by these terms.</p>
     <h2>General</h2><p>We may decline or remove a listing. New York law governs these terms.</p></div>`; },
