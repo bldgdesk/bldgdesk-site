@@ -676,3 +676,29 @@ test('financing news is written from recorded mortgages and names companies only
   assert.equal(sale([]), 'New LLC buys A for $2M from Old Owner LLC (Jane Roe)', 'and is remembered when a later record names no one');
   assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .*, 3 mortgages recorded .* show: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
+
+test('short deal link redirects to the deal page', async () => {
+  const r = await fetch(`${BASE}/d/1`, { redirect: 'manual' });
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), '/deals/1');
+});
+
+test('a lister can choose to approve each buyer after they sign', async () => {
+  const l0 = q('SELECT approve_buyers, status FROM listings WHERE id=?').get(dealId);
+  assert.equal(l0.approve_buyers, 0, 'the room opens on signing unless the lister chooses otherwise');
+  q("UPDATE listings SET approve_buyers=1, status='live', public_at=NULL, deleted_at=NULL WHERE id=?").run(dealId);
+  const ann = await member('ann.approve@example.com', 'Ann Approve'), ben = await member('ben.decline@example.com', 'Ben Decline');
+  const wr = await ann.post(`/api/listings/${dealId}/nda`, { signed_name: 'Ann Approve', agree: true }); assert.equal(wr.status, 200, JSON.stringify(wr.data)); const w = wr.data.listing;
+  assert.equal(w.approval, 'pending'); assert.equal(w.address, undefined, 'nothing opens before approval');
+  assert.equal((await ann.get(`/files/${docId}`)).status, 403);
+  await ben.post(`/api/listings/${dealId}/nda`, { signed_name: 'Ben Decline', agree: true });
+  const list = (await admin.get(`/api/listings/${dealId}/ndas`)).data;
+  assert.equal(list.requests.length, 2); assert.equal(list.requests[0].email, undefined, 'no contact details before approval');
+  assert.equal((await ann.post(`/api/listings/${dealId}/requests/${ann.id}`, { approve: true })).status, 403, 'a buyer cannot approve themselves');
+  assert.equal((await admin.post(`/api/listings/${dealId}/requests/${ann.id}`, { approve: true })).status, 200);
+  assert.equal((await admin.post(`/api/listings/${dealId}/requests/${ben.id}`, { approve: false })).status, 200);
+  assert.equal((await ann.get(`/api/listings/${dealId}`)).data.listing.address, DEAL.address);
+  const b = (await ben.get(`/api/listings/${dealId}`)).data.listing;
+  assert.equal(b.approval, 'declined'); assert.equal(b.address, undefined);
+  q('UPDATE listings SET approve_buyers=0, status=? WHERE id=?').run(l0.status, dealId);
+});
