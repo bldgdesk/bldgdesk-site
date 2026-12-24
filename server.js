@@ -815,7 +815,16 @@ function waSpend() {
   const templates = c("LIKE '[template]%'"), replies = c("NOT LIKE '[template]%'");
   return { template_set: wa.hasTemplate(), templates, replies, spent: Math.round((templates * WA_RATE.template + replies * WA_RATE.reply) * 100) / 100, cap: WA_CAP };
 }
-const waCapOk = (kind) => { const ok = waSpend().spent + WA_RATE[kind] <= WA_CAP; if (!ok) console.error('[whatsapp held] monthly ceiling reached'); return ok; };
+// The admins are told once at 80% of the ceiling and once when it is reached. Members are told nothing.
+function waCapNotice(spent) {
+  const month = new Date().toISOString().slice(0, 7), level = spent >= WA_CAP - 0.001 ? 100 : spent >= WA_CAP * 0.8 ? 80 : 0; if (!level) return;
+  const key = `wacap:${month}`, sent = Number((q('SELECT json FROM nyc_cache WHERE key=?').get(key) || {}).json || 0); if (sent >= level) return;
+  q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?, ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(key, String(level));
+  const body = level === 100 ? `WhatsApp has reached this month's $${WA_CAP} ceiling (about $${spent.toFixed(2)} so far). Nothing more will be sent on WhatsApp until the 1st. Email alerts are not affected.`
+    : `WhatsApp is at about $${spent.toFixed(2)} of this month's $${WA_CAP} ceiling. Sending stops when the ceiling is reached and starts again on the 1st.`;
+  for (const a of q("SELECT email FROM users WHERE role='admin' AND disabled=0").all()) sendEmail(a.email, `${CFG.siteName}: WhatsApp spending at ${level}% of the monthly ceiling`, `${body}\n\nThe ceiling is the WA_MONTHLY_CAP setting. The figure is an estimate from Meta's published rates, counted high.\n\n${CFG.baseUrl}/admin`);
+}
+const waCapOk = (kind) => { const now = waSpend().spent, ok = now + WA_RATE[kind] <= WA_CAP; try { waCapNotice(ok ? now + WA_RATE[kind] : WA_CAP); } catch (e) { console.error('[whatsapp ceiling notice]', e.message); } if (!ok) console.error('[whatsapp held] monthly ceiling reached'); return ok; };
 const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
 async function waSay(u, phone, body) { if (!waCapOk('reply')) return false; waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
 // Last check before anything about a deal leaves on WhatsApp: no address, name, phone, email or outside link, whatever produced the text.
@@ -2747,4 +2756,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { eventNews, waSpend, recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { eventNews, waSpend, waCapOk, recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
