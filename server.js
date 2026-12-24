@@ -2542,6 +2542,8 @@ const server = http.createServer(async (req, res) => {
         return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((p) => `<url><loc>${CFG.baseUrl}${p}</loc></url>`).join('\n')}\n</urlset>\n`);
       }
       let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { bad('Not found.', 404); }
+      const short = pathname.match(/^\/d\/(\d+)$/); // short deal link used in WhatsApp posts
+      if (short) { res.writeHead(302, { ...SECURITY, Location: `/deals/${Number(short[1])}` }); return res.end(); }
       if (pathname === '/contact.vcf' && wa.enabled()) { // one tap saves the WhatsApp number under the site's name
         res.writeHead(200, { ...SECURITY, 'Content-Type': 'text/vcard; charset=utf-8', 'Content-Disposition': `attachment; filename="${CFG.siteName.replace(/[^\w]/g, '')}.vcf"`, 'Cache-Control': 'public, max-age=3600' });
         return res.end(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${CFG.siteName}\r\nORG:${CFG.siteName}\r\nTEL;TYPE=CELL:+${wa.NUMBER}\r\n${CFG.contactEmail ? `EMAIL:${CFG.contactEmail}\r\n` : ''}URL:${CFG.baseUrl}\r\nEND:VCARD\r\n`);
