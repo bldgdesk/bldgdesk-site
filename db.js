@@ -193,6 +193,7 @@ function open(dataDir) {
   );
   `);
   addCol('listings', 'approve_buyers', 'INTEGER NOT NULL DEFAULT 0');
+  addCol('listings', 'lat', 'REAL'); addCol('listings', 'lng', 'REAL'); addCol('listings', 'geo_addr', "TEXT DEFAULT ''");
   db.exec("CREATE TABLE IF NOT EXISTS nda_requests (listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, signed_name TEXT NOT NULL, ip TEXT DEFAULT '', nda_version TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT, PRIMARY KEY (listing_id, user_id))");
   addCol('listings', 'warned_at', 'TEXT'); addCol('listings', 'deleted_at', 'TEXT'); addCol('users', 'totp_last_step', 'INTEGER NOT NULL DEFAULT 0');
   db.exec(`

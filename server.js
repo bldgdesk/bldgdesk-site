@@ -299,6 +299,8 @@ function fullView(l, user) {
   const a = access(l, user), t = teaser(l);
   const files = q('SELECT id, kind, name, size FROM files WHERE listing_id=? ORDER BY created_at').all(l.id);
   t.photos = files.filter((f) => f.kind === 'photo').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name }));
+  // A deal with no photos shows aerial views instead: the surrounding area for everyone, the property itself only in the deal room.
+  if (!t.photos.length && l.address && l.state) t.aerials = [...(a.unlocked ? [{ url: `/files/aerial/${l.id}/site.jpg`, name: 'Aerial view of the property' }] : []), { url: `/files/aerial/${l.id}/area.jpg`, name: 'Aerial view of the area' }];
   t.doc_count = files.filter((f) => f.kind === 'doc').length;
   if (isAdmin(user)) t.wa_post = dealBlurb(l);
   if (a.owner || isAdmin(user)) t.sources = files.filter((f) => f.kind === 'source').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name, size: f.size }));
@@ -844,7 +846,7 @@ function dealBlurb(l) {
     l.price ? `Asking $${priceWords(l.price)}` : 'Price on request'].filter(Boolean);
   return `${bits.join('. ')}. ${CFG.baseUrl.replace(/^https?:\/\//, '')}/d/${l.id}`;
 }
-const openCover = (l) => { try { visibleOrThrow(l, null); const c = q("SELECT id FROM files WHERE listing_id=? AND kind='photo' ORDER BY created_at LIMIT 1").get(l.id); return c ? `${CFG.baseUrl}/files/${c.id}` : ''; } catch { return ''; } };
+const openCover = (l) => { try { visibleOrThrow(l, null); const c = q("SELECT id FROM files WHERE listing_id=? AND kind='photo' ORDER BY created_at LIMIT 1").get(l.id); return c ? `${CFG.baseUrl}/files/${c.id}` : fs.existsSync(aerialPath(l.id, 'area')) ? `${CFG.baseUrl}/files/aerial/${l.id}/area.jpg` : ''; } catch { return ''; } };
 function waDeal(u, l, lead) {
   if (!wa.enabled() || !u.wa_phone || !u.wa_optin_at || u.disabled) return false;
   const facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`, l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ');
@@ -1233,6 +1235,47 @@ route('POST', '/api/admin/listings/(\\d+)/wa-test', async (ctx, id) => {
 });
 // The short link used in WhatsApp posts.
 route('GET', '/d/(\\d+)', (ctx, id) => { ctx.res.writeHead(302, { ...SECURITY, Location: `/deals/${Number(id)}` }); ctx.res.end(); return undefined; });
+// Aerial views for a deal with no photos. The public one is centred on a grid point up to about half a mile from the property and
+// covers about a mile and a half, so it shows the neighbourhood without marking the building. The close one opens with the deal room.
+const GEOCODE = env('GEOCODE_BASE', 'https://geocoding.geo.census.gov/geocoder').replace(/\/$/, '');
+const AERIAL = { NY: env('AERIAL_NY_BASE', 'https://orthos.its.ny.gov/arcgis/rest/services/wms/Latest/MapServer').replace(/\/$/, ''), US: env('AERIAL_US_BASE', 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer').replace(/\/$/, '') };
+const aerialPath = (id, kind) => path.join(CFG.dataDir, 'uploads', `aerial-${Number(id)}-${kind}.jpg`);
+const aerialBusy = new Map();
+async function aerialFile(l, kind) {
+  const file = aerialPath(l.id, kind);
+  if (l.geo_addr === l.address && fs.existsSync(file)) return file;
+  if (aerialBusy.has(file)) return aerialBusy.get(file);
+  const job = (async () => {
+    let pt = l.geo_addr === l.address && l.lat && l.lng ? { lat: l.lat, lng: l.lng } : null;
+    if (!pt) {
+      const full = /,/.test(l.address) ? l.address : `${l.address}, ${l.city}, ${l.state}`;
+      const r = await fetch(`${GEOCODE}/locations/onelineaddress?${new URLSearchParams({ address: full, benchmark: 'Public_AR_Current', format: 'json' })}`, { signal: AbortSignal.timeout(20000) });
+      const m = (((await r.json()).result || {}).addressMatches || [])[0]; if (!m || !m.coordinates) throw new Error('address not located');
+      pt = { lat: Number(m.coordinates.y), lng: Number(m.coordinates.x) }; if (!Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) throw new Error('address not located');
+      for (const k of ['area', 'site']) fs.rmSync(aerialPath(l.id, k), { force: true });
+      q('UPDATE listings SET lat=?, lng=?, geo_addr=? WHERE id=?').run(pt.lat, pt.lng, l.address, l.id);
+    }
+    const c = kind === 'area' ? { lat: Math.round(pt.lat * 100) / 100, lng: Math.round(pt.lng * 100) / 100 } : pt, dx = kind === 'area' ? 0.015 : 0.0014, dy = dx * 0.6 * Math.cos(c.lat * Math.PI / 180);
+    const box = [c.lng - dx, c.lat - dy, c.lng + dx, c.lat + dy].map((v) => v.toFixed(6)).join(','), bases = l.state === 'NY' ? [AERIAL.NY, AERIAL.US] : [AERIAL.US];
+    for (const base of bases) {
+      try {
+        const r = await fetch(`${base}/export?bbox=${box}&bboxSR=4326&imageSR=3857&size=1200,720&format=jpg&f=image`, { signal: AbortSignal.timeout(30000) });
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (r.ok && buf.length > 5000 && buf[0] === 0xff && buf[1] === 0xd8) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, buf); return file; }
+      } catch { /* try the next source */ }
+    }
+    throw new Error('no aerial image');
+  })().finally(() => aerialBusy.delete(file));
+  aerialBusy.set(file, job); return job;
+}
+route('GET', '/files/aerial/(\\d+)/(area|site)\\.jpg', async (ctx, id, kind) => {
+  const l = getListing(id), a = visibleOrThrow(l, ctx.user);
+  if (kind === 'site' && !a.unlocked) bad('Sign the confidentiality agreement to see this.', 403);
+  let file; try { file = await aerialFile(l, kind); } catch { bad('No aerial view for this deal.', 404); }
+  ctx.res.writeHead(200, { ...SECURITY, 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': kind === 'area' ? 'public, max-age=86400' : 'private, max-age=3600' });
+  fs.createReadStream(file).on('error', () => ctx.res.destroy()).pipe(ctx.res);
+  return undefined;
+});
 route('GET', '/files/([a-f0-9]{32})', (ctx, fid) => {
   const f = q('SELECT * FROM files WHERE id=?').get(fid) || bad('File not found.', 404);
   const l = getListing(f.listing_id), a = visibleOrThrow(l, ctx.user);
