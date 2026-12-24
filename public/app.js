@@ -1183,11 +1183,10 @@ async function newsPage() {
 async function newsItem(id) {
   let n; try { n = (await api('GET', `/api/news/${id}`)).item; } catch { main.innerHTML = '<div class="empty"><h1>Article not found</h1><p><a href="/news">All news</a></p></div>'; return; }
   document.title = `${n.title} | ${S.cfg.siteName}`; joinPrompt('newsViews', 3);
-  const url = `${location.origin}/news/${n.id}`, more = (await api('GET', '/api/news').catch(() => ({ news: [] }))).news.filter((x) => x.id !== n.id).slice(0, 4);
+  const url = `${location.origin}/news/${n.id}`;
   main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${['sale', 'report', 'filing', 'loan'].includes(n.kind) ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p><div id="nxphoto"></div>${String(n.body).split(/\n+/).map((p, i) => `<p>${esc(p)}</p>${i ? '' : '<div id="nxlead"></div>'}`).join('')}<div id="nx"></div>${newsFoot(n)}
   <p class="share small"><span class="muted">Share</span><a href="https://wa.me/?text=${encodeURIComponent(`${n.title} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(n.title)}&body=${encodeURIComponent(url)}">Email</a><a href="https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}" target="_blank" rel="noopener">LinkedIn</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button></p></article>
-  ${newsLine('article')}
-  ${more.length ? `<h2>More news</h2>${more.map((x) => `<article class="msg"><h2><a href="/news/${x.id}">${esc(x.title)}</a></h2><time>${day(x.created_at)}</time></article>`).join('')}` : ''}`;
+  ${newsLine('article')}`;
   if (['sale', 'loan', 'filing'].includes(n.kind) && n.bbl) api('GET', `/api/news/${n.id}/extra`).then(({ extra: x }) => {
     if (!x || location.pathname !== `/news/${n.id}`) return;
     if (x.lat && x.lng && $('#nxphoto')) {

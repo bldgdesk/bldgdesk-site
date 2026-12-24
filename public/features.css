@@ -229,7 +229,7 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .sk-lit{fill:var(--brand);opacity:0;animation:sk-on 18s ease-in-out infinite}
 .sk-1{animation-delay:-1s}.sk-2{animation-delay:-4s}.sk-3{animation-delay:-7s}.sk-4{animation-delay:-10s}.sk-5{animation-delay:-13s}.sk-6{animation-delay:-16s}
 @keyframes sk-on{0%,8%{opacity:0}16%,46%{opacity:1}56%,100%{opacity:0}}
-@media (prefers-reduced-motion:reduce){.sk-lit{animation:none;opacity:0}.sk-1,.sk-3,.sk-5{opacity:1}}
+/* a slow fade with nothing moving, so it also runs where the system asks for reduced motion */
 @media screen and (max-width:860px){.skyline{margin-top:22px;max-width:100%}}
 .sgwrap{position:relative}
 .suggest{position:absolute;z-index:20;left:0;right:0;top:100%;margin:2px 0 0;padding:4px 0;list-style:none;background:var(--paper);border:1px solid var(--rule-strong);box-shadow:0 8px 20px rgba(20,33,27,.12);max-height:320px;overflow:auto}
