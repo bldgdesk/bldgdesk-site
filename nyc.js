@@ -217,6 +217,31 @@ async function recentSales({ min = 2000000, days = 50, limit = 30, skip = new Se
   return picked.filter((p) => p.address && (!p.house || p.lots > 1)); // one- and two-family houses are not news
 }
 
+// One page of the register for the site's own store: deeds, mortgages and the documents that travel with them (consolidations,
+// spreaders, assumptions, memoranda of lease, air-rights transfers), $2M and up, oldest first. Each document comes back with its
+// lots and its parties so it can be kept whole. Condo and co-op units are marked, not dropped, so the store stays a true copy.
+const STORE_TYPES = ['DEED', 'MTGE', 'AGMT', 'M&CON', 'SPRD', 'CMTG', 'ASPM', 'MLEA', 'LEAS', 'ASSTO', 'DEVR', 'DEEDO'];
+async function storePage({ since, until = '', types = STORE_TYPES, offset = 0, limit = 200, min = 2000000, order = 'recorded_datetime, document_id' } = {}) {
+  const docs = await soda(DS.master, { $select: 'document_id,doc_type,document_amt,document_date,recorded_datetime,percent_trans', $where: `doc_type in (${types.map((t) => `'${t}'`).join(',')}) AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'${until ? ` AND recorded_datetime < '${until}'` : ''}`, $order: order, $limit: String(limit), $offset: String(offset) });
+  const ids = docs.map((d) => d.document_id), legals = [], parties = [];
+  for (let i = 0; i < ids.length; i += 40) {
+    const [l, p] = await Promise.all([
+      soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids.slice(i, i + 40)), $limit: '3000' }),
+      soda(DS.parties, { $select: 'document_id,party_type,name,address_1,address_2,city,state,zip', $where: inList(ids.slice(i, i + 40)), $limit: '3000' }),
+    ]);
+    legals.push(...l); parties.push(...p);
+  }
+  const rows = docs.map((d) => {
+    const ls = legals.filter((l) => l.document_id === d.document_id), lots = [...new Set(ls.map((l) => `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`))].filter(validBbl);
+    const lead = ls.find((y) => streetAddr(y)) || ls[0] || {}, bbl = lead.borough ? `${lead.borough}${String(lead.block).padStart(5, '0')}${String(lead.lot).padStart(4, '0')}` : '';
+    return { id: d.document_id, type: d.doc_type, amount: n(d.document_amt) || 0, date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), pct: n(d.percent_trans),
+      unit: ls.some((l) => tidy(l.unit) || (Number(l.lot) >= 1001 && Number(l.lot) <= 6999)) ? 1 : 0, lots, bbl: validBbl(bbl) ? bbl : (lots[0] || ''), address: streetAddr(lead), borough: BORO[lead.borough] || '',
+      parties: parties.filter((p) => p.document_id === d.document_id && p.name).map((p) => ({ side: Number(p.party_type) || 0, name: tidy(p.name).toUpperCase(), address: tidy([p.address_1, p.address_2, p.city, p.state, p.zip].filter(Boolean).join(', ')) })) };
+  });
+  const pluto = await plutoLots(rows.filter((r) => !r.unit).map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
+  for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.units = n(lot.unitstotal) || 0; r.sqft = n(lot.bldgarea) || 0; }
+  return { rows, more: docs.length === limit };
+}
 // The latest deeds or mortgages recorded against whole buildings, newest first, for the transactions and loans lists.
 // Left out: condo and co-op units, one- and two-family houses, partial interests, and deeds with the same name on both sides.
 // Companies and institutions are named as recorded; private individuals are not named.
@@ -686,5 +711,5 @@ async function feedState() {
   const [m, f] = await Promise.all([soda(DS.master, { $select: 'max(good_through_date) as through, max(recorded_datetime) as newest' }), soda(DS.filings, { $select: 'max(filing_date) as newest' })]);
   return { register_through: String((m[0] || {}).through || (m[0] || {}).newest || '').slice(0, 10), filings_newest: String((f[0] || {}).newest || '').slice(0, 19) };
 }
-module.exports = { isAdviser, suggest, personName, feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { storePage, STORE_TYPES, isAdviser, suggest, personName, feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));

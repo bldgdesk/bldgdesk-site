@@ -445,7 +445,7 @@ function weeklyHtml(day, sections, intro, title = 'Plans filed this week', { fea
   const ink = '#14211b', brand = '#0f3d2e', muted = '#55635b', rule = '#cfd8d2', tint = '#e6efe9', font = "font-family:Helvetica,Arial,sans-serif;";
   const card = (r) => r.card || newsCard(r);
   // The headline with whoever acted set in green, the way a deal sheet leads with the name.
-  const headline = (t) => { const m = String(t).match(/^(.+?) (buys|sells|lends|files) (.+)$/); return m ? `<span style="color:${brand}">${h(m[1])}</span> ${h(m[2])} ${h(m[3])}` : h(t); };
+  const headline = (t) => { const m = String(t).match(/^(.+?) (buys|sells|lends|files|leases) (.+)$/); return m ? `<span style="color:${brand}">${h(m[1])}</span> ${h(m[2])} ${h(m[3])}` : h(t); };
   const pill = (t) => (t ? `<span style="display:inline-block;background:${tint};color:${brand};${font}font-size:11px;font-weight:bold;padding:3px 7px;margin-left:8px;vertical-align:middle">${h(t)}</span>` : '');
   const item = (r, last) => { const c = card(r); return `<tr><td style="padding:16px 0;${last ? '' : `border-bottom:1px solid ${rule};`}">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="${font}font-size:22px;line-height:1.1;font-weight:bold;color:${ink}">${h(c.amount || '')}${pill(c.tag)}</td><td align="right" style="${font}font-size:12px;color:${muted}">${h(c.place)}</td></tr></table>
@@ -1925,7 +1925,7 @@ const TAGS = [[/walk-up|elevator|apartment/i, 'Multifamily'], [/office/i, 'Offic
 function newsCard(n) {
   let x = null; try { x = n.extra ? JSON.parse(n.extra) : null; } catch { x = null; }
   const amt = (String(n.title).match(/\$[\d.,]+[KMB]\b/) || [''])[0], cls = (x && x.facts && x.facts.class) || '';
-  const tag = n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
+  const tag = n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : n.kind === 'lease' ? 'Ground lease' : n.kind === 'airrights' ? 'Air rights' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
   const boro = (String(n.title).match(/\b(Manhattan|Brooklyn|Queens|the Bronx|Staten Island)\b/) || [''])[0].replace(/^the /, '');
   const value = amt ? Number(amt.replace(/[$,KMB]/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[amt.slice(-1)] || 1) : 0;
   return { amount: amt, value, tag, place: [(x && x.site && x.site.neighborhood) || '', boro].filter(Boolean).join(', ') };
@@ -1946,6 +1946,135 @@ function rememberEntity(name, { firm = '', signer = '', source = '' } = {}) {
   else q("UPDATE entity_links SET firm=?, signer=?, source=?, seen_at=datetime('now') WHERE entity=?").run(firm || old.firm, signer || old.signer, source || old.source, k);
 }
 const knownEntity = (name) => { const k = entKey(name); return k.length < 6 ? null : (q('SELECT firm, signer, source FROM entity_links WHERE entity=?').get(k) || null); };
+// ---------------------------------------------------------------------------------------------------------------------
+// The site's own copy of the register. It is filled a page at a time in the background, oldest first, until it holds two
+// years; after that only the newest weeks are read again whenever the city releases a batch.
+const cacheGet = (key) => { try { const r = q('SELECT json FROM nyc_cache WHERE key=?').get(key); return r ? JSON.parse(r.json) : null; } catch { return null; } };
+const cacheSet = (key, val) => q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?, ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(key, JSON.stringify(val));
+const coFirm = (address) => { const m = String(address || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i), v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
+const ROLE = (type, side) => (type === 'DEED' || type === 'DEEDO' ? (side === 1 ? 'Seller' : 'Buyer') : ['MLEA', 'LEAS', 'ASSTO'].includes(type) ? (side === 1 ? 'Landlord' : 'Tenant') : type === 'DEVR' ? (side === 1 ? 'Seller' : 'Buyer') : (side === 1 ? 'Borrower' : 'Lender'));
+function saveDocs(rows) {
+  const fresh = [];
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) {
+      if (!q('SELECT 1 FROM acris_doc WHERE id=?').get(r.id)) fresh.push(r);
+      q('INSERT OR REPLACE INTO acris_doc (id, type, amount, doc_date, recorded, pct, unit, lots, bbl, address, borough, cls, units, sqft) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id, r.type, r.amount, r.date || '', r.recorded || '', r.pct, r.unit, Math.max(1, r.lots.length), r.bbl || '', r.address || '', r.borough || '', r.cls || '', r.units || 0, r.sqft || 0);
+      q('DELETE FROM acris_party WHERE doc_id=?').run(r.id); q('DELETE FROM acris_lot WHERE doc_id=?').run(r.id);
+      for (const p of r.parties) { const k = entKey(p.name); if (k && (p.side === 1 || p.side === 2)) q('INSERT INTO acris_party (doc_id, side, name, key, address) VALUES (?,?,?,?,?)').run(r.id, p.side, p.name, k, p.address || ''); }
+      for (const b of r.lots.slice(0, 80)) q('INSERT INTO acris_lot (doc_id, bbl) VALUES (?,?)').run(r.id, b);
+    }
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch { /* nothing open */ } throw e; }
+  // Every company that names a firm as its contact is remembered, so the firm can be shown wherever that company turns up later.
+  for (const r of rows) for (const p of r.parties) { if (!nyc.isEntity(p.name) || ROLE(r.type, p.side) === 'Lender') continue; const firm = coFirm(p.address); if (firm && entKey(firm) !== entKey(p.name)) rememberEntity(p.name, { firm, source: 'the address it gave on a recorded document' }); }
+  return fresh;
+}
+let storeBusy = false;
+async function storeStep() {
+  if (storeBusy || !CFG.nycData) return; storeBusy = true;
+  try {
+    const st = cacheGet('store') || { since: new Date(Date.now() - 730 * 86400000).toISOString().slice(0, 10), offset: 0, done: false };
+    if (!st.done) {
+      const { rows, more } = await nyc.storePage({ since: st.since, offset: st.offset });
+      saveDocs(rows); st.offset += rows.length; st.done = !more; if (st.done) st.recent = { since: new Date(Date.now() - 75 * 86400000).toISOString().slice(0, 10), offset: 0 };
+    } else if (st.recent) {
+      const { rows, more } = await nyc.storePage({ since: st.recent.since, offset: st.recent.offset });
+      const fresh = saveDocs(rows); st.recent.offset += rows.length; if (!more) delete st.recent;
+      try { storeNews(fresh); notifyFollowers(fresh); } catch (e) { console.error('[store news]', e.message); }
+    } else { storeBusy = false; return; }
+    st.docs = q('SELECT COUNT(*) c FROM acris_doc').get().c; st.at = new Date().toISOString(); cacheSet('store', st);
+  } catch (e) { console.error('[store]', e.message); } finally { storeBusy = false; }
+}
+// Ground leases and air-rights transfers become short stories of their own as they reach the store.
+function storeNews(rows) {
+  if (!CFG.autoNews) return;
+  for (const r of rows) {
+    const lease = ['MLEA', 'LEAS', 'ASSTO'].includes(r.type), air = r.type === 'DEVR'; if ((!lease && !air) || r.unit || !r.address || !nyc.validBbl(r.bbl) || r.amount < 2000000) continue;
+    if (q('SELECT 1 FROM news WHERE ref=?').get(`doc:${r.id}`)) continue;
+    const who = (side) => { const list = r.parties.filter((p) => p.side === side).map((p) => p.name), cos = list.filter(nyc.isEntity), use = cos.length ? cos : list.map(nyc.personName); const first = use[0] || ''; const known = first ? knownEntity(first) : null; return known && known.firm ? known.firm : titleCase(use.slice(0, 2).join(' and ')); };
+    const a = who(1), b = who(2); if (!a || !b) continue;
+    const addr = titleCase(r.address), boro = r.borough === 'Bronx' ? 'the Bronx' : r.borough, when = new Date(`${r.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }), more = r.lots.length > 1 ? ` and ${r.lots.length - 1} other ${r.lots.length === 2 ? 'lot' : 'lots'}` : '';
+    const title = lease ? `${b} leases ${addr}${more} in ${boro} from ${a} in a ${millions(r.amount)} lease` : `${b} buys ${millions(r.amount)} of air rights at ${addr}${more} in ${boro} from ${a}`;
+    const body = lease ? `${b} leased ${addr}${more} in ${boro} from ${a}, a ${r.type === 'ASSTO' ? 'lease assignment' : 'memorandum of lease'} recorded ${when} shows. The amount on the record is $${Math.round(r.amount).toLocaleString('en-US')}.`
+      : `${b} bought development rights at ${addr}${more} in ${boro} from ${a} for $${Math.round(r.amount).toLocaleString('en-US')}, a transfer recorded ${when} shows.`;
+    q('INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?,?,?,?)').run(line(title, 190), body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(r.id)}`, lease ? 'lease' : 'airrights', `doc:${r.id}`, r.bbl);
+  }
+}
+// A member following a company hears when a new document names it.
+function notifyFollowers(rows) {
+  if (!rows.length) return;
+  const follows = q('SELECT f.key, f.name, u.email, u.id FROM follows f JOIN users u ON u.id=f.user_id WHERE u.disabled=0').all(); if (!follows.length) return;
+  const byUser = new Map();
+  for (const r of rows) { if (r.unit) continue; const keys = new Set(); for (const p of r.parties) { keys.add(entKey(p.name)); const k = knownEntity(p.name); if (k && k.firm) keys.add(entKey(k.firm)); }
+    for (const f of follows) if (keys.has(f.key)) { const list = byUser.get(f.email) || []; list.push(`${f.name}: ${r.type === 'DEED' ? 'deed' : r.type === 'MTGE' ? 'mortgage' : 'document'} recorded ${r.recorded}, ${titleCase(r.address || '')}${r.borough ? `, ${r.borough}` : ''}${r.amount ? `, ${millions(r.amount)}` : ''}\n${CFG.baseUrl}/company/${slugOf(f.key)}`); byUser.set(f.email, list); } }
+  for (const [email, list] of byUser) sendEmail(email, `${CFG.siteName}: new records for companies you follow`, `${list.slice(0, 30).join('\n\n')}\n\n--\nYou follow these companies on ${CFG.siteName}. Manage them: ${CFG.baseUrl}/dashboard`);
+}
+const slugOf = (key) => String(key).toLowerCase().replace(/ /g, '-');
+// Everything the store holds about one name: a company, a firm that acts through companies, a lender or a person.
+let aliasAt = 0, aliasMap = new Map();
+function aliasesOf(key) {
+  if (Date.now() - aliasAt > 300000) { aliasMap = new Map(); for (const r of q("SELECT entity, firm FROM entity_links WHERE firm != ''").all()) { const k = entKey(r.firm); if (!aliasMap.has(k)) aliasMap.set(k, []); aliasMap.get(k).push(r.entity); } aliasAt = Date.now(); }
+  return aliasMap.get(key) || [];
+}
+const GROUP_LABEL = { multifamily: 'Multifamily', 'mixed-use': 'Mixed-use', retail: 'Retail', office: 'Office', industrial: 'Industrial', hotel: 'Hotel', land: 'Development site', 'small-residential': 'Small residential', other: 'Other' };
+function companyProfile(key) {
+  const through = aliasesOf(key), keys = [key, ...through].slice(0, 400), marks = keys.map(() => '?').join(',');
+  const rows = q(`SELECT d.*, p.side, p.name AS party FROM acris_party p JOIN acris_doc d ON d.id=p.doc_id WHERE p.key IN (${marks}) AND d.unit=0 ORDER BY d.recorded DESC, d.id LIMIT 600`).all(...keys);
+  const seen = new Set(), deals = [], tally = {}, byBoro = {}, byType = {}, others = new Map();
+  for (const r of rows) {
+    const role = ROLE(r.type, r.side), k = `${r.id}|${role}`; if (seen.has(k)) continue; seen.add(k);
+    const counted = r.type === 'DEED' || r.type === 'MTGE'; // consolidations and spreaders restate a loan and are listed, not added up
+    if (counted) { const t = tally[role] || (tally[role] = { count: 0, volume: 0 }); t.count += 1; t.volume += r.amount;
+      const b = byBoro[r.borough || 'Unknown'] || (byBoro[r.borough || 'Unknown'] = { count: 0, volume: 0 }); b.count += 1; b.volume += r.amount;
+      const g = GROUP_LABEL[r.lots > 1 ? 'other' : nyc.groupOf(r.cls)] || 'Other', ty = byType[g] || (byType[g] = { count: 0, volume: 0 }); ty.count += 1; ty.volume += r.amount; }
+    const other = q('SELECT name FROM acris_party WHERE doc_id=? AND side=? LIMIT 3').all(r.id, r.side === 1 ? 2 : 1).map((o) => { const kn = knownEntity(o.name); return { name: kn && kn.firm ? kn.firm : titleCase(nyc.isEntity(o.name) ? o.name : nyc.personName(o.name)), slug: slugOf(kn && kn.firm ? entKey(kn.firm) : entKey(o.name)) }; });
+    if (counted) for (const o of other.slice(0, 1)) { const e = others.get(o.slug) || { ...o, count: 0, volume: 0 }; e.count += 1; e.volume += r.amount; others.set(o.slug, e); }
+    if (deals.length < 150) deals.push({ id: r.id, type: r.type, role, amount: r.amount, recorded: r.recorded, address: r.address, borough: r.borough, bbl: r.lots === 1 ? r.bbl : '', lots: r.lots, as: entKey(r.party) === key ? '' : titleCase(r.party), other });
+  }
+  const self = q('SELECT display, firm, signer FROM entity_links WHERE entity=?').get(key), named = q('SELECT name FROM acris_party WHERE key=? LIMIT 1').get(key);
+  const firmRow = through.length ? q("SELECT firm FROM entity_links WHERE entity=?").get(through[0]) : null;
+  const name = firmRow && firmRow.firm ? firmRow.firm : named ? titleCase(nyc.isEntity(named.name) ? named.name : nyc.personName(named.name)) : self ? titleCase(self.display) : '';
+  const top = (o) => Object.entries(o).map(([label, v]) => ({ label, ...v })).sort((a, b) => b.volume - a.volume);
+  return { name, key, slug: slugOf(key), firm: self && self.firm ? { name: self.firm, slug: slugOf(entKey(self.firm)) } : null, signer: (self && self.signer) || '', through: through.slice(0, 40).map((t) => titleCase((q('SELECT display FROM entity_links WHERE entity=?').get(t) || {}).display || t)),
+    tally, boroughs: top(byBoro), types: top(byType), counterparties: [...others.values()].sort((a, b) => b.volume - a.volume).slice(0, 8), deals };
+}
+route('GET', '/api/company/([a-z0-9-]{3,120})', (ctx, slug) => {
+  rateLimit(`co:${ctx.ip}`, 240, 3600000);
+  const key = slug.replace(/-/g, ' ').toUpperCase(), p = companyProfile(key);
+  if (!p.name && !p.deals.length) bad('Nothing is on file for that name.', 404);
+  const st = cacheGet('store') || {}, u = ctx.user;
+  return { company: p, store: { done: !!st.done, since: st.since || '' }, following: u ? !!q('SELECT 1 FROM follows WHERE user_id=? AND key=?').get(u.id, key) : false };
+});
+route('POST', '/api/company/([a-z0-9-]{3,120})/follow', async (ctx, slug) => {
+  const u = needUser(ctx), b = await readJson(ctx.req), key = slug.replace(/-/g, ' ').toUpperCase();
+  if (b.on === false) { q('DELETE FROM follows WHERE user_id=? AND key=?').run(u.id, key); return { following: false }; }
+  if (q('SELECT COUNT(*) c FROM follows WHERE user_id=?').get(u.id).c >= 100) bad('You can follow up to 100 companies.');
+  const p = companyProfile(key); if (!p.name && !p.deals.length) bad('Nothing is on file for that name.', 404);
+  q('INSERT OR IGNORE INTO follows (user_id, key, name) VALUES (?,?,?)').run(u.id, key, p.name || titleCase(key)); return { following: true };
+});
+route('GET', '/api/me/follows', (ctx) => { const u = needUser(ctx); return { follows: q('SELECT key, name FROM follows WHERE user_id=? ORDER BY name').all(u.id).map((f) => ({ ...f, slug: slugOf(f.key) })) }; });
+// Loans recorded five, seven and ten years ago: the terms most commercial mortgages are written for, so the ones most likely to be
+// refinanced or repaid soon. The page says when each was recorded; it does not claim to know a maturity date.
+let dueBusy = false;
+async function refreshDue() {
+  if (dueBusy || !CFG.nycData) return; dueBusy = true;
+  try {
+    const day = (ms) => new Date(ms).toISOString().slice(0, 10), out = [];
+    for (const years of [5, 7, 10]) {
+      const from = Date.now() - years * 31557600000 - 30 * 86400000, to = from + 210 * 86400000;
+      const { rows } = await nyc.storePage({ since: day(from), until: day(to), types: ['MTGE'], min: 5000000, limit: 300 });
+      for (const r of rows) {
+        if (r.unit || !r.address || !nyc.validBbl(r.bbl)) continue;
+        const later = q("SELECT 1 FROM acris_lot l JOIN acris_doc d ON d.id=l.doc_id WHERE l.bbl=? AND d.type IN ('MTGE','AGMT','M&CON','DEED') AND d.recorded > ?").get(r.bbl, r.recorded); if (later) continue; // sold or refinanced since
+        const name = (side) => { const list = r.parties.filter((p) => p.side === side).map((p) => p.name), cos = list.filter(nyc.isEntity), first = (cos.length ? cos : list)[0] || ''; const kn = first ? knownEntity(first) : null; return first ? { name: kn && kn.firm ? kn.firm : titleCase(nyc.isEntity(first) ? first : nyc.personName(first)), slug: slugOf(kn && kn.firm ? entKey(kn.firm) : entKey(first)) } : null; };
+        out.push({ years, recorded: r.recorded, amount: r.amount, address: r.address, borough: r.borough, bbl: r.lots.length === 1 ? r.bbl : '', lots: r.lots.length, type: r.lots.length > 1 ? 'portfolio' : nyc.classLabel(r.cls), borrower: name(1), lender: name(2) });
+      }
+    }
+    if (out.length) cacheSet('due', { built_at: new Date().toISOString(), rows: out.sort((a, b) => b.amount - a.amount) });
+  } catch (e) { console.error('[due]', e.message); } finally { dueBusy = false; }
+}
+route('GET', '/api/nyc/due', () => { const d = cacheGet('due'); if (!d || Date.now() - Date.parse(d.built_at) > 7 * 86400000) refreshDue().catch(() => {}); return d || { building: true, rows: [] }; });
 function namedHeadline(n, x) {
   const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
   // The firm behind the entity when the record names one, otherwise the party exactly as the document names it.
@@ -2425,11 +2554,13 @@ if (require.main === module) {
         const now = await nyc.feedState(), row = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), was = row ? JSON.parse(row.json) : {};
         q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('feedstate', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ ...now, checked_at: new Date().toISOString() }));
         if (!row) return; // first look: nothing to compare with
-        if (now.register_through && now.register_through !== was.register_through) { console.log('[feeds] register moved to', now.register_through); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('recordsdue', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ through: now.register_through, at: new Date(Date.now() + 26 * 3600000).toISOString() })); await refreshTapes(); await refreshSalesNews(); await refreshLoansNews(); refreshRankings().catch((e) => console.error(e)); }
+        if (now.register_through && now.register_through !== was.register_through) { console.log('[feeds] register moved to', now.register_through); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('recordsdue', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ through: now.register_through, at: new Date(Date.now() + 26 * 3600000).toISOString() })); { const st = cacheGet('store'); if (st && st.done) { st.recent = { since: new Date(Date.now() - 75 * 86400000).toISOString().slice(0, 10), offset: 0 }; cacheSet('store', st); } } await refreshTapes(); await refreshSalesNews(); await refreshLoansNews(); refreshRankings().catch((e) => console.error(e)); }
         if (now.filings_newest && now.filings_newest !== was.filings_newest) { console.log('[feeds] new filings', now.filings_newest); await refreshFilingsNews(); }
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
+    setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); // the register store fills in the background
+    setTimeout(() => refreshDue().catch(() => {}), 240000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
     try { for (const r of q("SELECT id, body FROM news WHERE kind IN ('sale','loan','filing')").all()) { const b = plainBody(r.body); if (b !== r.body) q('UPDATE news SET body=? WHERE id=?').run(b, r.id); } } catch (e) { console.error('[news wording]', e.message); }
     setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":16,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();

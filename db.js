@@ -125,6 +125,20 @@ function open(dataDir) {
     entity TEXT PRIMARY KEY, display TEXT NOT NULL DEFAULT '', firm TEXT NOT NULL DEFAULT '', signer TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT (datetime('now'))
   );`);
+  // The site's own copy of the city register for larger deals: each document, the lots it covers and the parties on it.
+  db.exec(`CREATE TABLE IF NOT EXISTS acris_doc (
+    id TEXT PRIMARY KEY, type TEXT NOT NULL, amount REAL NOT NULL DEFAULT 0, doc_date TEXT, recorded TEXT, pct REAL, unit INTEGER NOT NULL DEFAULT 0,
+    lots INTEGER NOT NULL DEFAULT 1, bbl TEXT DEFAULT '', address TEXT DEFAULT '', borough TEXT DEFAULT '', cls TEXT DEFAULT '', units INTEGER DEFAULT 0, sqft INTEGER DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS acris_doc_rec ON acris_doc(recorded);
+  CREATE INDEX IF NOT EXISTS acris_doc_bbl ON acris_doc(bbl);
+  CREATE TABLE IF NOT EXISTS acris_party (doc_id TEXT NOT NULL, side INTEGER NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, address TEXT DEFAULT '');
+  CREATE INDEX IF NOT EXISTS acris_party_key ON acris_party(key);
+  CREATE INDEX IF NOT EXISTS acris_party_doc ON acris_party(doc_id);
+  CREATE TABLE IF NOT EXISTS acris_lot (doc_id TEXT NOT NULL, bbl TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS acris_lot_bbl ON acris_lot(bbl);
+  CREATE INDEX IF NOT EXISTS entity_links_firm ON entity_links(firm);
+  CREATE TABLE IF NOT EXISTS follows (user_id INTEGER NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id, key));`);
   // Columns added after version 1. Safe to run on every start.
   const addCol = (t, col, def) => {
     if (db.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === col)) return false;
