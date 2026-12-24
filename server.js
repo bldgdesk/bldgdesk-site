@@ -441,7 +441,7 @@ function broadcastDeals() {
 // The weekly email: the week's recorded sales and filed plans, with any new deals first. Sent on Tuesdays to people who asked for it.
 // The weekly email as a designed page: the logo, one column, the week's headlines by section, and a sign-up block for deals.
 // Email programs ignore style sheets, so every style sits on its own element. {{STOP}} is replaced with each reader's own link.
-function weeklyHtml(day, sections, intro) {
+function weeklyHtml(day, sections, intro, title = 'Plans filed this week') {
   const ink = '#14211b', brand = '#0f3d2e', muted = '#55635b', rule = '#cfd8d2', font = "font-family:Helvetica,Arial,sans-serif;";
   const item = (r, last) => `<tr><td style="padding:14px 0;${last ? '' : `border-bottom:1px solid ${rule};`}"><a href="${CFG.baseUrl}/news/${r.id}" style="${font}font-size:16px;line-height:1.35;font-weight:bold;color:${ink};text-decoration:none">${h(r.title)}</a></td></tr>`;
   const section = ([title, rows]) => (rows.length ? `<tr><td style="padding:30px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;font-weight:bold;color:${brand}">${h(title)}</td><td align="right" style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;color:${muted}">${rows.length}</td></tr>${rows.map((r, i) => `<tr><td colspan="2"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${item(r, i === rows.length - 1)}</table></td></tr>`).join('')}</table></td></tr>` : '');
@@ -449,28 +449,52 @@ function weeklyHtml(day, sections, intro) {
 <body style="margin:0;padding:0;background:#ffffff"><div style="display:none;max-height:0;overflow:hidden;opacity:0">${h(intro)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff"><tr><td align="center" style="padding:0 20px">
 <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px">
-<tr><td style="padding:22px 0 14px;border-bottom:1px solid ${ink}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td><a href="${CFG.baseUrl}"><img src="${CFG.baseUrl}/logo-email.png" width="196" height="48" alt="${h(CFG.siteName)}" style="display:block;border:0"></a></td><td align="right" style="${font}font-size:13px;color:${muted}">Week ending ${h(day)}</td></tr></table></td></tr>
-<tr><td style="padding:30px 0 0;${font}font-size:30px;line-height:1.1;font-weight:bold;color:${ink}">This week in New York buildings</td></tr>
+<tr><td style="padding:22px 0 14px;border-bottom:1px solid ${ink}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td><a href="${CFG.baseUrl}"><img src="${CFG.baseUrl}/logo-email.png" width="196" height="48" alt="${h(CFG.siteName)}" style="display:block;border:0"></a></td><td align="right" style="${font}font-size:13px;color:${muted}">${h(day)}</td></tr></table></td></tr>
+<tr><td style="padding:30px 0 0;${font}font-size:30px;line-height:1.1;font-weight:bold;color:${ink}">${h(title)}</td></tr>
 ${sections.map(section).join('')}
 <tr><td style="padding:22px 0 0;${font}font-size:14px"><a href="${CFG.baseUrl}/news" style="color:${ink};font-weight:bold">All news</a></td></tr>
 <tr><td style="padding:34px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${brand}"><tr><td style="padding:26px 26px 28px">
 <div style="${font}font-size:22px;line-height:1.2;font-weight:bold;color:#ffffff">Off-market deals, straight to you.</div>
 <div style="padding:8px 0 18px;${font}font-size:15px;line-height:1.5;color:#dfe8e3">We also send buildings for sale that are never advertised, by email or WhatsApp, the day each one is listed. Free.</div>
 <a href="${CFG.baseUrl}/alerts" style="display:inline-block;background:#ffffff;color:${brand};${font}font-size:15px;font-weight:bold;text-decoration:none;padding:12px 20px">Get deal alerts</a></td></tr></table></td></tr>
-<tr><td style="padding:26px 0 34px;${font}font-size:12px;line-height:1.6;color:${muted}">You get this because you asked for the weekly ${h(CFG.siteName)} email. <a href="{{STOP}}" style="color:${muted}">Stop it</a>.${CFG.mailingAddress ? `<br>${h(CFG.siteName)}, ${h(CFG.mailingAddress)}` : ''}</td></tr>
+<tr><td style="padding:26px 0 34px;${font}font-size:12px;line-height:1.6;color:${muted}">You get this because you asked for ${h(CFG.siteName)} news by email. <a href="{{STOP}}" style="color:${muted}">Stop it</a>.${CFG.mailingAddress ? `<br>${h(CFG.siteName)}, ${h(CFG.mailingAddress)}` : ''}</td></tr>
 </table></td></tr></table></body></html>`;
 }
+// Two emails go to the same list. Filed plans reach the city daily, so they go out every Tuesday. Deeds and mortgages
+// are released by the city in monthly batches, so sales and financing go out once, the day after each release.
+const newsFoot = () => [`All news: ${CFG.baseUrl}/news`, `OFF-MARKET DEALS\n\nWe also send off-market buildings for sale, by email or WhatsApp, the day each one is listed. Free.\nSign up: ${CFG.baseUrl}/alerts`];
+const newsItems = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
+const longDate = (d) => new Date(d).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
 function weeklyNews() {
-  const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT ?`).all(kind, n);
-  const sales = pick('sale', 10), loansN = pick('loan', 10), filings = pick('filing', 10), reports = pick('report', 5);
-  if (!sales.length && !filings.length && !reports.length && !loansN.length) return null;
-  const items = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
-  const day = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
-  const parts = [`${CFG.siteName} weekly: New York building sales, financing and filed plans\nWeek ending ${day}`,
-    sales.length ? `SALES\n\n${items(sales)}` : '', loansN.length ? `FINANCING\n\n${items(loansN)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
-    `All news: ${CFG.baseUrl}/news`,
-    `OFF-MARKET DEALS\n\nWe also send off-market buildings for sale, by email or WhatsApp, the day each one is listed. Free.\nSign up: ${CFG.baseUrl}/alerts`].filter(Boolean);
-  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), html: weeklyHtml(day, [['Sales', sales], ['Financing', loansN], ['Filed plans', filings], ['Monthly reports', reports]], [sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : '', loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : '', filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''].filter(Boolean).join(', ').replace(/, ([^,]*)$/, ' and $1') + ' this week.'), sales: sales.length, filings: filings.length };
+  const filings = q(`SELECT id, title FROM news WHERE kind='filing' AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT 15`).all();
+  if (!filings.length) return null;
+  const day = `Week ending ${longDate(Date.now())}`, count = `${filings.length} ${filings.length === 1 ? 'plan' : 'plans'} filed`;
+  return { subject: `${CFG.siteName} weekly: ${count} in New York City`, filings: filings.length,
+    text: [`${CFG.siteName} weekly: plans filed in New York City\n${day}`, `FILED PLANS\n\n${newsItems(filings)}`, ...newsFoot()].join('\n\n\n'),
+    html: weeklyHtml(day, [['Filed plans', filings]], `${count} this week.`, 'Plans filed this week') };
+}
+function recordsNews(days = 4) {
+  const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now', ?) ORDER BY id DESC LIMIT ?`).all(kind, `-${Number(days)} days`, n);
+  const sales = pick('sale', 20), loansN = pick('loan', 20), reports = pick('report', 5);
+  if (!sales.length && !loansN.length) return null;
+  const fs = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), through = fs ? JSON.parse(fs.json).register_through : '';
+  const label = through ? `Recorded through ${longDate(`${through}T12:00:00Z`)}` : longDate(Date.now());
+  const count = [sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : '', loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''].filter(Boolean).join(' and ');
+  return { subject: `${CFG.siteName}: ${count}, newly recorded`, sales: sales.length, loans: loansN.length,
+    text: [`${CFG.siteName}: new sales and financing in New York City\n${label}`, sales.length ? `SALES\n\n${newsItems(sales)}` : '', loansN.length ? `FINANCING\n\n${newsItems(loansN)}` : '', reports.length ? `MONTHLY REPORTS\n\n${newsItems(reports)}` : '', ...newsFoot()].filter(Boolean).join('\n\n\n'),
+    html: weeklyHtml(label, [['Sales', sales], ['Financing', loansN], ['Monthly reports', reports]], `${count}, newly recorded.`, 'New sales and financing') };
+}
+const sendNewsTo = (readers, w) => { for (const u of readers) { const stop = `${unsubLink(u)}&t=news`;
+  sendEmail(u.email, w.subject, `${w.text}\n\n--\nYou get this because you asked for ${CFG.siteName} news by email.\nStop it: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
+    { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }, w.html.replace('{{STOP}}', h(stop))); } };
+// The sales and financing email: armed when the city releases a batch, sent about a day later once the stories are written.
+function sendRecordsNews(force) {
+  const row = q("SELECT json FROM nyc_cache WHERE key='recordsdue'").get(), due = row ? JSON.parse(row.json) : null;
+  if (!force && (!due || due.sent || Date.now() < Date.parse(due.at))) return { sent: 0, skipped: true };
+  const w = recordsNews(force ? 30 : 4); if (!w) return { sent: 0, empty: true };
+  const readers = weeklyReaders(); sendNewsTo(readers, w);
+  q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('recordsdue', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ ...(due || {}), sent: new Date().toISOString(), readers: readers.length }));
+  return { sent: readers.length, subject: w.subject };
 }
 const weeklyReaders = () => q("SELECT * FROM users WHERE disabled=0 AND news_emails=1 AND email NOT LIKE ?").all(`%@${WA_ONLY}`).filter(canEmail);
 function sendWeeklyNews(force) {
@@ -479,11 +503,7 @@ function sendWeeklyNews(force) {
   if (!force && (now.getUTCDay() !== 2 || now.getUTCHours() < 13 || since < 6 * 86400000)) return { sent: 0, skipped: true };
   const w = weeklyNews(); if (!w) return { sent: 0, empty: true };
   const readers = weeklyReaders();
-  for (const u of readers) {
-    const stop = `${unsubLink(u)}&t=news`;
-    sendEmail(u.email, w.subject, `${w.text}\n\n--\nYou get this because you asked for the weekly ${CFG.siteName} email.\nStop it: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
-      { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }, w.html.replace('{{STOP}}', h(stop)));
-  }
+  sendNewsTo(readers, w);
   q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('newsweekly', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ sent_at: now.toISOString(), readers: readers.length }));
   return { sent: readers.length, subject: w.subject };
 }
@@ -2065,15 +2085,15 @@ async function refreshSalesNews() {
   return added;
 }
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
-route('GET', '/api/admin/news/weekly', (ctx) => { needAdmin(ctx); const w = weeklyNews(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(); return { readers: weeklyReaders().length, asked: q('SELECT COUNT(*) c FROM users WHERE news_emails=1 AND disabled=0').get().c, preview: w, last: last ? JSON.parse(last.json) : null }; });
+route('GET', '/api/admin/news/weekly', (ctx) => { needAdmin(ctx); const w = weeklyNews(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(); return { readers: weeklyReaders().length, asked: q('SELECT COUNT(*) c FROM users WHERE news_emails=1 AND disabled=0').get().c, preview: w, records: recordsNews(30), last: last ? JSON.parse(last.json) : null }; });
 // One copy of this week's email to one address, to see it in a real inbox. Nothing is recorded, so the Tuesday send is unaffected.
 route('POST', '/api/admin/news/weekly/test', async (ctx) => {
   const u = needAdmin(ctx), b = await readJson(ctx.req), email = line(b.email, 160).toLowerCase();
   if (!isEmail(email)) bad('Enter the address to send the test to.');
   rateLimit(`weeklytest:${u.id}`, 6, 86400000);
-  const w = weeklyNews(); if (!w) bad('There is no news from the last seven days to send.');
+  const w = b.which === 'records' ? recordsNews(30) : weeklyNews(); if (!w) bad('There is nothing recent to send for that email.');
   const stop = `${CFG.baseUrl}/alerts`;
-  sendEmail(email, `[Test] ${w.subject}`, `${w.text}\n\n--\nThis is a test copy of the weekly ${CFG.siteName} email.`, undefined, w.html.replace('{{STOP}}', h(stop)));
+  sendEmail(email, `[Test] ${w.subject}`, `${w.text}\n\n--\nThis is a test copy of a ${CFG.siteName} news email.`, undefined, w.html.replace('{{STOP}}', h(stop)));
   return { ok: true, subject: w.subject, emailing: !!CFG.resendKey };
 });
 route('POST', '/api/admin/news/weekly', (ctx) => { const u = needAdmin(ctx); rateLimit(`weekly:${u.id}`, 3, 86400000); return sendWeeklyNews(true); });
@@ -2300,6 +2320,7 @@ if (require.main === module) {
     try { broadcastDeals(); } catch (e) { console.error(e); }
     sendDigests().catch((e) => console.error(e));
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
+    try { sendRecordsNews(); } catch (e) { console.error('[records email]', e); }
     checkFeeds().catch((e) => console.error(e));
     (async () => { if (rankingsDue()) await refreshRankings(); if (tapesDue()) await refreshTapes(); })().catch((e) => console.error(e));
     if (CFG.autoNews && !q("SELECT 1 FROM news WHERE kind='loan'").get()) refreshLoansNews().catch((e) => console.error(e)); // the first financing stories do not wait for the daily news run
@@ -2317,7 +2338,7 @@ if (require.main === module) {
         const now = await nyc.feedState(), row = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), was = row ? JSON.parse(row.json) : {};
         q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('feedstate', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ ...now, checked_at: new Date().toISOString() }));
         if (!row) return; // first look: nothing to compare with
-        if (now.register_through && now.register_through !== was.register_through) { console.log('[feeds] register moved to', now.register_through); await refreshTapes(); await refreshSalesNews(); await refreshLoansNews(); refreshRankings().catch((e) => console.error(e)); }
+        if (now.register_through && now.register_through !== was.register_through) { console.log('[feeds] register moved to', now.register_through); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('recordsdue', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ through: now.register_through, at: new Date(Date.now() + 26 * 3600000).toISOString() })); await refreshTapes(); await refreshSalesNews(); await refreshLoansNews(); refreshRankings().catch((e) => console.error(e)); }
         if (now.filings_newest && now.filings_newest !== was.filings_newest) { console.log('[feeds] new filings', now.filings_newest); await refreshFilingsNews(); }
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
@@ -2330,4 +2351,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
