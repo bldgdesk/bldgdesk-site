@@ -2139,7 +2139,9 @@ function namedHeadline(n, x) {
   else if (n.kind === 'sale' && !/ sells? for /.test(t) && (m = t.match(/^.+? sells (.+) for (\$[\d.,]+[KMB]?)(.*)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
   else if (n.kind === 'loan' && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) to .+ on (.+)$/))) t = `${m[1]} lends ${m[2]} on ${m[3]}`;
   if (n.kind === 'sale' && (m = t.match(/^(.+) sells? for (\$[\d.,]+[KMB]?)(.*)$/))) {
-    const b = of('Buyer'), sl = of('Seller');
+    let b = of('Buyer'), sl = of('Seller');
+    // The same firm on both sides is a transfer between its own companies: name the companies, not the firm twice.
+    if (b && sl && b === sl) { const nm = (side) => { const y = (x.parties || []).find((p) => p.side === side); return y ? titleCase(y.person ? nyc.personName(y.name) : y.name) : ''; }; b = nm('Buyer'); sl = nm('Seller'); }
     const tries = b ? [`${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}${m[3]}`, `${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}`, `${b} buys ${m[1]} for ${m[2]}`] : sl ? [`${sl} sells ${m[1]} for ${m[2]}${m[3]}`, `${sl} sells ${m[1]} for ${m[2]}`] : [];
     out = tries.find((h) => h.length <= 150) || tries.find((h) => h.length <= 190) || '';
   }
@@ -2600,6 +2602,7 @@ if (require.main === module) {
     setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); // the register store fills in the background
     setTimeout(() => refreshDue().catch(() => {}), 240000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
+    try { for (const n of q("SELECT * FROM news WHERE kind IN ('sale','loan') AND extra LIKE '{%'").all()) { const h2 = namedHeadline(n, JSON.parse(n.extra)); if (h2) q('UPDATE news SET title=? WHERE id=?').run(h2, n.id); } } catch (e) { console.error('[headlines]', e.message); }
     try { for (const r of q("SELECT id, body FROM news WHERE kind IN ('sale','loan','filing')").all()) { const b = plainBody(r.body); if (b !== r.body) q('UPDATE news SET body=? WHERE id=?').run(b, r.id); } } catch (e) { console.error('[news wording]', e.message); }
     setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":16,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
