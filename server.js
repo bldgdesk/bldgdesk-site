@@ -240,7 +240,7 @@ function currentUser(req) {
 const publicUser = (u) => u && {
   id: u.id, email: u.email, name: u.name, company: u.company, phone: u.phone, role: u.role, license_no: u.license_no, plan: u.plan,
   email_verified: !!u.email_verified, totp_enabled: !!u.totp_enabled, all_cash: !!u.all_cash, buyer_profile: u.buyer_profile || '',
-  pof_verified: !!u.pof_verified, ref_code: u.ref_code, deal_emails: u.deal_emails !== 0,
+  pof_verified: !!u.pof_verified, ref_code: u.ref_code, deal_emails: u.deal_emails !== 0, news_emails: !!u.news_emails,
   whatsapp: !!u.wa_phone, whatsapp_deals: !!u.wa_phone && !!u.wa_optin_at, whatsapp_ending: u.wa_phone ? String(u.wa_phone).slice(-4) : '',
 };
 const needUser = (ctx) => ctx.user || bad('Sign in to continue.', 401);
@@ -438,6 +438,35 @@ function broadcastDeals() {
   }
   return out;
 }
+// The weekly email: the week's recorded sales and filed plans, with any new deals first. Sent on Tuesdays to people who asked for it.
+function weeklyNews() {
+  const deals = q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND published_at > datetime('now','-7 days') ORDER BY published_at DESC LIMIT 5`).all();
+  const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT ?`).all(kind, n);
+  const sales = pick('sale', 10), filings = pick('filing', 10), reports = pick('report', 5);
+  if (!sales.length && !filings.length && !reports.length) return null;
+  const items = (rows) => rows.map((r) => `${r.title}\n${CFG.baseUrl}/news/${r.id}`).join('\n\n');
+  const day = new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
+  const parts = [`${CFG.siteName} weekly: New York building sales and filed plans\nWeek ending ${day}`,
+    deals.length ? `NEW OFF-MARKET DEALS\n\n${deals.map((l) => `${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, usd(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n${CFG.baseUrl}${dealPath(l)}`).join('\n\n')}\n\nThe address, documents and seller open after you sign that deal's confidentiality agreement.` : '',
+    sales.length ? `RECORDED SALES\n\n${items(sales)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
+    `All news: ${CFG.baseUrl}/news\nAll deals: ${CFG.baseUrl}/deals`].filter(Boolean);
+  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}${deals.length ? `, ${deals.length} new ${deals.length === 1 ? 'deal' : 'deals'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length, deals: deals.length };
+}
+const weeklyReaders = () => q("SELECT * FROM users WHERE disabled=0 AND news_emails=1 AND email NOT LIKE ?").all(`%@${WA_ONLY}`).filter(canEmail);
+function sendWeeklyNews(force) {
+  const now = new Date(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(), since = last ? Date.now() - Date.parse(JSON.parse(last.json).sent_at) : Infinity;
+  // Tuesday morning in New York (13:00 to 23:00 UTC), at most once in six days.
+  if (!force && (now.getUTCDay() !== 2 || now.getUTCHours() < 13 || since < 6 * 86400000)) return { sent: 0, skipped: true };
+  const w = weeklyNews(); if (!w) return { sent: 0, empty: true };
+  const readers = weeklyReaders();
+  for (const u of readers) {
+    const stop = `${unsubLink(u)}&t=news`;
+    sendEmail(u.email, w.subject, `${w.text}\n\n--\nYou get this because you asked for the weekly ${CFG.siteName} email.\nStop it: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
+      { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+  }
+  q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('newsweekly', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ sent_at: now.toISOString(), readers: readers.length }));
+  return { sent: readers.length, subject: w.subject };
+}
 function expireListings() {
   for (const l of q("SELECT * FROM listings WHERE status='live' AND expiry_warned=0 AND COALESCE(confirmed_at, published_at) < datetime('now', ?)").all(`-${Math.max(1, CFG.listingDays - 7)} days`)) {
     q("UPDATE listings SET expiry_warned=1, warned_at=datetime('now') WHERE id=?").run(l.id);
@@ -593,7 +622,7 @@ route('POST', '/api/auth/verify', async (ctx) => {
   q('UPDATE users SET email_verified=1 WHERE id=?').run(uid);
   const u = q('SELECT * FROM users WHERE id=?').get(uid), opened = applyPending(u);
   // A subscriber who has just proved the address is theirs can connect WhatsApp from the same page.
-  return { ok: true, subscriber: !!u.lite, opened: opened.map((l) => ({ path: dealPath(l), title: l.title })), whatsapp: u.lite && !u.wa_phone ? waJoin(u) : null };
+  return { ok: true, news: !!u.news_emails, subscriber: !!u.lite, opened: opened.map((l) => ({ path: dealPath(l), title: l.title })), whatsapp: u.lite && !u.wa_phone ? waJoin(u) : null };
 });
 // A signature given while creating the account takes effect when the email is confirmed.
 function applyPending(u) {
@@ -620,19 +649,20 @@ function waJoin(u) {
   let pic = null; try { pic = qr.path(link); } catch { /* the button still works without the picture */ }
   return { code, link, qr: pic, minutes: 30 };
 }
-function subscribe(ctx, email, source) {
+function subscribe(ctx, email, source, news) {
   const ex = q('SELECT * FROM users WHERE email=?').get(email);
   if (ex && !ex.lite) return { member: true };
   if (ex) {
     const mine = subUser(ctx);
     if (!ex.email_verified && CFG.requireVerified) { rateLimit(`sub-acct:${email}`, 3, 3600000); sendVerification(ex, `start getting new ${CFG.siteName} deals`); }
-    return { u: ex, confirm: CFG.requireVerified && !ex.email_verified, own: !!mine && mine.id === ex.id };
+    const own = !!mine && mine.id === ex.id; if (news && own) q('UPDATE users SET news_emails=1 WHERE id=?').run(ex.id);
+    return { u: ex, confirm: CFG.requireVerified && !ex.email_verified, own };
   }
   const key = crypto.randomBytes(24).toString('hex');
-  const id = Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, lite, lite_key, source) VALUES (?,?, '', 'buyer', ?, ?, 1, ?, ?)")
-    .run(email, hashPassword(crypto.randomBytes(24).toString('hex')), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), sha(key), line(source, 40)).lastInsertRowid);
+  const id = Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, lite, lite_key, source, news_emails) VALUES (?,?, '', 'buyer', ?, ?, 1, ?, ?, ?)")
+    .run(email, hashPassword(crypto.randomBytes(24).toString('hex')), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), sha(key), line(source, 40), news ? 1 : 0).lastInsertRowid);
   const u = q('SELECT * FROM users WHERE id=?').get(id);
-  if (CFG.requireVerified) sendVerification(u, `start getting new ${CFG.siteName} deals`);
+  if (CFG.requireVerified) sendVerification(u, news ? `start getting the weekly ${CFG.siteName} email` : `start getting new ${CFG.siteName} deals`);
   ctx.res.setHeader('Set-Cookie', `sub=${key}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${CFG.secureCookie ? '; Secure' : ''}`);
   return { u, confirm: CFG.requireVerified, own: true };
 }
@@ -640,11 +670,12 @@ route('POST', '/api/subscribe', async (ctx) => {
   rateLimit(`sub:${ctx.ip}`, 8, 3600000);
   const b = await readJson(ctx.req), email = line(b.email, 160).toLowerCase();
   if (!isEmail(email)) bad('Enter a valid email address.', 400, { field: 'email' });
-  const r = subscribe(ctx, email, b.source);
+  const r = subscribe(ctx, email, b.source, !!b.news);
   if (r.member) return { ok: true, member: true };
-  return { ok: true, confirm: r.confirm, email, whatsapp: r.own && !r.u.wa_phone ? waJoin(r.u) : null };
+  return { ok: true, confirm: r.confirm, email, news: !!b.news, whatsapp: r.own && !r.u.wa_phone ? waJoin(r.u) : null };
 });
-route('GET', '/api/subscribe', (ctx) => { const u = subUser(ctx); return u ? { subscribed: true, email: u.email, confirmed: !!u.email_verified || !CFG.requireVerified, whatsapp: !!u.wa_phone && !!u.wa_optin_at } : { subscribed: false }; });
+route('GET', '/api/subscribe', (ctx) => { const u = subUser(ctx); return u ? { subscribed: true, email: u.email, news: !!u.news_emails, confirmed: !!u.email_verified || !CFG.requireVerified, whatsapp: !!u.wa_phone && !!u.wa_optin_at } : { subscribed: false }; });
+route('POST', '/api/subscribe/news', async (ctx) => { const u = subUser(ctx) || bad('Enter your email first.', 401); q('UPDATE users SET news_emails=? WHERE id=?').run((await readJson(ctx.req)).on === false ? 0 : 1, u.id); return { ok: true }; });
 route('POST', '/api/subscribe/whatsapp', (ctx) => { const u = subUser(ctx) || bad('Enter your email first.', 401); rateLimit(`wacode:${u.id}`, 10, 3600000); return { whatsapp: waJoin(u) }; });
 
 route('POST', '/api/auth/resend-verification', (ctx) => {
@@ -879,8 +910,9 @@ route('POST', '/api/admin/whatsapp/requests/(\\d+)', (ctx, id) => { needAdmin(ct
 const unsubscribe = (ctx) => {
   const p = ctx.url.searchParams, u = q('SELECT id, unsub_key FROM users WHERE id=?').get(Number(p.get('u')) || 0), k = String(p.get('k') || '');
   if (!u || !u.unsub_key || k.length !== u.unsub_key.length || !crypto.timingSafeEqual(Buffer.from(k), Buffer.from(u.unsub_key))) bad('That link is not valid. Sign in and turn the emails off under Dashboard, Account.', 400);
-  q('UPDATE users SET deal_emails=0 WHERE id=?').run(u.id);
-  return { ok: true };
+  const news = p.get('t') === 'news';
+  q(`UPDATE users SET ${news ? 'news_emails' : 'deal_emails'}=0 WHERE id=?`).run(u.id);
+  return { ok: true, news };
 };
 route('GET', '/api/unsubscribe', unsubscribe);
 route('POST', '/api/unsubscribe', unsubscribe);
@@ -898,6 +930,7 @@ route('PATCH', '/api/me', async (ctx) => {
     if (String(b.new_password).length < 10) bad('Use a password of at least 10 characters.');
   }
   q('UPDATE users SET name=?, company=?, phone=?, all_cash=?, buyer_profile=?, deal_emails=? WHERE id=?').run(name, line(b.company, 120), line(b.phone, 40), b.all_cash ? 1 : 0, str(b.buyer_profile, 1500), b.deal_emails === undefined ? u.deal_emails : (b.deal_emails ? 1 : 0), u.id);
+  if (b.news_emails !== undefined) q('UPDATE users SET news_emails=? WHERE id=?').run(b.news_emails ? 1 : 0, u.id);
   if (b.new_password) {
     q('UPDATE users SET pass_hash=? WHERE id=?').run(await hashPasswordAsync(String(b.new_password)), u.id);
     dropOtherSessions(ctx, u.id); // anyone else signed in to this account is signed out
@@ -1861,6 +1894,8 @@ async function refreshSalesNews() {
   return added;
 }
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
+route('GET', '/api/admin/news/weekly', (ctx) => { needAdmin(ctx); const w = weeklyNews(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(); return { readers: weeklyReaders().length, asked: q('SELECT COUNT(*) c FROM users WHERE news_emails=1 AND disabled=0').get().c, preview: w, last: last ? JSON.parse(last.json) : null }; });
+route('POST', '/api/admin/news/weekly', (ctx) => { const u = needAdmin(ctx); rateLimit(`weekly:${u.id}`, 3, 86400000); return sendWeeklyNews(true); });
 route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() + await refreshFilingsNews() }; });
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
 
@@ -2072,6 +2107,7 @@ if (require.main === module) {
     try { expireListings(); } catch (e) { console.error(e); }
     try { broadcastDeals(); } catch (e) { console.error(e); }
     sendDigests().catch((e) => console.error(e));
+    try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
@@ -2083,4 +2119,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };

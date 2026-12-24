@@ -160,6 +160,7 @@ function open(dataDir) {
     db.prepare("UPDATE offers SET status='superseded' WHERE id=?").run(o.id);
     db.prepare("INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes, by) VALUES (?,?,?,?,?,?,?,?,'seller')").run(o.listing_id, o.buyer_id, o.counter_price || o.price, o.deposit, o.dd_days, o.closing_days, o.financing, o.counter_note || '');
   }
+  addCol('users', 'news_emails', 'INTEGER NOT NULL DEFAULT 0');
   addCol('users', 'lite', 'INTEGER NOT NULL DEFAULT 0'); addCol('users', 'lite_key', "TEXT DEFAULT ''"); addCol('users', 'source', "TEXT DEFAULT ''"); addCol('users', 'google_sub', "TEXT DEFAULT ''");
   db.exec(`
   CREATE TABLE IF NOT EXISTS pending_ndas (
