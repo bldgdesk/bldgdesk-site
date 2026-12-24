@@ -2138,6 +2138,31 @@ route('GET', '/api/rents/([a-z0-9-]{2,80})', (ctx, slug) => {
   const d = cacheGet('rents') || bad('Rent figures are still loading.', 404), a = d.areas.find((x) => rents.keyOf(x.name).replace(/ /g, '-') === slug) || bad('No rent figures for that area.', 404);
   return { through: d.through, area: { ...rents.summary(a), series: { rent: a.rent, inventory: a.inventory, cuts: a.cuts } } };
 });
+// A rent report for one building: the city's record of the building beside asking rents in its neighborhood.
+route('GET', '/api/rent-find', async (ctx) => {
+  const text = str(ctx.url.searchParams.get('q'), 120); if (text.length < 4) bad('Enter a street address in New York City.');
+  rateLimit(`rentfind:${ctx.ip}`, 60, 3600000);
+  const hits = await cached(`search:${text.toLowerCase().replace(/\s+/g, ' ')}`, () => nyc.search(text));
+  return { results: hits.slice(0, 5).map((h) => ({ label: h.label, borough: h.borough, bbl: h.bbl })) };
+});
+route('GET', '/api/rents/building/(\\d{10})', async (ctx, bbl) => {
+  rateLimit(`rentrep:${ctx.ip}`, 60, 3600000);
+  const d = cacheGet('rents') || bad('Rent figures are still loading.', 404), boro = nyc.BORO[bbl[0]] || '';
+  const b = await cached(`rentlot:${bbl}`, async () => {
+    const p = (await nyc.plutoLots([bbl], 'bbl,address,bldgclass,unitsres,unitstotal,bldgarea,resarea,yearbuilt,numfloors,zipcode')).get(bbl); if (!p) return { none: true };
+    let hood = ''; try { const hits = await nyc.search(`${p.address}, ${boro}`); hood = (hits.find((h) => h.bbl === bbl) || hits[0] || {}).hood || ''; } catch { hood = ''; }
+    return { address: p.address || '', cls: p.bldgclass || '', units: Number(p.unitsres) || 0, sqft: Number(p.bldgarea) || 0, res_sqft: Number(p.resarea) || 0, year: Number(p.yearbuilt) || 0, floors: Number(p.numfloors) || 0, zip: p.zipcode || '', hood };
+  });
+  if (!b || b.none) bad('That building was not found on the city tax map.', 404);
+  const a = rents.areaFor(d, b.hood, boro) || bad('No rent figures for that area.', 404), sum = rents.summary(a);
+  const avg = b.units && b.res_sqft ? Math.round(b.res_sqft / b.units) : 0, SIZE = { studio: 500, one: 750, two: 1050, three: 1400 }; // gross area per apartment, common space included
+  const likely = avg ? Object.keys(SIZE).filter((k) => sum.rent[k]).sort((x, y) => Math.abs(SIZE[x] - avg) - Math.abs(SIZE[y] - avg))[0] || '' : '';
+  const gross = {}; for (const k of Object.keys(sum.rent)) gross[k] = b.units ? Math.round(sum.rent[k].value * b.units * 12) : null;
+  return { through: d.through, bbl,
+    building: { address: titleCase(b.address), borough: boro, zip: b.zip, type: nyc.classLabel(b.cls), units: b.units, sqft: b.sqft, res_sqft: b.res_sqft, year: b.year, floors: b.floors, avg_sqft: avg, may_be_regulated: b.units >= 6 && b.year > 0 && b.year < 1974 },
+    area: { ...sum, series: { rent: a.rent, inventory: a.inventory, cuts: a.cuts } }, likely, gross,
+    per_sqft: likely && avg ? Math.round((sum.rent[likely].value * 12 / avg) * 100) / 100 : null };
+});
 route('POST', '/api/admin/rents/refresh', async (ctx) => { needAdmin(ctx); await refreshRents(true); const d = cacheGet('rents'); return { areas: d ? d.areas.length : 0, through: d ? d.through : '', errors: d ? d.errors : (cacheGet('rentserr') || {}).errors }; });
 // Loans recorded five, seven and ten years ago: the terms most commercial mortgages are written for, so the ones most likely to be
 // refinanced or repaid soon. The page says when each was recorded; it does not claim to know a maturity date.

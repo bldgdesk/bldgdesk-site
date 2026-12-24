@@ -42,7 +42,7 @@ async function search(text) {
   return (d.features || []).map((f) => {
     const p = f.properties || {}, pad = (p.addendum && p.addendum.pad) || {};
     const bin = String(pad.bin || '');
-    return { label: String(p.label || p.name || '').slice(0, 200), borough: String(p.borough || '').slice(0, 40), zip: String(p.postalcode || '').slice(0, 10), bbl: String(pad.bbl || ''), bin: validBin(bin) ? bin : '' };
+    return { label: String(p.label || p.name || '').slice(0, 200), borough: String(p.borough || '').slice(0, 40), zip: String(p.postalcode || '').slice(0, 10), bbl: String(pad.bbl || ''), bin: validBin(bin) ? bin : '', hood: String(p.neighbourhood || '').slice(0, 80) };
   }).filter((x) => validBbl(x.bbl));
 }
 
