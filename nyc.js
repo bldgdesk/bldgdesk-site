@@ -559,8 +559,9 @@ async function newsExtra(bbl, kind, docId) {
     const hit = p.for && cos.find((y) => NORM(y.name) === NORM(p.for) || (NORM(p.for).length > 5 && NORM(y.address).includes(NORM(p.for))));
     if (hit) { p.tie = 'party'; p.side = hit.side; continue; }
     if (!p.date || !docDate || yearsApart(p.date, docDate) > 3) continue;
-    if (kind === 'sale' && p.source === 'Housing registration' && p.date < docDate && cos.some((y) => y.side === 'Seller')) { p.tie = 'lot'; p.side = 'Seller'; }
-    if (kind === 'loan' && !deal.with_sale && cos.some((y) => y.side === 'Borrower')) { p.tie = 'lot'; p.side = 'Borrower'; }
+    // A filing on the lot belongs to whoever owned it that day. It is put on the seller's side only when it was made after the
+    // seller's own purchase and before this sale. On a loan it is never assumed to be the borrower's: the building may have changed hands since.
+    if (kind === 'sale' && p.source === 'Housing registration' && p.date < docDate && (!deal.prior_sale || p.date >= deal.prior_sale.date) && cos.some((y) => y.side === 'Seller')) { p.tie = 'lot'; p.side = 'Seller'; }
   }
   for (const side of kind === 'loan' ? ['Borrower', 'Lender'] : kind === 'sale' ? ['Buyer', 'Seller'] : []) {
     const y = cos.find((c) => c.side === side); if (!y || !y.address || people.some((p) => p.side === side)) continue;
