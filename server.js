@@ -717,7 +717,9 @@ route('POST', '/api/me/whatsapp/code', (ctx) => {
   rateLimit(`wacode:${u.id}`, 10, 3600000);
   let code; do { code = String(crypto.randomInt(100000, 1000000)); } while (q("SELECT 1 FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes')").get(code));
   q("UPDATE users SET wa_code=?, wa_code_at=datetime('now') WHERE id=?").run(code, u.id);
-  return { code, link: `https://wa.me/${wa.NUMBER}?text=${encodeURIComponent(`JOIN ${code}`)}`, minutes: 30 };
+  const link = `https://wa.me/${wa.NUMBER}?text=${encodeURIComponent(`JOIN ${code}`)}`;
+  let code2d = null; try { code2d = qr.path(link); } catch { /* the button still works without the picture */ }
+  return { code, link, qr: code2d, minutes: 30 };
 });
 route('DELETE', '/api/me/whatsapp', (ctx) => {
   const u = needUser(ctx); q("UPDATE users SET wa_phone='', wa_optin_at=NULL, wa_code='', wa_code_at=NULL WHERE id=?").run(u.id);
@@ -1727,7 +1729,7 @@ function prerender(pathname) {
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|alerts|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
 function serveStatic(req, res, pathname) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
