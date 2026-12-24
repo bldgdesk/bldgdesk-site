@@ -74,7 +74,7 @@ const opts = (arr, sel, any) => (any ? `<option value="">${any}</option>` : '') 
 
 function nav() {
   const here = location.pathname;
-  const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/data' && (here.startsWith('/property') || here.startsWith('/nyc/') || ['/air-rights', '/rankings', '/distressed', '/lender-match', '/map'].includes(here)));
+  const cur = (href) => here === href || here.startsWith(href + '/') || (href === '/data' && (here.startsWith('/property') || here.startsWith('/nyc/') || ['/transactions', '/loans', '/air-rights', '/rankings', '/distressed', '/lender-match', '/map'].includes(here)));
   const a = (href, text) => `<a href="${href}"${cur(href) ? ' aria-current="page"' : ''}>${text}</a>`;
   // Four sections on the left; listing and the account on the right. Markets, forum and pricing live in the footer.
   const dash = `<a href="/dashboard"${cur('/dashboard') || cur('/admin') ? ' aria-current="page"' : ''}>Dashboard${S.unread ? `<span class="dot" aria-label="${plural(S.unread, 'unread alert', 'unread alerts')}">${S.unread}</span>` : ''}</a>`;
@@ -1172,15 +1172,56 @@ async function newsItem(id) {
 }
 async function dataPage() {
   const tile = (href, title, text) => `<a class="tile" href="${href}"><b>${title}</b><span>${text}</span></a>`;
-  main.innerHTML = `<h1>Data</h1><p class="lede">Market intelligence on every lot in New York City, read live from city and state records.</p>
-  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.')}
+  const d = await api('GET', '/api/nyc/overview').catch(() => null), ppsf = (v) => (v ? `$${Number(v).toLocaleString('en-US')}` : '—');
+  const tot = d && d.boroughs.length ? d.boroughs.filter((x) => x.month === d.month) : [];
+  const names = (title, rows, what) => (rows.length ? `<div><h3>${title}</h3><table class="list"><tbody>${rows.map((x, i) => `<tr><td class="muted">${i + 1}</td><td>${esc(titleCase(x.name))}<div class="muted small">${plural(x.count, what, `${what}s`)}</div></td><td class="right"><b>${short(x.volume)}</b></td></tr>`).join('')}</tbody></table></div>` : '');
+  const heads = (title, rows) => (rows.length ? `<div><h3>${title}</h3><table class="list"><tbody>${rows.map((x) => `<tr><td><a href="/news/${x.id}">${esc(x.title)}</a></td><td class="right muted small nowrap">${day(x.created_at)}</td></tr>`).join('')}</tbody></table></div>` : '');
+  main.innerHTML = `<h1>Data</h1><p class="lede">What is selling, who is buying and lending, and what is being built in New York City, read from city and state records.</p>
+  <form id="dq" class="lookup" role="search"><label for="dqa">Look up any New York City building</label><div><input id="dqa" name="q" placeholder="Address, such as 350 5th Avenue, Manhattan" autocomplete="off" required><button class="btn" type="submit">Look up</button></div><p class="hint">Ownership, every deed and mortgage, violations, permits, liens, nearby sales and unused floor area.</p></form>
+  ${d && d.boroughs.length ? `<h2>Building sales, ${ym(d.month)}</h2>
+  <div class="scroll"><table class="list"><thead><tr><th>Borough</th><th class="right">Sales</th><th class="right">Total volume</th><th class="right">Median price</th><th class="right">Median per sq ft</th></tr></thead><tbody>
+  ${d.boroughs.map((x) => `<tr data-href="/nyc/${x.slug}"><td><a href="/nyc/${x.slug}">${esc(x.name)}</a>${x.month !== d.month ? ` <span class="muted small">${ym(x.month)}</span>` : ''}</td><td class="right">${x.sales.toLocaleString('en-US')}</td><td class="right">${short(x.volume)}</td><td class="right">${short(x.median_price)}</td><td class="right">${ppsf(x.median_ppsf)}</td></tr>`).join('')}
+  ${tot.length > 1 ? `<tr class="total"><td><b>New York City</b></td><td class="right"><b>${tot.reduce((t, x) => t + x.sales, 0).toLocaleString('en-US')}</b></td><td class="right"><b>${short(tot.reduce((t, x) => t + x.volume, 0))}</b></td><td></td><td></td></tr>` : ''}</tbody></table></div>
+  <p class="muted small">Apartment, mixed-use, retail, office, industrial and hotel buildings and development sites above $250,000, from the Department of Finance sales file. Each borough's page has a year of monthly figures.</p>
+  ${d.top_sales.length ? `<h2>Largest sales, ${ym(d.month)}</h2><div class="scroll"><table class="list"><thead><tr><th>Address</th><th>Borough</th><th>Kind</th><th>Date</th><th class="right">Price</th></tr></thead><tbody>${d.top_sales.map((x) => `<tr><td>${S.me ? lotLink({ ...x, address: titleCase(x.address) }) : esc(titleCase(x.address))}<div class="muted small">${esc(titleCase(x.neighborhood))}</div></td><td>${esc(x.borough)}</td><td>${esc(x.type)}</td><td class="nowrap">${esc(x.date)}</td><td class="right"><b>${money(x.price)}</b></td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${d.deeds.length ? `<h2>Latest transactions</h2>${docTable(d.deeds, false)}<p class="small"><a href="/transactions"><b>See every transaction</b></a> <span class="muted">search by buyer, seller, borough and price</span></p>` : ''}
+  ${d.loans.length ? `<h2>Latest loans</h2>${docTable(d.loans, true)}<p class="small"><a href="/loans"><b>See every loan</b></a> <span class="muted">search by lender, borrower, borough and amount</span></p>` : ''}
+  ${d.lenders.length || d.buyers.length ? `<h2>Most active, past 12 months</h2><div class="cols">${names('Lenders', d.lenders, 'mortgage')}${names('Buyers', d.buyers, 'purchase')}</div><p class="small"><a href="/rankings">The full lists of lenders, buyers and sellers</a> <span class="muted">from recorded deeds and mortgages</span></p>` : ''}
+  ${d.sales_news.length || d.filings.length ? `<h2>Just recorded</h2><div class="cols">${heads('Sales', d.sales_news)}${heads('Filed plans', d.filings)}</div><p class="small"><a href="/news">All news</a></p>` : ''}` : ''}
+  <h2>Tools</h2>
+  <div class="tiles">${tile('/transactions', 'Transactions', 'Every building sale of $2 million or more as it is recorded: property, seller, buyer and price.')}
+  ${tile('/loans', 'Loans', 'Every mortgage of $2 million or more as it is recorded: property, borrower, lender and amount.')}
+  ${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.')}
   ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.')}
-  ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
   ${tile('/lender-match', 'Find a lender', 'Lenders ranked by the loans they have recorded on property like yours, with the loans that prove it.')}
+  ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
   ${tile('/distressed', 'Distressed buildings', 'Buildings on the most recent city tax lien sale list, by borough.')}
   ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}</div>
-  <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
-  <p class="muted small">Sources: NYC Department of Finance (ACRIS, rolling sales, lien sale lists), City Planning (PLUTO), Buildings, Housing Preservation and Development, and the New York Department of State. Recorded sales and filed plans are written up each day in <a href="/news">News</a>.</p>`;
+  <p class="muted small">Sources: NYC Department of Finance (ACRIS, rolling sales, lien sale lists), City Planning (PLUTO), Buildings, Housing Preservation and Development, and the New York Department of State.</p>`;
+  $('#dq').addEventListener('submit', (e) => { e.preventDefault(); const v = $('#dqa').value.trim(); if (v) go(`/property?q=${encodeURIComponent(v)}`); });
+}
+// Transactions and loans: the latest deeds and mortgages recorded against whole buildings.
+const partyText = (p, none) => { const out = p.names.map((x) => esc(titleCase(x))); if (p.people) out.push(p.names.length ? `and ${plural(p.people, 'individual', 'individuals')}` : none); return out.join(', ') || none; };
+const docRow = (x, loan) => `<tr><td class="nowrap small">${esc(x.recorded)}</td><td>${S.me && x.bbl ? lotLink({ bbl: x.bbl, address: titleCase(x.address) }) : esc(titleCase(x.address))}${x.lots > 1 ? ` <span class="muted small">and ${x.lots - 1} more ${x.lots === 2 ? 'lot' : 'lots'}</span>` : ''}<div class="muted small">${esc(x.borough)}${x.type && x.type !== 'property' ? ` | ${esc(x.type)}` : ''}${x.units ? ` | ${x.units} units` : ''}</div></td><td>${partyText(x.from, loan ? 'Individual borrower' : 'Private seller')}</td><td>${partyText(x.to, loan ? 'Private lender' : 'Private buyer')}</td><td class="right"><b>${short(x.amount)}</b></td></tr>`;
+const docTable = (rows, loan) => `<div class="scroll"><table class="list"><thead><tr><th>Recorded</th><th>Property</th><th>${loan ? 'Borrower' : 'Seller'}</th><th>${loan ? 'Lender' : 'Buyer'}</th><th class="right">${loan ? 'Loan amount' : 'Price'}</th></tr></thead><tbody>${rows.map((x) => docRow(x, loan)).join('') || '<tr><td colspan="5" class="muted">Nothing matches. Widen the filters.</td></tr>'}</tbody></table></div>`;
+async function tapePage(which) {
+  if (needLogin()) return;
+  const loan = which === 'loans', title = loan ? 'Loans' : 'Transactions', r = await api('GET', `/api/nyc/tape/${loan ? 'loans' : 'deeds'}`);
+  const other = `<a href="${loan ? '/transactions' : '/loans'}">${loan ? 'Transactions' : 'Loans'}</a>`;
+  if (r.building) { main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / ${title}</p><h1>${title}</h1><div class="empty"><h3>The list is being built</h3><p class="muted">The first build reads the latest recorded ${loan ? 'mortgages' : 'deeds'} from the city register and takes a minute or two. Reload this page shortly.</p></div>`; return; }
+  const p = new URLSearchParams(location.search), g = (k) => p.get(k) || '';
+  const want = (x) => (!g('borough') || x.borough === g('borough')) && (!g('min') || x.amount >= Number(g('min'))) && (!g('q') || `${x.address} ${x.from.names.join(' ')} ${x.to.names.join(' ')} ${x.type}`.toLowerCase().includes(g('q').toLowerCase()));
+  const rows = r.rows.filter(want);
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / ${title}</p><h1>${title}</h1>
+  <p class="muted">${loan ? 'Mortgages' : 'Building sales'} of ${money(r.min)} or more recorded in the New York City register since ${day(`${r.from} 00:00:00`)}, newest first. Whole buildings and sites only: condo and co-op units and one- and two-family houses are left out. Companies are named as recorded; individuals are not named. Rebuilt daily. See also ${other}.</p>
+  <form class="filters" id="tf"><div class="wide"><label for="tq">Search</label><input id="tq" name="q" value="${esc(g('q'))}" placeholder="Street, ${loan ? 'lender or borrower' : 'buyer or seller'}"></div>
+    <div><label for="tb">Borough</label><select id="tb" name="borough">${opts(['Manhattan', 'Brooklyn', 'Queens', 'Bronx', 'Staten Island'], g('borough'), 'All')}</select></div>
+    <div><label for="tm">${loan ? 'Loan' : 'Price'} of at least</label><select id="tm" name="min">${opts([['5000000', '$5M'], ['10000000', '$10M'], ['25000000', '$25M'], ['50000000', '$50M'], ['100000000', '$100M']], g('min'), 'Any')}</select></div>
+    <div class="row"><button class="btn" type="submit">Apply</button><a href="/${which}">Clear</a></div></form>
+  <div class="pager"><span class="muted small">${plural(rows.length, loan ? 'loan' : 'sale', loan ? 'loans' : 'sales')}, ${short(rows.reduce((t, x) => t + (x.amount || 0), 0))} in total</span></div>
+  ${docTable(rows, loan)}
+  ${r.full ? '' : `<p class="note">The free plan shows the newest 25 of ${r.total}. <a href="/pricing">Pro shows them all.</a></p>`}`;
+  $('#tf').addEventListener('submit', (e) => { e.preventDefault(); const n = new URLSearchParams(); for (const [k, v] of Object.entries(formData(e.target))) if (v) n.set(k, v); go(`/${which}${n.toString() ? `?${n}` : ''}`); });
 }
 async function buildingPage(bbl) {
   let b; try { b = (await api('GET', `/api/buildings/${bbl}`)).building; } catch { main.innerHTML = '<div class="empty"><h1>Building page not found</h1><p class="muted">We publish a page for a building once a recorded sale or a filed plan has been written up.</p><a class="btn" href="/news">See the news</a></div>'; return; }
@@ -1457,7 +1498,7 @@ async function alertsPage() {
 
 // ------------------------------------------------------------ router
 const routes = [
-  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)(?:-[a-z0-9-]*)?$/, deal], [/^\/about$/, aboutPage], [/^\/building\/(\d{10})$/, buildingPage], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
+  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)(?:-[a-z0-9-]*)?$/, deal], [/^\/about$/, aboutPage], [/^\/transactions$/, () => tapePage('transactions')], [/^\/loans$/, () => tapePage('loans')], [/^\/building\/(\d{10})$/, buildingPage], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
   [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
