@@ -2092,6 +2092,25 @@ route('POST', '/api/company/([a-z0-9-]{3,120})/follow', async (ctx, slug) => {
   q('INSERT OR IGNORE INTO follows (user_id, key, name) VALUES (?,?,?)').run(u.id, key, p.name || titleCase(key)); return { following: true };
 });
 route('GET', '/api/me/follows', (ctx) => { const u = needUser(ctx); return { follows: q('SELECT key, name FROM follows WHERE user_id=? ORDER BY name').all(u.id).map((f) => ({ ...f, slug: slugOf(f.key) })) }; });
+// Rental market figures by neighborhood. StreetEasy publishes them monthly; the site looks for a new month once a week.
+const rents = require('./rents');
+let rentsBusy = false;
+async function refreshRents(force) {
+  if (rentsBusy) return; const have = cacheGet('rents');
+  if (!force && have && Date.now() - Date.parse(have.built_at) < 7 * 86400000) return;
+  rentsBusy = true;
+  try { const d = await rents.load(); if (d.areas.length >= 5) cacheSet('rents', d); else { console.error('[rents] nothing usable', d.errors.join('; ')); cacheSet('rentserr', { at: new Date().toISOString(), errors: d.errors, files: d.files }); } }
+  catch (e) { console.error('[rents]', e.message); } finally { rentsBusy = false; }
+}
+route('GET', '/api/rents', (ctx) => {
+  const d = cacheGet('rents'); if (!d) { refreshRents().catch(() => {}); return { building: true, areas: [], status: isAdmin(ctx.user) ? cacheGet('rentserr') : undefined }; }
+  return { through: d.through, built_at: d.built_at, areas: d.areas.map(rents.summary), status: isAdmin(ctx.user) ? { errors: d.errors, files: d.files } : undefined };
+});
+route('GET', '/api/rents/([a-z0-9-]{2,80})', (ctx, slug) => {
+  const d = cacheGet('rents') || bad('Rent figures are still loading.', 404), a = d.areas.find((x) => rents.keyOf(x.name).replace(/ /g, '-') === slug) || bad('No rent figures for that area.', 404);
+  return { through: d.through, area: { ...rents.summary(a), series: { rent: a.rent, inventory: a.inventory, cuts: a.cuts } } };
+});
+route('POST', '/api/admin/rents/refresh', async (ctx) => { needAdmin(ctx); await refreshRents(true); const d = cacheGet('rents'); return { areas: d ? d.areas.length : 0, through: d ? d.through : '', errors: d ? d.errors : (cacheGet('rentserr') || {}).errors }; });
 // Loans recorded five, seven and ten years ago: the terms most commercial mortgages are written for, so the ones most likely to be
 // refinanced or repaid soon. The page says when each was recorded; it does not claim to know a maturity date.
 let dueBusy = false;
@@ -2194,7 +2213,9 @@ route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
     if (i >= 0 && y.side !== 'Borrower') ranks.push({ side: y.side, name: rows[i].name, rank: i + 1, list: LIST[y.side], count: rows[i].count, volume: rows[i].volume });
     const known = y.person ? null : knownEntity(y.name); if (known && (known.firm || known.signer)) y.known = known;
   }
-  return { extra: { ...rest, other, multi, ranks } };
+  // Asking rents for the building's neighborhood, or its borough when the neighborhood has no figures of its own.
+  let rent = null; try { const card = newsCard(n), boro = (card.place.split(', ').pop() || ''); rent = rents.summary(rents.areaFor(cacheGet('rents'), rest.site && rest.site.neighborhood, boro)); } catch { rent = null; }
+  return { extra: { ...rest, other, multi, ranks, rent } };
 });
 // Members send leads; nothing is published until an admin reads it and decides.
 const newsFields = (b) => {
@@ -2601,6 +2622,7 @@ if (require.main === module) {
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); // the register store fills in the background
     setTimeout(() => refreshDue().catch(() => {}), 240000).unref();
+    setTimeout(() => refreshRents().catch(() => {}), 60000).unref(); setInterval(() => refreshRents().catch(() => {}), 6 * 3600000).unref(); // looks weekly; the timer only checks whether a week has passed
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
     try { for (const n of q("SELECT * FROM news WHERE kind IN ('sale','loan') AND extra LIKE '{%'").all()) { const h2 = namedHeadline(n, JSON.parse(n.extra)); if (h2) q('UPDATE news SET title=? WHERE id=?').run(h2, n.id); } } catch (e) { console.error('[headlines]', e.message); }
     try { for (const r of q("SELECT id, body FROM news WHERE kind IN ('sale','loan','filing')").all()) { const b = plainBody(r.body); if (b !== r.body) q('UPDATE news SET body=? WHERE id=?').run(b, r.id); } } catch (e) { console.error('[news wording]', e.message); }
