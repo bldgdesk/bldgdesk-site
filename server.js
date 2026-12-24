@@ -807,8 +807,17 @@ route('POST', '/api/me/totp/disable', async (ctx) => {
 // and records their consent. New deals go to connected members; an assistant answers their questions and passes requests to sellers and the team.
 const WA_ONLY = 'whatsapp.invalid'; // the placeholder address of someone who joined by WhatsApp and has not given an email
 const waName = (u) => u.name || (String(u.email).endsWith(`@${WA_ONLY}`) ? `WhatsApp number ending ${String(u.wa_phone || u.email).replace(/\D/g, '').slice(-4)}` : u.email);
+// A ceiling on what WhatsApp can cost in a calendar month. Every outbound message is counted at Meta's published rate for its kind
+// (a template at the marketing rate, the dearest), and nothing more is sent once the estimate would pass the ceiling.
+const WA_CAP = Number(env('WA_MONTHLY_CAP', '20')), WA_RATE = { template: Number(env('WA_TEMPLATE_RATE', '0.025')), reply: Number(env('WA_REPLY_RATE', '0.0034')) };
+function waSpend() {
+  const c = (w) => q(`SELECT COUNT(*) c FROM wa_messages WHERE direction='out' AND body ${w} AND created_at >= date('now','start of month')`).get().c;
+  const templates = c("LIKE '[template]%'"), replies = c("NOT LIKE '[template]%'");
+  return { templates, replies, spent: Math.round((templates * WA_RATE.template + replies * WA_RATE.reply) * 100) / 100, cap: WA_CAP };
+}
+const waCapOk = (kind) => { const ok = waSpend().spent + WA_RATE[kind] <= WA_CAP; if (!ok) console.error('[whatsapp held] monthly ceiling reached'); return ok; };
 const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
-async function waSay(u, phone, body) { waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
+async function waSay(u, phone, body) { if (!waCapOk('reply')) return false; waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
 // Last check before anything about a deal leaves on WhatsApp: no address, name, phone, email or outside link, whatever produced the text.
 const waSealed = (text, u) => identifies(text, sealedWords(u ? u.id : 0)); // a lister may be told about their own deal
 const waWindowOpen = (u) => !!u.wa_last_in && u.wa_last_in > new Date(Date.now() - 23.5 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
@@ -835,10 +844,10 @@ function waDeal(u, l, lead) {
   if (waWindowOpen(u)) {
     const blurb = dealBlurb(l), photo = openCover(l);
     if (waSealed(blurb, null)) { waSay(u, u.wa_phone, `${lead}: ${l.title}\n${facts}\n${link}\n\nReply STOP to turn these off.`); return true; }
-    if (photo) { waOut(u.id, u.wa_phone, `[photo] ${blurb}`); wa.sendImage(u.wa_phone, photo, `${blurb}\n\nReply STOP to turn these off.`); } else waSay(u, u.wa_phone, `${blurb}\n\nReply STOP to turn these off.`);
+    if (photo) { if (!waCapOk('reply')) return false; waOut(u.id, u.wa_phone, `[photo] ${blurb}`); wa.sendImage(u.wa_phone, photo, `${blurb}\n\nReply STOP to turn these off.`); } else waSay(u, u.wa_phone, `${blurb}\n\nReply STOP to turn these off.`);
     return true;
   }
-  if (!wa.hasTemplate()) return false;
+  if (!wa.hasTemplate() || !waCapOk('template')) return false;
   waOut(u.id, u.wa_phone, `[template] ${l.title} | ${facts} | ${link}`); wa.sendTemplate(u.wa_phone, [l.title, facts, link]); return true;
 }
 const waFacts = (l) => ({ deal_id: l.id, deal_no: dealNo(l.id), title: l.title, city: l.city, state: l.state, asset_type: l.asset_type, asking_price: l.price, units: l.units, square_feet: l.sqft, cap_rate: l.cap_rate, noi: l.noi, year_built: l.year_built, status: l.status, link: `${CFG.baseUrl}/deals/${l.id}` });
@@ -1490,6 +1499,7 @@ route('GET', '/api/admin/overview', (ctx) => {
       ndas: c('SELECT COUNT(*) c FROM ndas'), offers: c('SELECT COUNT(*) c FROM offers'),
       week_users: c("SELECT COUNT(*) c FROM users WHERE created_at > datetime('now','-7 days')"),
       week_deals: c("SELECT COUNT(*) c FROM listings WHERE published_at > datetime('now','-7 days')"),
+      wa_spend: waSpend(),
       week_ndas: c("SELECT COUNT(*) c FROM ndas WHERE created_at > datetime('now','-7 days')"),
       week_offers: c("SELECT COUNT(*) c FROM offers WHERE created_at > datetime('now','-7 days')"),
       boxes: c('SELECT COUNT(*) c FROM criteria'), subscribers: c('SELECT COUNT(*) c FROM users WHERE lite=1'), whatsapp: c("SELECT COUNT(*) c FROM users WHERE wa_phone != '' AND wa_optin_at IS NOT NULL"), week_subs: c("SELECT COUNT(*) c FROM users WHERE lite=1 AND created_at > datetime('now','-7 days')"),
@@ -1982,8 +1992,8 @@ route('DELETE', '/api/forum/posts/(\\d+)', (ctx, id) => {
 route('POST', '/api/admin/forum/(\\d+)/pin', async (ctx, id) => { needAdmin(ctx); q('UPDATE topics SET pinned=? WHERE id=?').run((await readJson(ctx.req)).pinned ? 1 : 0, Number(id)); return { ok: true }; });
 const NEWS_LIVE = "COALESCE(status,'live')='live'";
 route('GET', '/api/news', (ctx) => {
-  const kind = { sales: 'sale', financing: 'loan', plans: 'filing' }[str(ctx.url.searchParams.get('kind'), 12)];
-  return { news: (kind ? q(`SELECT * FROM news WHERE kind=? AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(kind) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all()).map((n) => { const { extra, ...rest } = n; return { ...rest, card: newsCard(n) }; }),
+  const kinds = { sales: ['sale', 'condo'], financing: ['loan', 'payoff', 'assignment'], plans: ['filing'] }[str(ctx.url.searchParams.get('kind'), 12)];
+  return { news: (kinds ? q(`SELECT * FROM news WHERE kind IN (${kinds.map(() => '?').join(',')}) AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all(...kinds) : q(`SELECT * FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 100`).all()).map((n) => { const { extra, ...rest } = n; return { ...rest, card: newsCard(n) }; }),
     counts: Object.fromEntries(q(`SELECT kind, COUNT(*) c FROM news WHERE ${NEWS_LIVE} GROUP BY kind`).all().map((r) => [r.kind, r.c])) };
 });
 // What a list or an email shows beside a headline: the dollar figure, the kind of property and where it is.
@@ -1991,7 +2001,7 @@ const TAGS = [[/walk-up|elevator|apartment/i, 'Multifamily'], [/office/i, 'Offic
 function newsCard(n) {
   let x = null; try { x = n.extra ? JSON.parse(n.extra) : null; } catch { x = null; }
   const amt = (String(n.title).match(/\$[\d.,]+[KMB]\b/) || [''])[0], cls = (x && x.facts && x.facts.class) || '';
-  const tag = /\((Referee|Receiver)\)/.test(n.title) ? 'Foreclosure sale' : n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : n.kind === 'lease' ? 'Ground lease' : n.kind === 'airrights' ? 'Air rights' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
+  const tag = /\((Referee|Receiver)\)/.test(n.title) ? 'Foreclosure sale' : n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : n.kind === 'lease' ? 'Ground lease' : n.kind === 'airrights' ? 'Air rights' : n.kind === 'payoff' ? 'Loan payoff' : n.kind === 'assignment' ? 'Loan transfer' : n.kind === 'condo' ? 'New condo' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
   const boro = (String(n.title).match(/\b(Manhattan|Brooklyn|Queens|the Bronx|Staten Island)\b/) || [''])[0].replace(/^the /, '');
   const value = amt ? Number(amt.replace(/[$,KMB]/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[amt.slice(-1)] || 1) : 0;
   return { amount: amt, value, tag, place: [(x && x.site && x.site.neighborhood) || '', boro].filter(Boolean).join(', ') };
@@ -2067,14 +2077,50 @@ function storeNews(rows) {
     q('INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?,?,?,?)').run(line(title, 190), body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(r.id)}`, lease ? 'lease' : 'airrights', `doc:${r.id}`, r.bbl);
   }
 }
-// A member following a company hears when a new document names it.
+// Loans paid off, loans that changed hands and new condominium declarations. Read two weeks behind for loans, so that a payoff or
+// transfer that is only one leg of a refinancing or a sale is left to the story about that refinancing or sale.
+let eventBusy = false;
+async function eventNews() {
+  if (eventBusy || !CFG.nycData || !CFG.autoNews) return 0; const st = cacheGet('events') || {}, today = new Date().toISOString().slice(0, 10);
+  if (st.day === today) return 0; eventBusy = true; let added = 0;
+  try {
+    const d = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10), rows = await nyc.eventDocs({ since: d(45), until: d(-1) }), seen = new Set();
+    const who = (r, side) => { const list = r.parties.filter((p) => p.side === side).map((p) => p.name), cos = list.filter(nyc.isEntity).filter((v) => !nyc.isAdviser(v)), first = cos[0] || ''; if (!first) return ''; const known = knownEntity(first); return known && known.firm ? known.firm : titleCase(first); };
+    for (const r of rows.sort((a, b) => ((b.loan || {}).amount || 0) - ((a.loan || {}).amount || 0))) {
+      if (r.unit || !r.address || !nyc.validBbl(r.bbl) || q('SELECT 1 FROM news WHERE ref=?').get(`doc:${r.id}`)) continue;
+      const addr = titleCase(r.address), boro = r.borough === 'Bronx' ? 'the Bronx' : r.borough, when = new Date(`${r.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+      const url = `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(r.id)}`, more = r.lots.length > 1 ? ` and ${r.lots.length - 1} other ${r.lots.length === 2 ? 'lot' : 'lots'}` : '';
+      let title = '', body = '', kind = '';
+      if (r.type === 'CDEC') {
+        const a = who(r, 1); if (!a || nyc.groupOf(r.cls) === 'small-residential') continue;
+        kind = 'condo'; title = `${a} files condominium declaration for ${addr} in ${boro}`;
+        body = `${a} recorded a condominium declaration for ${addr}${more} in ${boro} on ${when}. A declaration divides a building into units that can be sold one at a time.`;
+      } else {
+        if (!r.loan || r.recorded > d(14) || seen.has(`${r.type}:${r.bbl}`)) continue; // too recent to know what else was recorded with it
+        const near = q("SELECT d.type FROM acris_lot l JOIN acris_doc d ON d.id=l.doc_id WHERE l.bbl=? AND d.id != ? AND d.type IN ('MTGE','AGMT','M&CON','CMTG','DEED') AND d.recorded BETWEEN date(?, '-60 days') AND date(?, '+30 days')").all(r.bbl, r.loan.id, r.recorded, r.recorded);
+        if (near.length) continue; // part of a refinancing or a sale
+        const a = who(r, 1), b = who(r, 2); if (!a || !b || entKey(a) === entKey(b)) continue; seen.add(`${r.type}:${r.bbl}`);
+        const amt = millions(r.loan.amount), made = new Date(`${r.loan.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+        if (r.type === 'SAT') { kind = 'payoff'; title = `${a} pays off ${amt} ${b} loan on ${addr} in ${boro}`;
+          body = `${b} recorded a satisfaction of its ${amt} mortgage on ${addr}${more} in ${boro} on ${when}, which means ${a} has paid the loan off. The mortgage was recorded in ${made}. No new mortgage or deed of $2 million or more was recorded against the property in the weeks around it.`; }
+        else { kind = 'assignment'; title = `${b} takes over ${amt} mortgage on ${addr} in ${boro} from ${a}`;
+          body = `${a} assigned its ${amt} mortgage on ${addr}${more} in ${boro} to ${b}, an assignment recorded ${when} shows. The mortgage was recorded in ${made}. No new loan was recorded with it, which points to the loan itself changing hands and not a refinancing.`; }
+      }
+      q('INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?,?,?,?)').run(line(title, 190), body, url, kind, `doc:${r.id}`, r.bbl); added += 1;
+    }
+    cacheSet('events', { day: today, at: new Date().toISOString(), read: rows.length, added });
+  } catch (e) { console.error('[event news]', e.message); } finally { eventBusy = false; }
+  return added;
+}
+const blockKey = (bbl) => `block:${String(bbl)[0]}:${String(bbl).slice(1, 6)}`;
+// A member following a company or a block hears when a new document names it.
 function notifyFollowers(rows) {
   if (!rows.length) return;
   const follows = q('SELECT f.key, f.name, u.email, u.id FROM follows f JOIN users u ON u.id=f.user_id WHERE u.disabled=0').all(); if (!follows.length) return;
   const byUser = new Map();
-  for (const r of rows) { if (r.unit) continue; const keys = new Set(); for (const p of r.parties) { keys.add(entKey(p.name)); const k = knownEntity(p.name); if (k && k.firm) keys.add(entKey(k.firm)); }
-    for (const f of follows) if (keys.has(f.key)) { const list = byUser.get(f.email) || []; list.push(`${f.name}: ${r.type === 'DEED' ? 'deed' : r.type === 'MTGE' ? 'mortgage' : 'document'} recorded ${r.recorded}, ${titleCase(r.address || '')}${r.borough ? `, ${r.borough}` : ''}${r.amount ? `, ${millions(r.amount)}` : ''}\n${CFG.baseUrl}/company/${slugOf(f.key)}`); byUser.set(f.email, list); } }
-  for (const [email, list] of byUser) sendEmail(email, `${CFG.siteName}: new records for companies you follow`, `${list.slice(0, 30).join('\n\n')}\n\n--\nYou follow these companies on ${CFG.siteName}. Manage them: ${CFG.baseUrl}/dashboard`);
+  for (const r of rows) { if (r.unit) continue; const keys = new Set(); for (const b of (r.lots && r.lots.length ? r.lots : [r.bbl])) if (nyc.validBbl(b)) keys.add(blockKey(b)); for (const p of r.parties) { keys.add(entKey(p.name)); const k = knownEntity(p.name); if (k && k.firm) keys.add(entKey(k.firm)); }
+    for (const f of follows) if (keys.has(f.key)) { const list = byUser.get(f.email) || []; list.push(`${f.name}: ${r.type === 'DEED' ? 'deed' : r.type === 'MTGE' ? 'mortgage' : 'document'} recorded ${r.recorded}, ${titleCase(r.address || '')}${r.borough ? `, ${r.borough}` : ''}${r.amount ? `, ${millions(r.amount)}` : ''}\n${CFG.baseUrl}${f.key.startsWith('block:') ? `/building/${r.bbl}` : `/company/${slugOf(f.key)}`}`); byUser.set(f.email, list); } }
+  for (const [email, list] of byUser) sendEmail(email, `${CFG.siteName}: new records for what you follow`, `${list.slice(0, 30).join('\n\n')}\n\n--\nYou follow these on ${CFG.siteName}. Open one and press Following to stop.`);
 }
 const slugOf = (key) => String(key).toLowerCase().replace(/ /g, '-');
 // Everything the store holds about one name: a company, a firm that acts through companies, a lender or a person.
@@ -2118,6 +2164,13 @@ route('POST', '/api/company/([a-z0-9-]{3,120})/follow', async (ctx, slug) => {
   if (q('SELECT COUNT(*) c FROM follows WHERE user_id=?').get(u.id).c >= 100) bad('You can follow up to 100 companies.');
   const p = companyProfile(key); if (!p.name && !p.deals.length) bad('Nothing is on file for that name.', 404);
   q('INSERT OR IGNORE INTO follows (user_id, key, name) VALUES (?,?,?)').run(u.id, key, p.name || titleCase(key)); return { following: true };
+});
+route('GET', '/api/block/(\\d{10})/follow', (ctx, bbl) => ({ following: ctx.user ? !!q('SELECT 1 FROM follows WHERE user_id=? AND key=?').get(ctx.user.id, blockKey(bbl)) : false }));
+route('POST', '/api/block/(\\d{10})/follow', async (ctx, bbl) => {
+  const u = needUser(ctx), b = await readJson(ctx.req), key = blockKey(bbl); if (!nyc.validBbl(bbl)) bad('That block was not found.', 404);
+  if (b.on === false) { q('DELETE FROM follows WHERE user_id=? AND key=?').run(u.id, key); return { following: false }; }
+  if (q('SELECT COUNT(*) c FROM follows WHERE user_id=?').get(u.id).c >= 100) bad('You can follow up to 100 companies and blocks.');
+  q('INSERT OR IGNORE INTO follows (user_id, key, name) VALUES (?,?,?)').run(u.id, key, `Block ${Number(bbl.slice(1, 6))}, ${nyc.BORO[bbl[0]]}`); return { following: true };
 });
 route('GET', '/api/me/follows', (ctx) => { const u = needUser(ctx); return { follows: q('SELECT key, name FROM follows WHERE user_id=? ORDER BY name').all(u.id).map((f) => ({ ...f, slug: slugOf(f.key) })) }; });
 // Rental market figures by neighborhood. StreetEasy publishes them monthly; the site looks for a new month once a week.
@@ -2295,7 +2348,7 @@ route('POST', '/api/admin/news/(\\d+)/decide', async (ctx, id) => {
 });
 // Sales news is written from deeds recorded with the city. Companies are named as recorded; private individuals are not named.
 const millions = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(2).replace(/\.?0+$/, '')}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : `$${Math.round(v / 1e3)}K`);
-const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv)\b/g, (m) => m.toUpperCase());
+const titleCase = (t) => String(t).toLowerCase().replace(/\b([a-z])/g, (m) => m.toUpperCase()).replace(/\b(Llc|Lp|Llp|Inc|Hdfc|Ny|Nyc|Usa|Ii|Iii|Iv|Na|Fsb)\b/g, (m) => m.toUpperCase());
 // Stories say what the record shows in as few words as it takes. The same rewrite is applied once to stories written before it.
 function plainBody(body) {
   return String(body || '')
@@ -2675,7 +2728,7 @@ if (require.main === module) {
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
-    setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); // the register store fills in the background
+    setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); setTimeout(() => eventNews().catch(() => {}), 240000).unref(); setInterval(() => eventNews().catch(() => {}), 3 * 3600000).unref(); // the register store fills in the background
     setTimeout(() => refreshDue().catch(() => {}), 240000).unref();
     setTimeout(() => refreshRents().catch(() => {}), 60000).unref(); setInterval(() => refreshRents().catch(() => {}), 6 * 3600000).unref(); // looks weekly; the timer only checks whether a week has passed
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
@@ -2688,4 +2741,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { eventNews, waSpend, recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };

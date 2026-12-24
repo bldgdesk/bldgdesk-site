@@ -5,7 +5,7 @@ const SODA = (process.env.NYC_SODA_BASE || 'https://data.cityofnewyork.us/resour
 const GEO = (process.env.NYC_GEO_BASE || 'https://geosearch.planninglabs.nyc/v2').replace(/\/$/, '');
 const TOKEN = process.env.NYC_APP_TOKEN || '';
 const NYS = (process.env.NYS_SODA_BASE || 'https://data.ny.gov/resource').replace(/\/$/, '');
-const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd', jobs: 'ic3t-wcy2', co: 'bs8b-p36w' };
+const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd', jobs: 'ic3t-wcy2', co: 'bs8b-p36w', refs: 'pwkr-dpni' };
 const BORO = { 1: 'Manhattan', 2: 'Bronx', 3: 'Brooklyn', 4: 'Queens', 5: 'Staten Island' };
 const BORO_CODE = { 1: 'MN', 2: 'BX', 3: 'BK', 4: 'QN', 5: 'SI' };
 
@@ -707,9 +707,45 @@ async function newsExtra(bbl, kind, docId) {
   };
 }
 // How far the city's own feeds reach right now: two small questions, cheap enough to ask every few minutes.
+// Records that carry no dollar amount of their own. A satisfaction or an assignment points at the mortgage it concerns, so the
+// amount is read from that mortgage; a condominium declaration is read as recorded. Returned for whole lots with a street address.
+const MERS = /MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/i;
+async function eventDocs({ since, until, min = 5000000 } = {}) {
+  const docs = [];
+  for (let off = 0; off < 12000; off += 3000) {
+    const page = await soda(DS.master, { $select: 'document_id,doc_type,document_date,recorded_datetime', $where: `doc_type in ('SAT','ASST','CDEC') AND recorded_datetime >= '${since}T00:00:00' AND recorded_datetime < '${until}T00:00:00'`, $order: 'recorded_datetime, document_id', $limit: '3000', $offset: String(off) });
+    docs.push(...page); if (page.length < 3000) break;
+  }
+  const loanIds = docs.filter((d) => d.doc_type !== 'CDEC').map((d) => d.document_id), refs = new Map();
+  for (let i = 0; i < loanIds.length; i += 60) for (const r of await soda(DS.refs, { $select: 'document_id,reference_by_crfn_', $where: inList(loanIds.slice(i, i + 60)), $limit: '3000' })) {
+    const c = String(r.reference_by_crfn_ || '').replace(/[^0-9]/g, ''); if (c.length >= 10) { if (!refs.has(r.document_id)) refs.set(r.document_id, []); refs.get(r.document_id).push(c); }
+  }
+  const crfns = [...new Set([...refs.values()].flat())], big = new Map();
+  for (let i = 0; i < crfns.length; i += 60) for (const m of await soda(DS.master, { $select: 'document_id,crfn,doc_type,document_amt,recorded_datetime', $where: `crfn in(${crfns.slice(i, i + 60).map((c) => `'${c}'`).join(',')}) AND document_amt >= ${Number(min)} AND doc_type in ('MTGE','AGMT','M&CON','CMTG')`, $limit: '500' }))
+    big.set(String(m.crfn), { id: m.document_id, amount: n(m.document_amt) || 0, recorded: dobDate(m.recorded_datetime), type: m.doc_type });
+  const want = docs.filter((d) => d.doc_type === 'CDEC' || (refs.get(d.document_id) || []).some((c) => big.has(c))), ids = want.map((d) => d.document_id), legals = [], parties = [];
+  for (let i = 0; i < ids.length; i += 40) {
+    const [l, p] = await Promise.all([
+      soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name,unit', $where: inList(ids.slice(i, i + 40)), $limit: '3000' }),
+      soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids.slice(i, i + 40)), $limit: '3000' }),
+    ]);
+    legals.push(...l); parties.push(...p);
+  }
+  const rows = want.map((d) => {
+    const ls = legals.filter((l) => l.document_id === d.document_id), lots = [...new Set(ls.map((l) => `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`))].filter(validBbl);
+    const lead = ls.find((y) => streetAddr(y)) || ls[0] || {}, bbl = lead.borough ? `${lead.borough}${String(lead.block).padStart(5, '0')}${String(lead.lot).padStart(4, '0')}` : '';
+    const loan = (refs.get(d.document_id) || []).map((c) => big.get(c)).filter(Boolean).sort((a, b) => b.amount - a.amount)[0] || null;
+    return { id: d.document_id, type: d.doc_type, recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), lots, bbl: validBbl(bbl) ? bbl : (lots[0] || ''), address: streetAddr(lead), borough: BORO[lead.borough] || '',
+      unit: d.doc_type !== 'CDEC' && ls.some((l) => tidy(l.unit) || (Number(l.lot) >= 1001 && Number(l.lot) <= 6999)) ? 1 : 0, loan,
+      parties: parties.filter((p) => p.document_id === d.document_id && p.name && !MERS.test(p.name)).map((p) => ({ side: Number(p.party_type) || 0, name: tidy(p.name).toUpperCase() })) };
+  });
+  const pluto = await plutoLots(rows.map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
+  for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.units = n(lot.unitstotal) || 0; r.sqft = n(lot.bldgarea) || 0; }
+  return rows;
+}
 async function feedState() {
   const [m, f] = await Promise.all([soda(DS.master, { $select: 'max(good_through_date) as through, max(recorded_datetime) as newest' }), soda(DS.filings, { $select: 'max(filing_date) as newest' })]);
   return { register_through: String((m[0] || {}).through || (m[0] || {}).newest || '').slice(0, 10), filings_newest: String((f[0] || {}).newest || '').slice(0, 19) };
 }
-module.exports = { storePage, STORE_TYPES, isAdviser, suggest, personName, feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+module.exports = { eventDocs, storePage, STORE_TYPES, isAdviser, suggest, personName, feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
