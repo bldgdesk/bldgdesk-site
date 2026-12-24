@@ -2295,6 +2295,17 @@ async function refreshDue() {
   } catch (e) { console.error('[due]', e.message); } finally { dueBusy = false; }
 }
 route('GET', '/api/nyc/due', () => { const d = cacheGet('due'); if (!d || Date.now() - Date.parse(d.built_at) > 7 * 86400000) refreshDue().catch(() => {}); return d || { building: true, rows: [] }; });
+// A company named only as a "care of" mailing address is usually the owner's office, but a management company at that address may
+// manage the building without owning it. Such a name leads a headline only when a second record agrees: the same name on another
+// document for the same company, or on the building's housing registration. Otherwise the story names the company as recorded.
+const MANAGER = /\b(management|mgmt|managers?|managing|property services|realty services|asset services)\b/i;
+function leadFirm(y, x) {
+  const co = (addr) => { const m = String(addr || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
+  if (!y || y.person) return '';
+  const a = co(y.address), b = co(y.also_address), firm = a || b; if (!firm || !MANAGER.test(firm)) return firm;
+  const reg = entKey(JSON.stringify((x && x.registration) || {}));
+  return (a && b && entKey(a) === entKey(b)) || (entKey(firm).length > 5 && reg.includes(entKey(firm))) ? firm : '';
+}
 function namedHeadline(n, x) {
   const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
   // The firm behind the entity when the record names one, otherwise the party exactly as the document names it.
@@ -2308,11 +2319,11 @@ function namedHeadline(n, x) {
     const names = [...new Set(hits.map((p) => exact(p.name)))];
     return names.length === 1 ? titleCase(hits[0].name) : ''; // two different signers for one company: name neither
   };
-  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); if (!y) return ''; if (y.person) return titleCase(nyc.personName(y.name)); const firm = co(y) || co({ address: y.also_address }), who = firm ? '' : signer(y);
+  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); if (!y) return ''; if (y.person) return titleCase(nyc.personName(y.name)); const firm = leadFirm(y, x), who = firm ? '' : signer(y);
     if (firm || who) rememberEntity(y.name, { firm, signer: who, source: firm ? 'the address it gave on a recorded document' : 'a city filing in its own name' });
     if (firm) return firm;
     const known = who ? null : knownEntity(y.name); // nothing on this record: what an earlier one showed
-    if (known && known.firm) return known.firm;
+    if (known && known.firm && !MANAGER.test(known.firm)) return known.firm;
     const person = who || (known && known.signer) || '';
     return titleCase(y.name) + (person ? ` (${person})` : ''); };
   let t = String(n.title).replace(/ \(The\)(?= )/g, ''), m, out = '';
@@ -2375,6 +2386,7 @@ route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
     const i = rows.findIndex((r) => entKey(r.name) === k || (r.through || []).some((t) => entKey(t) === k));
     if (i >= 0 && y.side !== 'Borrower') ranks.push({ side: y.side, name: rows[i].name, rank: i + 1, list: LIST[y.side], count: rows[i].count, volume: rows[i].volume });
     const known = y.person ? null : knownEntity(y.name); if (known && (known.firm || known.signer)) y.known = known;
+    const lf = leadFirm(y, rest) || (known && known.firm && !MANAGER.test(known.firm) ? known.firm : ''); if (lf && entKey(lf) !== entKey(y.name)) y.firm = lf;
   }
   // Asking rents for the building's neighborhood, or its borough when the neighborhood has no figures of its own.
   let rent = null; try { const card = newsCard(n), boro = (card.place.split(', ').pop() || ''); rent = rents.summary(rents.areaFor(cacheGet('rents'), rest.site && rest.site.neighborhood, boro)); } catch { rent = null; }
