@@ -245,3 +245,10 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .factbox{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:18px 0 6px;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);max-width:640px}
 .factbox div{padding:12px 12px 12px 0} .factbox dt{font-size:.8125rem;color:var(--muted)} .factbox dd{margin:2px 0 0;font-weight:700;font-size:1.25rem;line-height:1.2}
 @media (max-width:560px){.factbox{grid-template-columns:repeat(2,minmax(0,1fr))} .lg-place{margin-left:0;flex-basis:100%;text-align:left}}
+
+/* The two sides of a deal as cards; a company's page. */
+.pcards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;max-width:760px} .pcard{border:1px solid var(--rule);border-top:2px solid var(--ink);padding:14px 16px}
+.pcard>div{margin-top:4px} .pc-name{font-weight:700;font-size:1.0625rem;line-height:1.3}
+.cosplit{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 28px} .cosplit h2{font-size:1.0625rem}
+@media (max-width:720px){.pcards{grid-template-columns:1fr} .cosplit{grid-template-columns:1fr}}
+#nx{margin-bottom:22px}
