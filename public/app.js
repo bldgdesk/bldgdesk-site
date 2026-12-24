@@ -988,6 +988,7 @@ async function propertySearch() {
   <form id="ps" class="filters"><div class="wide"><label for="pq">Street address</label><input id="pq" name="q" value="${esc(text)}" placeholder="350 Fifth Avenue, Manhattan" required></div><div><button class="btn" type="submit">Find the building</button></div></form>
   <div id="pr"></div><p class="small"><a href="/rankings">Most active lenders, buyers and sellers</a> <span class="muted">·</span> <a href="/air-rights">Air rights screen</a> <span class="muted">(Pro)</span></p><div id="savedprops"></div>`;
   savedProps();
+  suggestBox($('#pq'));
   $('#ps').addEventListener('submit', (e) => { e.preventDefault(); go('/property?q=' + encodeURIComponent($('#pq').value.trim())); });
   if (text) {
     const { results } = await api('GET', '/api/nyc/search?q=' + encodeURIComponent(text));
@@ -1222,6 +1223,23 @@ async function newsItem(id) {
   }).catch(() => {});
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
 }
+// Suggestions under an address box: appear as the person types, arrow keys move, Enter or a click opens the building.
+function suggestBox(input) {
+  if (!input || input.dataset.sg) return; input.dataset.sg = '1'; input.setAttribute('autocomplete', 'off'); input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list');
+  const box = document.createElement('ul'); box.className = 'suggest'; box.setAttribute('role', 'listbox'); box.hidden = true; input.parentNode.classList.add('sgwrap'); input.after(box);
+  let timer = null, rows = [], at = -1, seq = 0;
+  const close = () => { box.hidden = true; at = -1; input.setAttribute('aria-expanded', 'false'); };
+  const open = (r) => go(`/property/${r.bbl}${r.bin ? `?bin=${r.bin}` : ''}`);
+  const paint = () => { box.innerHTML = rows.map((r, i) => `<li role="option" data-i="${i}"${i === at ? ' aria-selected="true"' : ''}><b>${esc(titleCase(r.label))}</b> <span class="muted">${esc(r.borough)}</span></li>`).join(''); box.hidden = !rows.length; input.setAttribute('aria-expanded', String(!!rows.length)); };
+  input.addEventListener('input', () => { clearTimeout(timer); const v = input.value.trim(); if (v.length < 3) { rows = []; return close(); }
+    timer = setTimeout(async () => { const mine = ++seq; try { const { results } = await api('GET', `/api/nyc/suggest?q=${encodeURIComponent(v)}`); if (mine !== seq) return; rows = results || []; at = -1; paint(); } catch { /* typing carries on without suggestions */ } }, 180); });
+  input.addEventListener('keydown', (e) => { if (box.hidden) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + rows.length + (at < 0 && e.key === 'ArrowUp' ? 1 : 0)) % rows.length; paint(); }
+    else if (e.key === 'Enter' && at >= 0) { e.preventDefault(); const r = rows[at]; close(); open(r); }
+    else if (e.key === 'Escape') close(); });
+  box.addEventListener('mousedown', (e) => { const li = e.target.closest('li'); if (!li) return; e.preventDefault(); const r = rows[Number(li.dataset.i)]; close(); open(r); });
+  input.addEventListener('blur', () => setTimeout(close, 120));
+}
 async function dataPage() {
   const d = await api('GET', '/api/nyc/overview').catch(() => null), ppsf = (v) => (v ? `$${Number(v).toLocaleString('en-US')}` : '—');
   const tot = d && d.boroughs.length ? d.boroughs.filter((x) => x.month === d.month) : [];
@@ -1243,6 +1261,7 @@ async function dataPage() {
   ${d.sales_news.length || d.filings.length ? `<h2>Latest news</h2><div class="cols">${heads('Sales', d.sales_news)}${heads('Filed plans', d.filings)}</div><p class="small"><a href="/news">All news</a></p>` : ''}
   ` : '<p class="muted">The figures are not available right now. Try again shortly.</p>'}
   `;
+  suggestBox($('#dqa'));
   $('#dq').addEventListener('submit', (e) => { e.preventDefault(); const v = $('#dqa').value.trim(); if (v) go(`/property?q=${encodeURIComponent(v)}`); });
 }
 // Transactions and loans: the latest deeds and mortgages recorded against whole buildings.
@@ -1258,7 +1277,7 @@ async function tapePage(which) {
   const want = (x) => (!g('borough') || x.borough === g('borough')) && (!g('min') || x.amount >= Number(g('min'))) && (!g('q') || `${x.address} ${x.from.names.join(' ')} ${x.to.names.join(' ')} ${x.type}`.toLowerCase().includes(g('q').toLowerCase()));
   const rows = r.rows.filter(want);
   main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / ${title}</p><h1>${title}</h1>
-  <p class="muted">${loan ? 'Mortgages' : 'Building sales'} of ${money(r.min)} or more recorded in the New York City register since ${day(`${r.from} 00:00:00`)}, newest first. Whole buildings and sites only: condo and co-op units and one- and two-family houses are left out. Companies are named as recorded; individuals are not named. Rebuilt daily. See also ${other}.</p>
+  <p class="muted">${loan ? 'Mortgages' : 'Building sales'} of ${money(r.min)} or more recorded in the New York City register since ${day(`${r.from} 00:00:00`)}, newest first. Whole buildings and sites only: condo and co-op units and one- and two-family houses are left out. Rebuilt daily. See also ${other}.</p>
   <form class="filters" id="tf"><div class="wide"><label for="tq">Search</label><input id="tq" name="q" value="${esc(g('q'))}" placeholder="Street, ${loan ? 'lender or borrower' : 'buyer or seller'}"></div>
     <div><label for="tb">Borough</label><select id="tb" name="borough">${opts(['Manhattan', 'Brooklyn', 'Queens', 'Bronx', 'Staten Island'], g('borough'), 'All')}</select></div>
     <div><label for="tm">${loan ? 'Loan' : 'Price'} of at least</label><select id="tm" name="min">${opts([['3000000', '$3M'], ['5000000', '$5M'], ['10000000', '$10M'], ['25000000', '$25M'], ['50000000', '$50M'], ['100000000', '$100M']], g('min'), 'Any')}</select></div>
