@@ -1183,14 +1183,20 @@ route('DELETE', '/api/files/([a-f0-9]{32})', (ctx, fid) => {
   return { ok: true };
 });
 // One deal sent to the admin's own WhatsApp, exactly as a member would get it, to see it on a phone.
-route('POST', '/api/admin/listings/(\\d+)/wa-test', (ctx, id) => {
+route('POST', '/api/admin/listings/(\\d+)/wa-test', async (ctx, id) => {
   const u = needAdmin(ctx), l = getListing(Number(id)); rateLimit(`watest:${u.id}`, 10, 3600000);
+  const to = String(u.wa_phone || '').replace(/\D/g, ''), ending = to.slice(-4);
   if (!wa.enabled()) return { sent: false, why: 'WhatsApp is not connected on the server.' };
-  if (!u.wa_phone || !u.wa_optin_at) return { sent: false, why: 'This account has no WhatsApp number connected.' };
-  const open = waWindowOpen(u), photo = openCover(l);
-  if (!open && !wa.hasTemplate()) return { sent: false, why: 'More than 24 hours have passed since this number last messaged the business number, and no approved template is set. Send any message to the business number from this phone, then try again.' };
-  const ok = waDeal(u, l, `New on ${CFG.siteName}`);
-  return { sent: !!ok, how: !ok ? '' : open ? (photo ? 'photo with caption' : 'text') : 'template', post: dealBlurb(l), why: ok ? '' : 'The deal text was held by the privacy check or the account has alerts off.' };
+  if (!to || !u.wa_optin_at) return { sent: false, why: 'This account has no WhatsApp number connected.' };
+  const open = waWindowOpen(u), photo = openCover(l), post = dealBlurb(l);
+  if (waSealed(post, null)) return { sent: false, ending, post, why: 'The post was held by the privacy check.' };
+  // Inside 24 hours of this number's last message the post goes as written; outside it WhatsApp only allows the approved template.
+  const link = `${CFG.baseUrl}/deals/${l.id}`, facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`].filter(Boolean).join(' | ');
+  const r = open ? await wa.sendChecked(photo ? { to, type: 'image', image: { link: photo, caption: post } } : { to, type: 'text', text: { preview_url: true, body: post } })
+    : wa.hasTemplate() ? await wa.sendChecked({ to, type: 'template', template: { name: process.env.WHATSAPP_DEAL_TEMPLATE, language: { code: process.env.WHATSAPP_TEMPLATE_LANG || 'en_US' }, components: [{ type: 'body', parameters: [l.title, facts, link].map((t) => ({ type: 'text', text: String(t).replace(/\s+/g, ' ').trim().slice(0, 900) })) }] } })
+      : { ok: false, error: 'More than 24 hours have passed since this number last messaged the business number, and no approved template is set.' };
+  if (r.ok) waOut(u.id, u.wa_phone, `[test] ${post}`);
+  return { sent: r.ok, ending, how: open ? (photo ? 'photo with caption' : 'text') : 'template', post, why: r.ok ? '' : `WhatsApp refused it: ${r.error}${r.code ? ` (code ${r.code})` : ''}` };
 });
 // The short link used in WhatsApp posts.
 route('GET', '/d/(\\d+)', (ctx, id) => { ctx.res.writeHead(302, { ...SECURITY, Location: `/deals/${Number(id)}` }); ctx.res.end(); return undefined; });

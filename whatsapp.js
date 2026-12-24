@@ -26,6 +26,15 @@ async function send(payload) {
 }
 // A photo with its caption underneath, the way a deal reads in a WhatsApp feed. The link must open without signing in.
 const sendImage = (to, link, caption) => send({ to, type: 'image', image: { link, caption: String(caption).slice(0, 1000) } });
+// The same call, but returning what WhatsApp answered, for the admin's test send.
+async function sendChecked(payload) {
+  if (!enabled()) return { ok: false, error: 'WhatsApp is not connected on the server.' };
+  try {
+    const r = await fetch(`${GRAPH}/${VERSION}/${PHONE_ID}/messages`, { method: 'POST', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', ...payload }) });
+    const t = await r.text(); let j = {}; try { j = JSON.parse(t); } catch { j = {}; }
+    return r.ok ? { ok: true } : { ok: false, status: r.status, error: String((j.error && (j.error.error_user_msg || j.error.message)) || t).slice(0, 300), code: j.error && j.error.code };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
 const sendText = (to, body) => send({ to, type: 'text', text: { preview_url: true, body: String(body).slice(0, 4000) } });
 // Template text may not hold line breaks, tabs or long runs of spaces.
 const flat = (s) => String(s).replace(/\s+/g, ' ').trim().slice(0, 900);
@@ -73,4 +82,4 @@ async function converse({ site, base, member, history, runTool }) {
   }
   return '';
 }
-module.exports = { enabled, assistantOn, verifySignature, sendText, sendTemplate, converse, NUMBER, VERIFY, hasTemplate: () => !!TEMPLATE, sendImage };
+module.exports = { enabled, assistantOn, verifySignature, sendText, sendTemplate, converse, NUMBER, VERIFY, hasTemplate: () => !!TEMPLATE, sendImage, sendChecked };
