@@ -12,8 +12,8 @@
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#ffffff">
-<link rel="stylesheet" href="/styles.css">
-<link rel="stylesheet" href="/features.css">
+<link rel="stylesheet" href="/styles.css?v={{V}}">
+<link rel="stylesheet" href="/features.css?v={{V}}">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -23,10 +23,13 @@
 </div></header>
 <main id="main" class="wrap" tabindex="-1"></main>
 <footer class="foot"><div class="wrap foot-in">
-  <span>{{SITE_NAME}}</span>
-  <a href="/markets">Markets</a><a href="/forum">Forum</a><a href="/pricing">Pricing</a><span id="contact"></span><a class="legal" href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/nda">Confidentiality agreement</a>
+  <div class="fcol brandcol"><span>{{SITE_NAME}}</span><p>Off-market New York buildings, on one desk.</p><a class="btn sm inv" href="/alerts">Get deal alerts</a></div>
+  <nav class="fcol" aria-label="Deals"><b>Deals</b><a href="/deals">Browse deals</a><a href="/alerts">Deal alerts</a><a href="/list">List a deal</a><a href="/markets">Markets</a><a href="/lenders">Lenders</a></nav>
+  <nav class="fcol" aria-label="Data"><b>Data</b><a href="/data">Property data</a><a href="/news">News</a><a href="/nyc/manhattan">Manhattan</a><a href="/nyc/brooklyn">Brooklyn</a><a href="/nyc/queens">Queens</a></nav>
+  <nav class="fcol" aria-label="Company"><b>Company</b><a href="/about">About</a><a href="/pricing">Pricing</a><a href="/forum">Forum</a><span id="contact"></span></nav>
+  <nav class="fcol" aria-label="Legal"><b>Legal</b><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/nda">Confidentiality agreement</a><a href="/listing-terms">Listing terms</a></nav>
 </div></footer>
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="/app.js"></script>
+<script src="/app.js?v={{V}}"></script>
 </body>
 </html>

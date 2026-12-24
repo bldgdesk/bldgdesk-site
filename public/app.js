@@ -91,9 +91,9 @@ function tape(listings, caption, opt = {}) {
   if (!listings.length) return `<div class="empty"><h3>No deals match these filters</h3><p class="muted">Widen the filters, or save the search as a buy box and we will alert you when a matching deal is listed.</p><div class="row"><a class="btn ghost" href="/deals">Clear filters</a></div></div>`;
   return `<table class="tape">${caption ? `<caption>${caption}</caption>` : ''}
   <thead><tr><th>No.</th><th>Deal</th><th>Market</th><th>Type</th><th class="num">Size</th><th class="num">Asking</th><th class="num">Cap rate</th><th>Offered by</th><th>Address</th></tr></thead>
-  <tbody>${listings.map((l) => `<tr data-href="/deals/${l.id}">
+  <tbody>${listings.map((l) => `<tr data-href="${l.path || `/deals/${l.id}`}">
     <td class="no" data-label="No.">${l.deal_no}</td>
-    <td class="c-title"><a href="/deals/${l.id}">${esc(l.title)}</a>${l.status === 'under_contract' ? tag('under_contract') : ''}${l.early ? '<span class="tag live">Early access</span>' : ''}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.is_portfolio ? '<span class="tag quiet">Portfolio</span>' : ''}${l.is_sample ? '<span class="tag quiet">Sample</span>' : ''}</td>
+    <td class="c-title"><a href="${l.path || `/deals/${l.id}`}">${esc(l.title)}</a>${l.is_new ? '<span class="tag new">New</span>' : ''}${l.status === 'under_contract' ? tag('under_contract') : ''}${l.early ? '<span class="tag live">Early access</span>' : ''}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.is_portfolio ? '<span class="tag quiet">Portfolio</span>' : ''}${l.is_sample ? '<span class="tag quiet">Sample</span>' : ''}</td>
     <td data-label="Market">${esc(l.city)}, ${l.state}</td><td data-label="Type">${esc(l.asset_type)}</td>
     <td class="num" data-label="Size">${size(l)}</td><td class="num" data-label="Asking">${short(l.price)}</td><td class="num" data-label="Cap rate">${pct(l.cap_rate)}</td>
     <td class="c-src">${esc(l.deal_type_label)}</td><td class="c-addr" data-label="Address">${opt.open ? '<span class="tag live">Open to you</span>' : redact()}</td></tr>`).join('')}</tbody></table>
@@ -128,7 +128,7 @@ function prompt(key, html) {
   store.set(key, '1');
   const d = document.createElement('dialog'); d.className = 'prompt'; d.setAttribute('aria-labelledby', 'prompt-h');
   d.innerHTML = `<button type="button" class="linkbtn x" aria-label="Close">Close</button>${html}`;
-  d.addEventListener('click', (e) => { if (e.target === d || e.target.closest('a, button')) d.close(); });
+  d.addEventListener('click', (e) => { if (e.target === d || e.target.closest('a, button:not([type=submit])')) d.close(); });
   d.addEventListener('close', () => d.remove());
   document.body.append(d); d.showModal();
 }
@@ -136,7 +136,7 @@ function prompt(key, html) {
 function joinPrompt(counter, after) {
   if (S.me) return;
   const n = Number(store.get(counter) || 0) + 1; store.set(counter, String(n));
-  if (n >= after) prompt('joinPrompt', `<h2 id="prompt-h">Get off-market deals that fit what you buy</h2><p>Create a free account and tell us what you buy. New deals that fit reach you first${S.cfg.whatsapp ? ', by email or WhatsApp' : ', by email'}, before they open to everyone.</p><div class="row"><a class="btn" href="/signup?next=%2Falerts">Get deal alerts</a><button type="button" class="btn ghost">Not now</button></div><p class="small muted">Already a member? <a href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a></p>`);
+  if (n >= after && !store.get('subscribed')) prompt('joinPrompt', `<h2 id="prompt-h">Get the next deal before it is gone</h2><p>New off-market buildings, sent the day they are listed${S.cfg.whatsapp ? ', by email and WhatsApp' : ', by email'}. Free, and one tap to stop.</p>${captureForm('popup')}<p class="small muted">Already a member? <a href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a></p>`);
 }
 function welcomePrompt() {
   prompt(`welcome:${S.me.id}`, `<h2 id="prompt-h">Welcome to ${esc(S.cfg.siteName)}</h2><p>${S.cfg.whatsapp ? 'Two steps' : 'One step'} and deals start coming to you:</p><ol><li><b>Set up a buy box.</b> Say what you buy and you hear about matching deals first. Without one you hear about every deal, later.</li>${S.cfg.whatsapp ? '<li><b>Connect WhatsApp.</b> One tap, and new deals reach your phone the moment they are listed.</li>' : ''}</ol><div class="row"><button type="button" class="btn">Set up my buy box</button>${S.cfg.whatsapp ? '<a class="btn ghost" href="/alerts">Connect WhatsApp</a>' : ''}</div>`);
@@ -144,25 +144,39 @@ function welcomePrompt() {
 
 // ------------------------------------------------------------ pages
 async function home() {
-  const { listings, total } = await api('GET', '/api/listings?per=8');
+  const [{ listings, total, new_week: fresh }, st] = await Promise.all([api('GET', '/api/listings?per=8'), api('GET', '/api/stats').catch(() => null)]);
+  const site = esc(S.cfg.siteName), figs = st ? [st.deals >= 3 && [st.deals.toLocaleString('en-US'), 'deals on the desk'], st.deals >= 3 && st.asking && [short(st.asking), 'in asking prices'], st.sales >= 10 && [st.sales.toLocaleString('en-US'), 'recorded sales written up'], st.filings >= 10 && [st.filings.toLocaleString('en-US'), 'filed building plans tracked'], st.nyc && ['5', 'boroughs, every lot on record']].filter(Boolean) : [];
   main.innerHTML = `
   <section class="hero">
-    <div><h1>Off-market buildings, on one desk.</h1></div>
-    <div><p>Deals that never reach the open market, offered by owners and their brokers. Browse what is on the desk, sign one confidentiality agreement per deal, and open its deal room.</p>
-      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div>
-      ${S.cfg.nycData ? '<p class="small muted">Backed by market intelligence on every lot in New York City: owners, debt, violations and recorded sales. <a href="/data">See the data</a></p>' : ''}</div>
+    <div><h1>Off-market New York buildings, on one desk.</h1></div>
+    <div><p>Buildings for sale that are never advertised, offered by owners and their brokers. Free to browse. The address opens when you sign.</p>
+      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/alerts">Get deal alerts</a></div>
+      <p class="owner">Own a building? <a href="/list">Sell it quietly.</a> No public listing and no address shown. Buyers sign before they see it.</p></div>
   </section>
-  ${alertsBand()}
-  ${S.cfg.nycData ? `<p class="share boros"><span class="muted">New York City</span>${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p>` : ''}
-  ${total ? tape(listings, 'Latest deals') : '<div class="empty"><h3>Nothing is on the desk yet</h3><p class="muted">The first deals are being reviewed. Save a buy box to be told when one that fits you is listed, or list a deal of your own.</p><div class="row"><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a class="btn ghost" href="/list">List a deal</a></div></div>'}
+  ${figs.length >= 2 ? `<dl class="proof">${figs.map(([n, t]) => `<div><dt>${esc(t)}</dt><dd>${esc(n)}</dd></div>`).join('')}</dl>` : ''}
+  ${alertsBand('home')}
+  ${total ? tape(listings, `Latest deals${fresh ? ` <span class="tag new">${fresh} new this week</span>` : ''}`) : '<div class="empty"><h3>Nothing is on the desk yet</h3><p class="muted">The first deals are being reviewed. Leave your email above and you hear the day one is listed, or list a deal of your own.</p><div class="row"><a class="btn" href="/alerts">Get deal alerts</a><a class="btn ghost" href="/list">List a deal</a></div></div>'}
   ${total > listings.length ? `<p class="pager"><span class="muted small">Showing ${listings.length} of ${total}</span><a href="/deals">See every deal</a></p>` : ''}
+  ${S.cfg.nycData ? `<p class="share boros"><span class="muted">New York City</span>${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}<a href="/data">All data</a></p>` : ''}
   <ol class="steps">
     <li><h3>Find a deal</h3><p class="muted">Every deal shows the market, size, asking price and cap rate. The address and the seller stay hidden.</p></li>
     <li><h3>Sign the confidentiality agreement</h3><p class="muted">One signature opens that deal's room: the address, the seller's notes and the documents the seller has uploaded.</p></li>
     <li><h3>Deal with the seller</h3><p class="muted">Message the owner or their broker through the site and submit an offer with your price, deposit and timing.</p></li>
   </ol>
-  <section class="band"><div><h2>Tell us what you buy</h2><p class="muted">Save a buy box and get an alert the day a matching deal is listed.</p></div>
-    <a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a></section>`;
+  <section class="about"><h2>About the desk</h2><p>${site} is a private marketplace for buildings that are for sale but not advertised. Owners and their brokers list here because nothing identifying is shown in public: no address, no owner, no broker. A buyer signs a confidentiality agreement for one deal, and that deal's room opens. Every deal is reviewed before it goes live, and each one sits beside the public record for its lot: deeds, mortgages, violations and filed plans.</p><p><a href="/about">How ${site} works</a></p></section>
+  ${S.me ? `<section class="band dark"><div><h2>Tell us what you buy</h2><p>Save a buy box and matching deals reach you first, before they open to everyone.</p></div><a class="btn inv" href="/dashboard?tab=boxes">Set up a buy box</a></section>`
+    : `<section class="band dark"><div><h2>The next deal, in your inbox</h2><p>One email the day a building is listed${S.cfg.whatsapp ? ', and WhatsApp if you want it' : ''}. Free.</p></div>${store.get('subscribed') ? '<a class="btn inv" href="/alerts">Manage alerts</a>' : captureForm('home-foot')}</section>`}`;
+}
+function aboutPage() {
+  const site = esc(S.cfg.siteName), fee = esc(String(S.cfg.feePct));
+  main.innerHTML = `<div class="prose"><h1>About ${site}</h1>
+  <p class="lede">${site} is a private marketplace for buildings that are for sale but not advertised, with the public record for every lot in New York City beside them.</p>
+  <h2>For buyers</h2><p>Browsing is free and needs no account. Each deal shows its market, type, size, asking price and cap rate. The address, the documents and the people behind the deal stay hidden until you sign that deal's confidentiality agreement, which takes a minute and is recorded with your name and the time. Then you message the seller's side and make offers through the site.</p>
+  <h2>For owners and brokers</h2><p>Listing is free. Nothing identifying is shown in public, every buyer signs before seeing the address, and you see everyone who signed. Each deal is reviewed, including the lister's authority to offer it, before it goes live. <a href="/list">List a deal</a></p>
+  <h2>What it costs</h2><p>Nothing to browse, list or offer. A buyer who closes on a deal found here pays ${site} ${fee}% of the purchase price at closing, as set out in the confidentiality agreement. A broker's commission is separate and untouched. <a href="/pricing">Pricing</a></p>
+  <h2>The data</h2><p>Ownership, deeds and mortgages, violations, permits, liens and recorded sales are read from New York City and New York State records. News is written from recorded deeds and filed building plans. <a href="/data">See the data</a></p>
+  <h2>Deal alerts</h2><p>New deals are sent by email${S.cfg.whatsapp ? ' and WhatsApp' : ''} the day they are listed. <a href="/alerts">Get deal alerts</a></p>
+  ${S.cfg.contactEmail ? `<h2>Contact</h2><p><a href="/contact">Reach the ${site} team</a></p>` : ''}</div>`;
 }
 
 async function deals() {
@@ -170,19 +184,24 @@ async function deals() {
   const data = await api('GET', '/api/listings?' + p.toString());
   const pages = Math.max(1, Math.ceil(data.total / data.per));
   const link = (pg) => { const n = new URLSearchParams(p); n.set('page', pg); return '/deals?' + n; };
-  main.innerHTML = `<h1>Deals</h1>${alertsBand()}
+  const AREAS = [['nyc', 'All of New York City'], ['manhattan', 'Manhattan'], ['brooklyn', 'Brooklyn'], ['queens', 'Queens'], ['bronx', 'The Bronx'], ['staten-island', 'Staten Island']];
+  const moreOn = ['state', 'deal_type', 'price_min', 'price_max', 'units_min', 'cap_min', 'portfolio'].some((k) => g(k));
+  main.innerHTML = `<h1>Deals${data.new_week ? ` <span class="tag new">${data.new_week} new this week</span>` : ''}</h1>${alertsBand('deals')}
   <form class="filters" id="f">
     <div class="wide"><label for="q">Search</label><input id="q" name="q" value="${esc(g('q'))}" placeholder="City, state or keyword"></div>
-    <div><label for="st">State</label><select id="st" name="state">${opts(c.states, g('state'), 'Any')}</select></div>
+    <div><label for="ar">Area</label><select id="ar" name="area"><option value="">Anywhere</option><optgroup label="New York City">${opts(AREAS, g('area'))}</optgroup><option value="outside"${g('area') === 'outside' ? ' selected' : ''}>Outside New York City</option></select></div>
     <div><label for="at">Property type</label><select id="at" name="asset_type">${opts(c.assetTypes, g('asset_type'), 'Any')}</select></div>
-    <div><label for="dt">Offered by</label><select id="dt" name="deal_type">${opts(Object.entries(c.dealTypes), g('deal_type'), 'Any')}</select></div>
     <div><label for="so">Sort</label><select id="so" name="sort">${opts([['newest', 'Newest'], ['price_asc', 'Price, low to high'], ['price_desc', 'Price, high to low'], ['cap_desc', 'Cap rate'], ['units_desc', 'Units']], g('sort') || 'newest')}</select></div>
-    <div><label for="pmin">Min price</label><input id="pmin" name="price_min" inputmode="numeric" value="${esc(g('price_min'))}"></div>
-    <div><label for="pmax">Max price</label><input id="pmax" name="price_max" inputmode="numeric" value="${esc(g('price_max'))}"></div>
-    <div><label for="um">Min units</label><input id="um" name="units_min" inputmode="numeric" value="${esc(g('units_min'))}"></div>
-    <div><label for="cm">Min cap rate %</label><input id="cm" name="cap_min" inputmode="decimal" value="${esc(g('cap_min'))}"></div>
-    <div><label class="check"><input type="checkbox" name="portfolio" ${g('portfolio') === '1' ? 'checked' : ''}><span>Portfolios only</span></label></div>
-    <div class="row"><button class="btn" type="submit">Apply filters</button><a href="/deals">Clear</a></div>
+    <div class="row"><button class="btn" type="submit">Apply</button><a href="/deals">Clear</a></div>
+    <details class="more"${moreOn ? ' open' : ''}><summary>More filters: price, size, state</summary><div class="morein">
+      <div><label for="pmin">Min price</label><input id="pmin" name="price_min" inputmode="numeric" value="${esc(g('price_min'))}"></div>
+      <div><label for="pmax">Max price</label><input id="pmax" name="price_max" inputmode="numeric" value="${esc(g('price_max'))}"></div>
+      <div><label for="um">Min units</label><input id="um" name="units_min" inputmode="numeric" value="${esc(g('units_min'))}"></div>
+      <div><label for="cm">Min cap rate %</label><input id="cm" name="cap_min" inputmode="decimal" value="${esc(g('cap_min'))}"></div>
+      <div><label for="st">State</label><select id="st" name="state">${opts(c.states, g('state'), 'Any')}</select></div>
+      <div><label for="dt">Offered by</label><select id="dt" name="deal_type">${opts(Object.entries(c.dealTypes), g('deal_type'), 'Any')}</select></div>
+      <div><label class="check"><input type="checkbox" name="portfolio" ${g('portfolio') === '1' ? 'checked' : ''}><span>Portfolios only</span></label></div>
+    </div></details>
   </form>
   <div class="pager"><span class="muted small">${plural(data.total, 'deal', 'deals')}${data.total ? `, page ${data.page} of ${pages}` : ''}</span><button class="btn ghost sm" id="savebox">Save this search as a buy box</button></div>
   ${tape(data.listings)}
@@ -204,7 +223,7 @@ async function deals() {
   $('#savebox').onclick = async () => {
     if (!S.me) store.set('saveSearch', '1'); // carry the request through sign-in
     if (needLogin()) return;
-    if (!g('asset_type') && !g('state') && !g('price_min') && !g('price_max')) { toast('Choose a property type, a state or a price range first, then save the search.', true); return; }
+    if (!g('asset_type') && !g('state') && !g('price_min') && !g('price_max')) { toast('Choose a property type, a state (under More filters) or a price range first, then save the search.', true); return; }
     try {
       await api('POST', '/api/criteria', { name: [g('asset_type') || 'Any type', g('state') || 'any state'].join(', '), asset_types: g('asset_type') ? [g('asset_type')] : [], states: g('state') ? [g('state')] : [], deal_types: g('deal_type') ? [g('deal_type')] : [], price_min: g('price_min'), price_max: g('price_max'), units_min: g('units_min'), cap_min: g('cap_min') });
       toast('Saved as a buy box. Alerts are on.');
@@ -280,16 +299,25 @@ async function deal(id) {
           ${l.coop ? `<dt>Buyers' brokers</dt><dd>${l.coop === 'open' ? 'Welcome' : 'Principals only'}</dd>` : ''}
           ${!locked && S.cfg.nycData && l.state === 'NY' ? `<dt>Public records</dt><dd><a href="/property?q=${encodeURIComponent(l.address)}">Look up this building's ownership, debt and violations</a> <span class="muted small">(New York City only)</span></dd>` : ''}
         </dl>
-        ${locked ? `<div id="nda">${S.me ? `
+        ${locked ? `<div id="nda">${l.pending_signature ? `<p class="note info"><b>Your signature is recorded.</b> Confirm your email to open this deal room: we sent a link to ${esc(S.me.email)}. <button type="button" class="linkbtn" id="resend2">Send it again</button></p>` : S.me ? `
           <div class="ndatext" tabindex="0">${ndaText()}</div>
           <form id="ndaform" class="stack">
             <div><label for="sn">Type your full name to sign</label><input id="sn" name="signed_name" autocomplete="name" required placeholder="${esc(S.me.name)}"></div>
             <label class="check"><input type="checkbox" name="agree" required><span>I agree to this confidentiality agreement</span></label>
             <button class="btn" type="submit">Sign and open the deal room</button>
-          </form>` : `<p class="muted">Create a free account and sign the confidentiality agreement to see the address, the documents and the seller's notes, and to message the seller.</p>
-          <div class="row"><a class="btn" href="/signup?next=${here}">Create account</a><a href="/login?next=${here}">Sign in</a></div>`}</div>` : ''}
+          </form>` : `<p><b>Sign to open the deal room.</b> The address, the documents and the seller's notes open as soon as your email is confirmed. Signing creates your free account.</p>
+          <div class="ndatext" tabindex="0">${ndaText()}</div>
+          <form id="joinform" class="stack">
+            <div><label for="jn">Full name, which is your signature</label><input id="jn" name="name" autocomplete="name" required></div>
+            <div><label for="je">Email</label><input id="je" name="email" type="email" autocomplete="email" required></div>
+            <div><label for="jp">Choose a password</label><input id="jp" name="password" type="password" autocomplete="new-password" required minlength="10"><div class="hint">At least 10 characters.</div></div>
+            <label class="check"><input type="checkbox" name="agree" required><span>I agree to this confidentiality agreement, and to the <a href="/terms" target="_blank" rel="noopener">terms</a> and <a href="/privacy" target="_blank" rel="noopener">privacy policy</a></span></label>
+            <button class="btn" type="submit">Sign and open the deal room</button>
+            <p class="small muted">Already a member? <a href="/login?next=${here}">Sign in</a>${S.cfg.google ? ` or <a href="/api/auth/google?next=${here}">continue with Google</a>` : ''}</p>
+          </form>`}</div>` : ''}
       </div>
     </section>
+    <div id="ctx"></div>
     ${a.owner ? '' : '<div id="after"></div>'}
   </div>
   <aside class="side stack${a.owner ? ' own' : ''}">
@@ -299,9 +327,25 @@ async function deal(id) {
          <button class="btn ghost" id="watch">${l.watching ? 'Remove from watchlist' : 'Save to watchlist'}</button>
          ${locked ? '<a class="btn" href="#room">Sign to open the deal room</a>' : `<a class="btn" href="#offer">${!l.my_offer ? 'Make an offer' : l.my_offer.status === 'accepted' ? 'See agreed terms' : l.my_offer.status === 'submitted' && l.my_offer.by === 'seller' ? 'Review the counter' : l.my_offer.status === 'submitted' ? 'See your offer' : 'Make a new offer'}</a>`}`}
     ${l.published_at ? `<p class="small muted">Listed ${day(l.published_at)}</p>` : ''}
+    ${a.owner ? '' : `<div class="how"><h3>How the deal room works</h3><ol><li>Sign this deal's confidentiality agreement.</li><li>The address, documents and seller's notes open.</li><li>Message the ${l.deal_type === 'broker' ? 'listing broker' : 'seller'} and make an offer here.</li></ol>
+      <p class="small muted">${esc(l.deal_type_label)}${l.coop ? `. Buyers' brokers: ${l.coop === 'open' ? 'welcome' : 'principals only'}` : ''}. Free to browse and to offer. A buyer who closes pays ${esc(S.cfg.siteName)} ${esc(String(S.cfg.feePct))}% of the price at closing.</p></div>`}
   </aside></div>${a.owner ? '<div id="after"></div>' : ''}`;
   const w = $('#watch'); if (w) w.onclick = () => act(w, async () => { if (needLogin()) return; await api(l.watching ? 'DELETE' : 'POST', `/api/listings/${id}/watch`); toast(l.watching ? 'Removed from watchlist' : 'Saved to watchlist'); render(); });
   const nf = $('#ndaform'); if (nf) onSubmit(nf, async (o) => { await api('POST', `/api/listings/${id}/nda`, o); toast('Signed. The deal room is open.'); render(); });
+  const jf = $('#joinform'); if (jf) onSubmit(jf, async (o) => {
+    let r; try { r = await api('POST', `/api/listings/${id}/join`, { ...o, accept_terms: o.agree, ref: store.get('ref') || '' }); }
+    catch (e) { if (e.data && e.data.login) { toast('You already have an account with that email. Sign in to sign this agreement.', true); return go(`/login?next=${here}`); } throw e; }
+    await refreshMe(); toast(r.signed ? 'Signed. The deal room is open.' : 'Signed. Confirm your email to open the deal room.'); render();
+  });
+  const rs2 = $('#resend2'); if (rs2) rs2.onclick = () => act(rs2, async () => { await api('POST', '/api/auth/resend-verification'); toast('Sent. Check your email.'); });
+  // On a phone the action bar steps aside while the agreement itself is on screen.
+  const bar = $('.side'), nd = $('#nda'); if (bar && nd && 'IntersectionObserver' in window) new IntersectionObserver((es) => bar.classList.toggle('away', es[0].isIntersecting)).observe(nd);
+  if (!a.owner) api('GET', `/api/listings/${id}/context`).then((c) => {
+    const box = $('#ctx'); if (!box || location.pathname.indexOf(`/deals/${id}`) !== 0) return; const m = c.market;
+    box.innerHTML = `${m ? `<h2>${esc(m.name)} market</h2><div class="stats four"><div><b>${m.sales.toLocaleString('en-US')}</b>Building sales</div><div><b>${short(m.volume)}</b>Total volume</div><div><b>${short(m.median_price)}</b>Median price</div><div><b>${m.median_ppsf ? `$${m.median_ppsf.toLocaleString('en-US')}` : '—'}</b>Median per sq ft</div></div>
+      <p class="muted small">Building sales recorded across ${esc(m.name)} in ${ym(m.month)}, from city records. These are borough-wide figures and say nothing about where this building is. <a href="/nyc/${m.slug}">More on ${esc(m.name)}</a></p>` : ''}
+      ${c.others.length ? `<h2>Other deals on the desk</h2><table class="list"><tbody>${c.others.map((o) => `<tr data-href="${o.path}"><td><a href="${o.path}">${esc(o.title)}</a>${o.is_new ? '<span class="tag new">New</span>' : ''}<div class="muted small">${esc(o.city)}, ${o.state} | ${esc(o.asset_type)} | ${size(o)}</div></td><td class="right"><b>${short(o.price)}</b><div class="muted small">${o.cap_rate ? `${pct(o.cap_rate)} cap` : ''}</div></td></tr>`).join('')}</tbody></table><p class="pager"><a href="/deals">See every deal</a></p>` : ''}`;
+  }).catch(() => {});
   dealExtras(l);
   if (a.owner) await ownerPanel(l); else if (a.signed) buyerPanel(l);
 }
@@ -310,7 +354,7 @@ function dealExtras(l) {
   const room = $('#room'); if (!room) return;
   let html = '';
   if (l.status === 'live' && !l.early) {
-    const url = `${location.origin}/deals/${l.id}`, text = `${l.title}, ${l.city}, ${l.state} (${l.deal_no})`;
+    const url = `${location.origin}${l.path || `/deals/${l.id}`}`, text = `${l.title}, ${l.city}, ${l.state} (${l.deal_no})`;
     html += `<p class="share small"><span class="muted">Share this deal</span><a href="https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(text)}&body=${encodeURIComponent(url)}">Email</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button>${S.me && (S.me.role === 'admin' || l.access.owner) ? `<button type="button" class="linkbtn" id="copypost" data-post="${esc(`New on ${S.cfg.siteName}\n${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, money(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n\n${String(l.summary || '').slice(0, 280)}\n\nDetails and documents after a short confidentiality agreement:\n${url}`)}">Copy group post</button>` : ''}</p>`;
   }
   if (S.cfg.analyst) {
@@ -319,8 +363,15 @@ function dealExtras(l) {
       ? `<form id="askf" class="stack"><label for="askq">Your question about this deal</label><textarea id="askq" name="question" rows="2" maxlength="600" required placeholder="What is the price per unit, and what cap rate do I get at 5% under asking?"></textarea><div><button class="btn ghost" type="submit">Ask</button></div></form><div id="askout" class="answer" aria-live="polite"></div><p class="muted small">Answers are written by an AI model from the figures on this page${l.access.unlocked ? " and the seller's notes" : ''}. The address and the seller's name are never sent. Check every number before you rely on it.</p>`
       : `<p class="muted">Ask a question about this deal's numbers and get a written answer that shows its arithmetic. Part of Pro.</p><a class="btn ghost" href="${S.me ? '/pricing' : `/login?next=${encodeURIComponent(location.pathname)}`}">${S.me ? 'See Pro' : 'Sign in'}</a>`}</fieldset>`;
   }
+  if (!l.access.unlocked && !l.pending_signature) html += `<details class="ask"><summary>Ask the desk a question before you sign</summary><form id="deskq" class="stack">
+    ${S.me ? '' : '<div><label for="dqe">Your email</label><input id="dqe" name="email" type="email" autocomplete="email" required></div>'}
+    <div><label for="dqq">Your question</label><textarea id="dqq" name="question" rows="3" maxlength="800" required placeholder="Is the building delivered vacant? What is the in-place rent roll?"></textarea>
+    <div class="hint">Goes to the ${esc(S.cfg.siteName)} team, not the seller, and we answer by email. We cannot share the address, the owner or documents before you sign.</div></div>
+    ${S.me ? '' : '<label class="check"><input type="checkbox" name="alerts" checked><span>Also email me new deals</span></label>'}
+    <div><button class="btn ghost" type="submit">Send question</button></div></form></details>`;
   if (!html) return;
   room.insertAdjacentHTML('afterend', html);
+  const dq = $('#deskq'); if (dq) onSubmit(dq, async (o) => { const r = await api('POST', `/api/listings/${l.id}/ask`, o); if (r.subscribed) store.set('subscribed', '1'); dq.outerHTML = `<p class="note info" role="status"><b>Sent.</b> We will answer by email, usually within one business day.${r.confirm ? ' We also sent a link to confirm your email for deal alerts.' : ''}</p>`; });
   const gp = $('#copypost'); if (gp) gp.onclick = async () => { try { await navigator.clipboard.writeText(gp.dataset.post); toast('Post copied. Paste it into your WhatsApp group.'); } catch { toast(gp.dataset.post); } };
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
   const f = $('#askf'); if (f) onSubmit(f, async (o) => { const out = $('#askout'); out.textContent = 'Working on it. This takes a few seconds.'; try { out.textContent = (await api('POST', `/api/listings/${l.id}/analyst`, o)).answer; } catch (e) { out.textContent = ''; throw e; } });
@@ -460,19 +511,43 @@ function negotiationRows(offers, lister) {
 }
 // ------------------------------------------------------------ list a deal
 async function listDeal(id) {
-  if (!S.me && !id) { // explain how listing works before asking a new owner or broker to sign in
-    main.innerHTML = `<h1>List a deal</h1><p class="muted">For owners and for brokers with a listing. Listing is free. ${esc(S.cfg.siteName)} earns ${esc(String(S.cfg.feePct))}% of the price from the buyer at closing; your commission is separate and untouched.</p>
-    <ol class="steps"><li><h3>Enter the deal</h3><p class="muted">A public title, market, size and asking price, plus the address and your notes for the deal room. About five minutes. Have the name of the owner of record ready.</p></li>
+  if (!S.me && !id) { // a short start: a few fields make the draft and the account together
+    const c0 = S.cfg;
+    main.innerHTML = `<h1>List a deal</h1><p class="lede">For owners, and for brokers with a listing. Free to list. Nothing is public until we review it, and buyers see no address, no names and no documents until they sign.</p>
+    <form id="sf" class="form"><fieldset><legend>Start with the basics</legend><div class="grid">
+      <div><label for="s1">You are</label><select id="s1" name="lister_capacity">${opts([['owner', 'The owner'], ['agent', "The owner's authorized representative"], ['broker', 'The listing broker']], 'owner')}</select></div>
+      <div><label for="s2">Property type</label><select id="s2" name="asset_type">${opts(c0.assetTypes, 'Multifamily')}</select></div>
+      <div class="full"><label for="s3">Property address</label><input id="s3" name="address" required autocomplete="off"><div class="hint">Never shown in public. A buyer sees it only after signing the confidentiality agreement.</div></div>
+      <div><label for="s4">City or borough</label><input id="s4" name="city" required placeholder="Brooklyn"></div>
+      <div><label for="s5">State</label><select id="s5" name="state">${opts(c0.states, 'NY')}</select></div>
+      <div><label for="s6">Asking price</label><input id="s6" name="price" inputmode="decimal" required placeholder="12,500,000 or 12.5M"></div>
+      <div><label for="s7">Units or keys, if any</label><input id="s7" name="units" inputmode="numeric"></div>
+      <div class="full"><label for="s8">Owner of record</label><input id="s8" name="owner_of_record" required><div class="hint">The name on the deed. Only our reviewers see it, to confirm authority to sell.</div></div>
+      <div><label for="s9">Your name</label><input id="s9" name="contact_name" autocomplete="name" required></div>
+      <div><label for="s10">Email</label><input id="s10" name="contact_email" type="email" autocomplete="email" required></div>
+      <div><label for="s11">Phone</label><input id="s11" name="contact_phone" autocomplete="tel"></div>
+      <div id="slic" hidden><label for="s12">Broker license number and state</label><input id="s12" name="license_no"></div>
+      <div class="full"><label class="check"><input type="checkbox" name="accept_terms" required><span>I accept the <a href="/terms" target="_blank" rel="noopener">terms</a> and <a href="/privacy" target="_blank" rel="noopener">privacy policy</a></span></label></div>
+    </div></fieldset>
+    <p><button class="btn" type="submit">Save my draft</button> <a href="/login?next=%2Flist">I already have an account</a></p>
+    <p class="hint">This saves a private draft and creates your account from your email. Next you add a public summary, photos and documents, then send it for review. ${esc(c0.siteName)} earns ${esc(String(c0.feePct))}% from the buyer at closing; your commission is separate and untouched.</p></form>
+    <ol class="steps"><li><h3>Enter the deal</h3><p class="muted">The basics now. The public summary, photos and deal room documents on the next screen.</p></li>
     <li><h3>We review it</h3><p class="muted">Every deal is checked before it goes live, including your authority to offer it. You get an email with the result.</p></li>
-    <li><h3>Buyers sign, then see it</h3><p class="muted">The public sees no address and no names. A buyer signs a confidentiality agreement, recorded with their name and the time, before the address, your documents and your contact details are shown. You see everyone who signed.</p></li></ol>
-    <p class="muted">Brokers: your brokerage and license number appear in the deal room, you state your commission terms and whether buyers' brokers are welcome, and messages and offers come to you, not the owner.</p>
-    <div class="row"><a class="btn" href="/signup?next=%2Flist">Create a free account</a><a class="btn ghost" href="/login?next=%2Flist">Sign in</a></div>`; return;
+    <li><h3>Buyers sign, then see it</h3><p class="muted">A buyer signs a confidentiality agreement, recorded with their name and the time, before anything identifying is shown. You see everyone who signed.</p></li></ol>`;
+    const cap = $('#s1'); cap.onchange = () => { $('#slic').hidden = cap.value !== 'broker'; }; cap.onchange();
+    onSubmit($('#sf'), async (o) => {
+      let r; try { r = await api('POST', '/api/listings/start', { ...o, ref: store.get('ref') || '' }); }
+      catch (e) { if (e.data && e.data.login) { toast('You already have an account with that email. Sign in to list this deal.', true); return go('/login?next=%2Flist'); } throw e; }
+      await refreshMe(); toast('Draft saved. We emailed you a link to choose a password.'); go(`/list/${r.id}`);
+    });
+    return;
   }
   if (needLogin()) return;
   const c = S.cfg, l = id ? (await api('GET', `/api/listings/${id}`)).listing : {}, v = (k) => esc(l[k] ?? '');
   const ct = l.contact || { name: S.me.name, phone: S.me.phone, email: S.me.email }, live = ['live', 'under_contract'].includes(l.status);
   main.innerHTML = `<h1>${id ? 'Edit deal' : 'List a deal'}</h1>
   <p class="small muted">${id ? '<a href="#files-step">Skip to photos, documents and sending for review</a>' : 'Step 1 of 3: the deal. Next: photos and documents, then send for review.'}</p>
+  ${id && l.status === 'draft' && !l.summary ? '<p class="note info"><b>Your draft is saved.</b> Add a public summary, check the title we wrote for you, then add photos and documents and send it for review.</p>' : ''}
   <p class="muted">${id ? `${l.deal_no} ${tag(l.status)}` : 'Listing a deal is free. We review every deal before it goes live. Buyers see the address, your documents and your notes only after they sign the confidentiality agreement.'}</p>
   ${l.review_note ? `<p class="note">${esc(l.review_note)}</p>` : ''}
   ${l.status === 'pending' ? '<p class="note info">This deal is in review. We aim to review within one business day and will email you the result.</p>' : ''}
@@ -719,6 +794,8 @@ async function admin() {
   const pending = d.listings.filter((l) => l.status === 'pending'), cap = { owner: 'the owner', agent: 'an authorized representative', broker: 'the listing broker' };
   main.innerHTML = `<h1>Admin</h1><div id="feeds">${feedsBox(feeds)}</div>${waBox(wap)}
   <div class="stats"><div><b>${s.pending}</b>In review</div><div><b>${s.live}</b>Live deals</div><div><b>${s.users}</b>Accounts</div><div><b>${s.pro}</b>Pro members</div><div><b>${s.ndas}</b>Agreements signed</div><div><b>${s.offers}</b>Offers</div></div>
+  <div class="stats"><div><b>${s.subscribers}</b>Email-only subscribers</div><div><b>${s.whatsapp}</b>On WhatsApp</div><div><b>${s.week_subs}</b>New subscribers, 7 days</div><div><b>${s.boxes}</b>Buy boxes</div><div><b>${s.questions}</b>Open questions</div><div><b>${s.week_users}</b>New accounts, 7 days</div></div>
+  <div id="deskqs"></div>
   <p class="muted small">Last 7 days: ${plural(s.week_deals, 'deal', 'deals')} went live, ${plural(s.week_users, 'account', 'accounts')} created, ${plural(s.week_ndas, 'agreement', 'agreements')} signed, ${plural(s.week_offers, 'offer', 'offers')}. ${plural(s.boxes, 'buy box', 'buy boxes')} saved. ${s.signed_14d} of ${plural(s.live, 'live deal', 'live deals')} had an agreement signed within 14 days. ${s.users ? Math.round(s.pro / s.users * 100) : 0}% of accounts are Pro.</p>
   <div id="leads"></div>
   <h2>Waiting for review</h2>
@@ -731,11 +808,16 @@ async function admin() {
   <p class="muted small">${find ? `Showing matches for "${esc(find)}".` : `Showing the newest ${Math.min(200, d.total_listings)} of ${d.total_listings} deals and ${Math.min(200, d.total_users)} of ${d.total_users} accounts. Search to reach older ones.`}</p>
   <h2>All deals</h2><div class="scroll"><table class="list"><thead><tr><th>Deal</th><th>Status</th><th>Seller</th><th class="right">Views</th><th></th></tr></thead><tbody>${d.listings.map((l) => `<tr><td><a href="/deals/${l.id}">${esc(l.title)}</a><div class="muted small">${l.deal_no}, ${esc(l.city)}, ${l.state}</div></td><td>${tag(l.status)}${l.featured ? '<span class="tag feat">Featured</span>' : ''}${l.seller_verified ? '<span class="tag live">Verified</span>' : ''}</td><td class="small">${esc(l.owner_email)}</td><td class="right">${l.views}</td>
     <td class="acts"><div class="row">${l.status === 'live' ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="feature" data-on="${l.featured ? 0 : 1}">${l.featured ? 'Unfeature' : 'Feature'}</button>${l.early ? `<button class="btn ghost sm" data-rev="${l.id}" data-act="open">Open to everyone now</button>` : ''}<button class="btn quiet sm" data-rev="${l.id}" data-act="unpublish">Withdraw deal</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>
-  <h2>Accounts</h2><div class="scroll"><table class="list"><thead><tr><th>Person</th><th>Role</th><th>Plan</th><th>Joined</th><th></th></tr></thead><tbody>${d.users.map((u) => { const me = u.id === S.me.id; return `<tr><td>${esc(u.name)} ${u.disabled ? '<span class="tag stamp">Disabled</span>' : ''}${me ? '<span class="tag quiet">You</span>' : ''}<div class="muted small">${esc(u.email)} ${esc(u.company || '')} ${u.license_no ? `Lic. ${esc(u.license_no)}` : ''}</div></td>
+  <h2>Accounts</h2><div class="scroll"><table class="list"><thead><tr><th>Person</th><th>Role</th><th>Plan</th><th>Joined</th><th></th></tr></thead><tbody>${d.users.map((u) => { const me = u.id === S.me.id; return `<tr><td>${esc(u.name || (u.email.endsWith('@whatsapp.invalid') ? 'WhatsApp subscriber' : u.email))} ${u.lite ? '<span class="tag quiet">Subscriber</span>' : ''}${u.whatsapp ? '<span class="tag live">WhatsApp</span>' : ''}${u.disabled ? '<span class="tag stamp">Disabled</span>' : ''}${me ? '<span class="tag quiet">You</span>' : ''}<div class="muted small">${u.email.endsWith('@whatsapp.invalid') ? '' : esc(u.email)} ${esc(u.company || '')} ${u.license_no ? `Lic. ${esc(u.license_no)}` : ''}</div></td>
     <td>${me ? esc(u.role) : `<select data-user="${u.id}" data-field="role" aria-label="Role for ${esc(u.name)}">${opts(['buyer', 'seller', 'broker', 'lender', 'admin'], u.role)}</select>`}</td>
     <td><select data-user="${u.id}" data-field="plan" aria-label="Plan for ${esc(u.name)}">${opts(['free', 'pro'], u.plan)}</select></td>
     <td class="small nowrap">${day(u.created_at)}${u.referrals ? `<div class="muted">${u.referrals} referred</div>` : ''}${u.email_verified ? '' : '<div class="muted">Email not confirmed</div>'}</td><td class="acts"><div class="row"><button class="btn ghost sm" data-user="${u.id}" data-pof="${u.pof_verified ? 0 : 1}">${u.pof_verified ? 'Remove funds verified' : 'Mark funds verified'}</button>${u.totp_enabled && !me ? `<button class="btn ghost sm" data-user="${u.id}" data-totp="1">Reset two-step</button>` : ''}${me ? '' : `<button class="btn quiet sm" data-user="${u.id}" data-disable="${u.disabled ? 0 : 1}">${u.disabled ? 'Enable' : 'Disable'}</button>`}</div></td></tr>`; }).join('')}</tbody></table></div>`;
   const run = (el, fn, said) => act(el, async () => { await fn(); toast(said); render(); });
+  if (s.questions) api('GET', '/api/admin/questions').then(({ questions }) => {
+    const box = $('#deskqs'), open = questions.filter((x) => x.status === 'open'); if (!box || !open.length) return;
+    box.innerHTML = `<h2>Questions for the desk</h2><p class="muted small">Asked before signing. Answer by email, and do not share the address, the owner or documents. Only you see these; the lister does not.</p>${open.map((x) => `<div class="msg"><p class="muted small">${esc(x.email)} on "${esc(x.title)}", ${when(x.created_at)}</p><p>${esc(x.body)}</p><div class="row"><a class="btn sm" href="mailto:${esc(x.email)}?subject=${encodeURIComponent(`Your question about ${x.title}`)}">Answer by email</a><button class="btn ghost sm" data-dq="${x.id}">Mark answered</button></div></div>`).join('')}`;
+    $$('[data-dq]').forEach((b) => { b.onclick = () => run(b, () => api('POST', `/api/admin/questions/${b.dataset.dq}`), 'Marked answered'); });
+  }).catch(() => {});
   api('GET', '/api/admin/news/leads').then(({ leads }) => {
     const box = $('#leads'); if (!box || !leads.length) return;
     box.innerHTML = `<h2>News leads</h2><p class="muted small">Sent by members. Edit the wording, then publish or discard. Nothing appears on the News page until you publish it.</p>${leads.map((n) => `<div class="msg"><p class="muted small">From ${esc(n.user_name || 'a member')}${n.user_email ? ` (${esc(n.user_email)})` : ''}, ${day(n.created_at)}${n.url ? `. <a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">Source</a>` : ''}</p><label class="small" for="lt${n.id}">Headline</label><input id="lt${n.id}" value="${esc(n.title)}" maxlength="160"><label class="small" for="lb${n.id}">Text</label><textarea id="lb${n.id}">${esc(n.body)}</textarea><div class="row"><button class="btn sm" data-lead="${n.id}" data-act="publish">Publish</button><button class="btn ghost sm" data-lead="${n.id}" data-act="discard">Discard</button></div></div>`).join('')}`;
@@ -764,7 +846,10 @@ async function admin() {
 // ------------------------------------------------------------ account pages
 function authPage(mode) {
   const next = new URLSearchParams(location.search).get('next') || '/dashboard', signup = mode === 'signup';
+  const gq = new URLSearchParams(location.search).get('google');
   main.innerHTML = `<h1>${signup ? 'Create account' : 'Sign in'}</h1>${new URLSearchParams(location.search).has('next') ? '<p class="muted">Sign in or create a free account to continue.</p>' : ''}
+  ${gq === 'twostep' ? '<p class="note info">This account uses two-step sign-in, so sign in with your password and code.</p>' : gq ? '<p class="note">Google sign-in did not complete. Try again, or use your email and password.</p>' : ''}
+  ${S.cfg.google ? `<p><a class="btn ghost google" href="/api/auth/google?next=${encodeURIComponent(next)}">Continue with Google</a></p><p class="muted small">${signup ? 'By continuing you accept the <a href="/terms">terms</a> and <a href="/privacy">privacy policy</a>. ' : ''}Or use your email:</p>` : ''}
   <form id="af" class="form stack">
     ${signup ? `<div><label for="n">Full name</label><input id="n" name="name" autocomplete="name" required></div>
     <div><label for="co">Company</label><input id="co" name="company" autocomplete="organization"></div>
@@ -807,8 +892,13 @@ async function reset() {
   onSubmit($('#rf'), async (o) => { await api('POST', '/api/auth/reset', { ...o, token }); toast('Password saved. Sign in with it.'); go('/login'); });
 }
 async function verify() {
-  try { await api('POST', '/api/auth/verify', { token: new URLSearchParams(location.search).get('token') || '' }); await refreshMe(); main.innerHTML = '<h1>Email confirmed</h1><p><a class="btn" href="/deals">Browse deals</a></p>'; }
-  catch (e) { main.innerHTML = `<h1>That link did not work</h1><p class="muted">${esc(e.message)}</p>`; }
+  try {
+    const r = await api('POST', '/api/auth/verify', { token: new URLSearchParams(location.search).get('token') || '' }); await refreshMe();
+    if (r.subscriber) { store.set('subscribed', '1'); main.innerHTML = `<div class="alerts"><h1>You are on the list</h1><p class="lede">New deals will be emailed to you the day they are listed.</p>${r.whatsapp ? `<section class="chan"><h2>Add WhatsApp</h2>${waConnect(r.whatsapp)}</section>` : ''}<p><a class="btn ghost" href="/deals">Browse deals</a></p></div>`; return; }
+    const o = r.opened && r.opened[0];
+    main.innerHTML = o ? `<h1>Email confirmed</h1><p>Your signature on "${esc(o.title)}" is now in effect and its deal room is open.</p><p><a class="btn" href="${S.me ? esc(o.path) : `/login?next=${encodeURIComponent(o.path)}`}">${S.me ? 'Open the deal room' : 'Sign in to open the deal room'}</a></p>`
+      : `<h1>Email confirmed</h1><p><a class="btn" href="/deals">Browse deals</a> ${S.me ? '<a href="/alerts">Set up deal alerts</a>' : ''}</p>`;
+  } catch (e) { main.innerHTML = `<h1>That link did not work</h1><p class="muted">${esc(e.message)}</p>`; }
 }
 async function unsubscribePage() {
   try { await api('GET', `/api/unsubscribe${location.search}`); if (S.me) await refreshMe(); main.innerHTML = '<h1>New-deal emails are off</h1><p class="muted">You will no longer get an email for every new deal. If you set up a buy box, alerts for deals that fit it still arrive, along with messages about your own deals and offers.</p><p><a class="btn" href="/deals">Browse deals</a> <a href="/dashboard?tab=account">Turn them back on</a></p>'; }
@@ -1053,10 +1143,10 @@ async function forumTopic(id) {
   $$('[data-delpost]').forEach((b) => { b.onclick = () => act(b, async () => { if (!confirm('Delete this reply?')) return; await api('DELETE', `/api/forum/posts/${b.dataset.delpost}`); toast('Reply deleted'); render(); }); });
 }
 const newsBody = (n) => String(n.body).split(/\n+/).map((p) => `<p>${esc(p)}</p>`).join('');
-const newsFoot = (n) => `<p class="small">${n.bbl && S.cfg.nycData ? `<a href="/property/${esc(n.bbl)}">See the property record</a>` : ''}${n.url ? `${n.bbl ? ' <span class="muted">|</span> ' : ''}<a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">${n.kind === 'sale' ? 'The recorded deed' : 'Read the source'}</a>` : ''}</p>`;
+const newsFoot = (n) => `<p class="small">${n.bbl && ['sale', 'filing'].includes(n.kind) ? `<a href="/building/${esc(n.bbl)}">Everything on this building</a> <span class="muted">|</span> ` : ''}${n.bbl && S.cfg.nycData ? `<a href="/property/${esc(n.bbl)}">See the property record</a>` : ''}${n.url ? `${n.bbl ? ' <span class="muted">|</span> ' : ''}<a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">${n.kind === 'sale' ? 'The recorded deed' : 'Read the source'}</a>` : ''}</p>`;
 async function newsPage() {
   const { news } = await api('GET', '/api/news'), admin = S.me?.role === 'admin';
-  main.innerHTML = `<h1>News</h1><p class="muted">Building sales across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city deed records.</p>
+  main.innerHTML = `<h1>News</h1><p class="muted">Building sales and filed plans across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city records.</p>${alertsBand('news')}
   ${news.length ? news.map((n) => `<article class="msg"><h2><a href="/news/${n.id}">${esc(n.title)}</a></h2><time>${day(n.created_at)}</time>${['sale', 'report', 'filing'].includes(n.kind) ? ` <span class="muted small">${esc(S.cfg.siteName)} Research</span>` : ''}${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(String(n.body).split(/\n+/)[0])}</p></article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Recorded sales and newly filed building plans appear here each day.</p></div>'}
   ${admin ? '<p><button class="btn ghost sm" type="button" id="newsref">Fetch new recorded sales now</button> <a href="/admin">Review news leads</a></p>' : ''}
   ${S.me ? `<form id="nf" class="form"><fieldset><legend>Send us a lead</legend><p class="hint">Know about a sale, a financing or a building coming to market? Tell us. We read every lead and decide what to publish. Your name is not shown.</p><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required maxlength="160"></div><div><label for="n2">What happened</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to a source, if there is one</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Send lead</button></p></div></fieldset></form>` : '<p class="muted">Have a lead on a sale or a building coming to market? <a href="/login">Sign in</a> to send it to us.</p>'}`;
@@ -1067,21 +1157,36 @@ async function newsPage() {
 async function newsItem(id) {
   let n; try { n = (await api('GET', `/api/news/${id}`)).item; } catch { main.innerHTML = '<div class="empty"><h1>Article not found</h1><p><a href="/news">All news</a></p></div>'; return; }
   document.title = `${n.title} | ${S.cfg.siteName}`; joinPrompt('newsViews', 3);
-  main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${['sale', 'report', 'filing'].includes(n.kind) ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p>${newsBody(n)}${newsFoot(n)}</article>
-  ${S.me ? '' : `<div class="note info"><b>Buying in New York?</b> Off-market buildings are listed on ${esc(S.cfg.siteName)} before they reach the open market. <a href="/signup">Create a free account</a> to see them.</div>`}`;
+  const url = `${location.origin}/news/${n.id}`, more = (await api('GET', '/api/news').catch(() => ({ news: [] }))).news.filter((x) => x.id !== n.id).slice(0, 4);
+  main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${['sale', 'report', 'filing'].includes(n.kind) ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p>${newsBody(n)}${newsFoot(n)}
+  <p class="share small"><span class="muted">Share</span><a href="https://wa.me/?text=${encodeURIComponent(`${n.title} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(n.title)}&body=${encodeURIComponent(url)}">Email</a><a href="https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}" target="_blank" rel="noopener">LinkedIn</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button></p></article>
+  ${S.me ? '' : `<section class="band dark"><div><h2>Buying in New York?</h2><p>Off-market buildings are listed on ${esc(S.cfg.siteName)} before they reach the open market. Get each one the day it is listed.</p></div>${store.get('subscribed') ? '<a class="btn inv" href="/deals">Browse deals</a>' : captureForm('article')}</section>`}
+  ${more.length ? `<h2>More news</h2>${more.map((x) => `<article class="msg"><h2><a href="/news/${x.id}">${esc(x.title)}</a></h2><time>${day(x.created_at)}</time></article>`).join('')}` : ''}`;
+  const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
 }
 async function dataPage() {
-  const tile = (href, title, text) => `<a class="tile" href="${href}"><b>${title}</b><span>${text}</span></a>`;
+  const st = await api('GET', '/api/stats').catch(() => null), n = (v) => Number(v).toLocaleString('en-US');
+  const tile = (href, title, text, fig) => `<a class="tile" href="${href}"><b>${title}</b>${fig ? `<em>${fig}</em>` : ''}<span>${text}</span></a>`;
   main.innerHTML = `<h1>Data</h1><p class="lede">Market intelligence on every lot in New York City, read live from city and state records.</p>
-  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.')}
-  ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.')}
+  <div class="tiles">${tile('/property', 'Property records', 'Search an address for ownership, deeds and mortgages, violations, permits, court cases, liens, nearby sales and unused floor area.', 'Every lot, five boroughs')}
+  ${tile('/rankings', 'Lenders, buyers and sellers', 'Who is most active, ranked by recorded deeds and mortgages over the past year.', 'Past 12 months')}
   ${tile('/air-rights', 'Air rights', 'Lots with the most unused development rights, by borough.')}
   ${tile('/lender-match', 'Find a lender', 'Lenders ranked by the loans they have recorded on property like yours, with the loans that prove it.')}
   ${tile('/distressed', 'Distressed buildings', 'Buildings on the most recent city tax lien sale list, by borough.')}
   ${tile('/map', 'Property map', 'Recorded sales, the lien list and the largest buildings, on a map.')}
-  ${tile('/news', 'Recorded sales', 'Building sales as they are recorded, written up each day.')}</div>
+  ${tile('/news', 'Recorded sales and filed plans', 'Building sales and new-building, demolition and conversion plans, written up each day.', st && (st.sales || st.filings) ? `${n(st.sales)} sales and ${n(st.filings)} filings so far` : '')}</div>
   <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
-  <p class="muted small">Sources: NYC Department of Finance (ACRIS, rolling sales, lien sale lists), City Planning (PLUTO), Buildings, Housing Preservation and Development, and the New York Department of State.</p>`;
+  <section class="about"><h2>About the data</h2><p>Nothing here is estimated. Ownership, deeds and mortgages come from the Department of Finance's ACRIS system, sales from its rolling sales file, lot and building facts from City Planning's PLUTO, violations and permits from Buildings and from Housing Preservation and Development, and company filings from the New York Department of State. Records are read when you ask for them, so a page is as current as the city's own files.</p></section>
+  ${S.me ? '' : alertsBand('data')}`;
+}
+async function buildingPage(bbl) {
+  let b; try { b = (await api('GET', `/api/buildings/${bbl}`)).building; } catch { main.innerHTML = '<div class="empty"><h1>Building page not found</h1><p class="muted">We publish a page for a building once a recorded sale or a filed plan has been written up.</p><a class="btn" href="/news">See the news</a></div>'; return; }
+  main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / <a href="/news">News</a></p><h1>${esc(b.address)}</h1><p class="muted">${esc(b.borough === 'the Bronx' ? 'The Bronx' : b.borough)}, New York City</p>
+  <h2>On the record</h2>${b.articles.map((x) => `<article class="msg"><h2><a href="/news/${x.id}">${esc(x.title)}</a></h2><time>${day(x.created_at)}</time> <span class="muted small">${x.kind === 'sale' ? 'Recorded sale' : 'Filed plan'}</span><p>${esc(x.lead)}</p></article>`).join('')}
+  <p class="muted small">Written by ${esc(S.cfg.siteName)} Research from deeds recorded with the Department of Finance and applications filed with the Department of Buildings.</p>
+  <h2>The full record</h2><p>Ownership, every deed and mortgage, violations, permits, liens and unused floor area for this lot.</p>
+  <p>${S.me ? `<a class="btn" href="/property/${esc(b.bbl)}">Open the property record</a>` : `<a class="btn" href="/signup?next=${encodeURIComponent(`/property/${b.bbl}`)}">Create a free account to open it</a> <a href="/login?next=${encodeURIComponent(`/property/${b.bbl}`)}">Sign in</a>`}</p>
+  ${S.me ? '' : alertsBand('building')}`;
 }
 
 // ------------------------------------------------------------ data pages: boroughs, distressed list, lender match, map
@@ -1234,12 +1339,46 @@ async function lendersPage() {
 }
 
 // ------------------------------------------------------------ deal alerts: the one place to turn on WhatsApp and email
-// A strip shown on the busiest pages until the visitor has alerts on.
-function alertsBand() {
+// A strip shown on the busiest pages until the visitor has alerts on. A visitor only has to type an email.
+let capN = 0;
+function captureForm(source, cta = 'Get deal alerts') {
+  const id = `cap${++capN}`;
+  const w = S.cfg.whatsappJoin;
+  // Two ways in, side by side: type an email, or tap once for WhatsApp. Whichever is picked, the other is offered next.
+  return `<div class="pick"><form class="capture" data-source="${esc(source)}" novalidate><label class="sr" for="${id}">Your email</label><input id="${id}" name="email" type="email" autocomplete="email" inputmode="email" placeholder="Your email" required><button class="btn" type="submit">${cta}</button></form>${w ? `<span class="or">or</span><a class="btn wa" href="${esc(w.link)}" target="_blank" rel="noopener" data-wajoin>Get them on WhatsApp</a>` : ''}</div>`;
+}
+// What follows the email: the one-tap WhatsApp link, a code to scan from a computer, and a contact card so the chat shows our name.
+function waConnect(w) {
+  const site = esc(S.cfg.siteName);
+  return `<p><b>Tap the button, then press send.</b> WhatsApp opens with the message <b>JOIN ${esc(w.code)}</b> already typed to ${site}. Sending it connects you.</p>
+    <p><a class="btn big wa" href="${esc(w.link)}" target="_blank" rel="noopener">Get deals on WhatsApp</a></p>
+    ${w.qr ? `<div class="qrrow"><svg class="qr" viewBox="0 0 ${w.qr.size} ${w.qr.size}" width="150" height="150" role="img" aria-label="QR code that opens WhatsApp on your phone"><rect width="${w.qr.size}" height="${w.qr.size}" fill="#fff"/><path d="${w.qr.d}"/></svg><p class="muted small">On a computer? Point your phone's camera at this code. It opens WhatsApp on the phone with the same message.</p></div>` : ''}
+    <p class="muted small"><a href="/contact.vcf">Save ${site} to your contacts</a> so the chat shows our name instead of a number. By connecting you agree to receive ${site} messages on WhatsApp; reply STOP there to turn them off.</p>`;
+}
+function captureDone(r) {
+  if (r.member) return '<p><b>You already have an account with that email.</b> <a href="/login?next=%2Falerts">Sign in</a> to manage your alerts.</p>';
+  return `<p><b>${r.confirm ? 'Check your email.' : 'You are on the list.'}</b> ${r.confirm ? `We sent a link to ${esc(r.email)}. Open it and deals start arriving.` : `New deals will be emailed to ${esc(r.email)}.`}</p>
+    ${r.whatsapp ? `<p><a class="btn wa" href="${esc(r.whatsapp.link)}" target="_blank" rel="noopener">Also get deals on WhatsApp</a></p><p class="small">Opens WhatsApp with a message already typed. Press send and you are connected. <a href="/alerts">On a computer? Scan a code instead.</a></p>` : ''}`;
+}
+document.addEventListener('submit', async (e) => {
+  const f = e.target.closest ? e.target.closest('form.capture') : null; if (!f) return;
+  e.preventDefault(); const btn = $('button', f), inp = f.elements.email; if (btn.disabled) return;
+  btn.disabled = true; inp.removeAttribute('aria-invalid');
+  try {
+    const r = await api('POST', '/api/subscribe', { email: inp.value, source: f.dataset.source });
+    if (!r.member) store.set('subscribed', '1');
+    if (location.pathname === '/alerts' && !r.member) return render();
+    const box = document.createElement('div'); box.className = 'capdone'; box.setAttribute('role', 'status'); box.innerHTML = captureDone(r); (f.closest('.pick') || f).replaceWith(box);
+  } catch (err) { toast(err.message, true); inp.setAttribute('aria-invalid', 'true'); inp.focus(); btn.disabled = false; }
+});
+document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('[data-wajoin]')) store.set('subscribed', '1'); });
+function alertsBand(source = 'band') {
   const wa = S.cfg.whatsapp;
-  if (!S.me) return `<p class="cta-band"><span><b>Hear about new deals first.</b> ${wa ? 'New off-market deals sent to your WhatsApp and email the moment they are listed.' : 'New off-market deals sent to your email the moment they are listed.'}</span><a class="btn" href="/alerts">Get deal alerts</a></p>`;
-  if (wa && !S.me.whatsapp) return '<p class="cta-band"><span><b>Get new deals on WhatsApp.</b> One tap to connect. Deals reach your phone the moment they are listed.</span><a class="btn" href="/alerts">Connect WhatsApp</a></p>';
-  if (!S.me.deal_emails) return '<p class="cta-band"><span><b>New-deal emails are off.</b> Turn them on to hear about every deal.</span><a class="btn" href="/alerts">Turn on emails</a></p>';
+  if (!S.me) return store.get('subscribed')
+    ? `<div class="cta-band"><span><b>You are on the list.</b> New deals reach your inbox the day they are listed.</span><a class="btn ghost" href="/alerts">${wa ? 'Add WhatsApp' : 'Manage alerts'}</a></div>`
+    : `<div class="cta-band dark"><span><b>Get each new deal the day it is listed.</b> ${wa ? 'By email, and on WhatsApp in one tap. Free.' : 'By email. Free.'}</span>${captureForm(source)}</div>`;
+  if (wa && !S.me.whatsapp) return '<div class="cta-band dark"><span><b>Get new deals on WhatsApp.</b> One tap to connect. Deals reach your phone the moment they are listed.</span><a class="btn inv" href="/alerts">Connect WhatsApp</a></div>';
+  if (!S.me.deal_emails) return '<div class="cta-band"><span><b>New-deal emails are off.</b> Turn them on to hear about every deal.</span><a class="btn" href="/alerts">Turn on emails</a></div>';
   return '';
 }
 let alertsPoll = null;
@@ -1247,25 +1386,38 @@ async function alertsPage() {
   clearInterval(alertsPoll);
   const site = esc(S.cfg.siteName), wa = S.cfg.whatsapp;
   if (!S.me) {
-    main.innerHTML = `<div class="alerts"><h1>New off-market deals, sent to you</h1><p class="lede">${site} sends each new deal to members the moment it is listed${wa ? ', on WhatsApp and by email' : ', by email'}. Deals that match what you buy reach you first, before they open to everyone.</p>
-      <div class="row"><a class="btn" href="/signup?next=%2Falerts">Get deal alerts</a><a class="btn ghost" href="/login?next=%2Falerts">I already have an account</a></div>
-      <ol class="steps"><li><h3>Create a free account</h3><p class="muted">Name, email and a password. It takes a minute.</p></li>${wa ? '<li><h3>Tap once to connect WhatsApp</h3><p class="muted">WhatsApp opens with a message already typed. Press send and you are connected.</p></li>' : ''}<li><h3>Deals come to you</h3><p class="muted">Market, size, price and cap rate in each alert. The address and the seller open in the deal room after you sign that deal\'s confidentiality agreement.</p></li></ol>
-      <p class="muted small">Free. Turn either channel off at any time: reply STOP on WhatsApp, or use the link in any email.</p></div>`;
+    const sub = await api('GET', '/api/subscribe').catch(() => ({ subscribed: false }));
+    if (sub.subscribed) {
+      store.set('subscribed', '1');
+      let w = null; if (wa && !sub.whatsapp) { try { w = (await api('POST', '/api/subscribe/whatsapp')).whatsapp; } catch { w = null; } }
+      main.innerHTML = `<div class="alerts"><h1>Your deal alerts</h1><p class="lede">${wa ? 'Two ways to hear about a new deal the day it is listed. Turn on both.' : 'You hear about each new deal the day it is listed.'}</p>
+        <section class="chan"><h2>Email ${sub.confirmed ? '<span class="tag live">On</span>' : '<span class="tag hold">Confirm your email</span>'}</h2><p>${sub.confirmed ? `New deals are emailed to <b>${esc(sub.email)}</b>.` : `We sent a link to <b>${esc(sub.email)}</b>. Open it and deals start arriving. It can take a minute, and may be in spam.`}</p></section>
+        ${wa ? `<section class="chan"><h2>WhatsApp ${sub.whatsapp ? '<span class="tag live">On</span>' : '<span class="tag stamp">Not connected</span>'}</h2>${sub.whatsapp ? `<p>Connected. New deals arrive in your chat with ${site}, and you can message the team there. <a href="/contact.vcf">Save ${site} to your contacts</a> so the chat shows our name.</p>` : w ? waConnect(w) : '<p class="muted">WhatsApp is not available right now. Try again in a few minutes.</p>'}</section>` : ''}
+        <section class="chan"><h2>Want deals that fit you first?</h2><p>Create a free account and say what you buy. Matching deals reach you ${S.cfg.earlyHours ? `${S.cfg.earlyHours} hours ` : ''}before they open to everyone, and you can sign agreements and make offers.</p><p><a class="btn ghost" href="/signup?next=%2Fdashboard%3Ftab%3Dboxes">Create my account</a> <a href="/deals">Browse deals</a></p></section></div>`;
+      if (wa && !sub.whatsapp && w) alertsPoll = setInterval(async () => {
+        if (location.pathname !== '/alerts') return clearInterval(alertsPoll);
+        const now = await api('GET', '/api/subscribe').catch(() => null);
+        if (now && now.whatsapp) { clearInterval(alertsPoll); toast('WhatsApp connected'); render(); }
+      }, 4000);
+      return;
+    }
+    main.innerHTML = `<div class="alerts"><h1>New off-market deals, sent to you</h1><p class="lede">${site} sends each new deal the day it is listed${wa ? ', by email and on WhatsApp' : ', by email'}. Pick one, or both.</p>
+      <div class="two"><div class="capbox"><h2>By email</h2><form class="capture" data-source="alerts" novalidate><label class="sr" for="capmain">Your email</label><input id="capmain" name="email" type="email" autocomplete="email" inputmode="email" placeholder="Your email" required><button class="btn" type="submit">Send me deals</button></form><p class="muted small">No password needed. We send one link to confirm the address is yours.</p></div>
+      ${S.cfg.whatsappJoin ? `<div class="capbox"><h2>On WhatsApp</h2><p><a class="btn big wa" href="${esc(S.cfg.whatsappJoin.link)}" target="_blank" rel="noopener" data-wajoin>Get deals on WhatsApp</a></p><p class="muted small">Opens WhatsApp with JOIN already typed. Press send and you are in.</p>${S.cfg.whatsappJoin.qr ? `<div class="qrrow"><svg class="qr" viewBox="0 0 ${S.cfg.whatsappJoin.qr.size} ${S.cfg.whatsappJoin.qr.size}" width="120" height="120" role="img" aria-label="QR code that opens WhatsApp on your phone"><rect width="${S.cfg.whatsappJoin.qr.size}" height="${S.cfg.whatsappJoin.qr.size}" fill="#fff"/><path d="${S.cfg.whatsappJoin.qr.d}"/></svg><p class="muted small">On a computer? Point your phone's camera at this code.</p></div>` : ''}</div>` : ''}</div>
+      <p class="muted small">Free. Pick either one, or both. One tap to stop: the link in any email${wa ? ', or STOP on WhatsApp' : ''}.</p>
+      <ol class="steps"><li><h3>Pick email, WhatsApp or both</h3><p class="muted">That is the whole sign-up. No account and no password.</p></li><li><h3>Deals come to you</h3><p class="muted">Market, size, price and cap rate in each alert. The address and the seller open in the deal room after you sign that deal\'s confidentiality agreement.</p></li></ol>
+      <p class="muted small member">Already a member? <a href="/login?next=%2Falerts">Sign in</a> to manage your alerts and buy boxes.</p></div>`;
     return;
   }
   const u = S.me, boxes = (await api('GET', '/api/criteria').catch(() => ({ criteria: [] }))).criteria || [];
   main.innerHTML = `<div class="alerts"><h1>Your deal alerts</h1><p class="lede">Two ways to hear about a new deal the moment it is listed. Turn on both.</p>
-    ${wa ? `<section class="chan" id="chwa"><h2>WhatsApp ${u.whatsapp && u.whatsapp_deals ? '<span class="tag live">On</span>' : '<span class="tag stamp">Not connected</span>'}</h2><div id="wabody">${u.whatsapp ? `<p>Connected to the number ending ${esc(u.whatsapp_ending)}. ${u.whatsapp_deals ? 'New deals arrive there, and you can message the team in the same chat.' : 'Deals are paused. Send START in the chat to turn them back on.'}</p>` : '<p class="muted">Setting up your one-tap link.</p>'}</div></section>` : ''}
+    ${wa ? `<section class="chan" id="chwa"><h2>WhatsApp ${u.whatsapp && u.whatsapp_deals ? '<span class="tag live">On</span>' : '<span class="tag stamp">Not connected</span>'}</h2><div id="wabody">${u.whatsapp ? `<p>Connected to the number ending ${esc(u.whatsapp_ending)}. ${u.whatsapp_deals ? 'New deals arrive there, and you can message the team in the same chat.' : 'Deals are paused. Send START in the chat to turn them back on.'} <a href="/contact.vcf">Save ${site} to your contacts</a> so the chat shows our name.</p>` : '<p class="muted">Setting up your one-tap link.</p>'}</div></section>` : ''}
     <section class="chan"><h2>Email ${u.deal_emails ? '<span class="tag live">On</span>' : '<span class="tag stamp">Off</span>'}</h2><p>${u.deal_emails ? `New deals are emailed to <b>${esc(u.email)}</b>.` : `New-deal emails to ${esc(u.email)} are off.`}</p>${u.deal_emails ? '' : '<p><button class="btn" type="button" id="emon">Turn on new-deal emails</button></p>'}</section>
     <section class="chan"><h2>Buy box ${boxes.length ? '<span class="tag live">Set</span>' : '<span class="tag quiet">Optional</span>'}</h2><p>${boxes.length ? `You have ${plural(boxes.length, 'buy box', 'buy boxes')}. Deals that match reach you first, before they open to everyone.` : 'Say what you buy and matching deals reach you first, before they open to everyone. Without one you still hear about every deal.'}</p><p><a class="btn ghost" href="/dashboard?tab=boxes">${boxes.length ? 'Edit buy boxes' : 'Set up a buy box'}</a> <a href="/deals">Browse deals</a></p></section></div>`;
   const emon = $('#emon'); if (emon) emon.onclick = () => act(emon, async () => { S.me = (await api('PATCH', '/api/me', { name: u.name, company: u.company, phone: u.phone, all_cash: u.all_cash, buyer_profile: u.buyer_profile, deal_emails: true })).user; toast('New-deal emails are on'); render(); });
   if (wa && !u.whatsapp) {
     try {
-      const r = await api('POST', '/api/me/whatsapp/code');
-      $('#wabody').innerHTML = `<p><b>Tap the button, then press send.</b> WhatsApp opens with the message <b>JOIN ${esc(r.code)}</b> already typed to ${site}. Sending it connects this account.</p>
-        <p><a class="btn big" href="${esc(r.link)}" target="_blank" rel="noopener">Open WhatsApp and connect</a></p>
-        ${r.qr ? `<div class="qrrow"><svg class="qr" viewBox="0 0 ${r.qr.size} ${r.qr.size}" width="150" height="150" role="img" aria-label="QR code that opens WhatsApp on your phone"><rect width="${r.qr.size}" height="${r.qr.size}" fill="#fff"/><path d="${r.qr.d}"/></svg><p class="muted small">On a computer? Point your phone's camera at this code. It opens WhatsApp on the phone with the same message.</p></div>` : ''}
-        <p class="muted small" id="wawait">Waiting for your message. This page updates by itself when it arrives. By connecting you agree to receive ${site} messages on WhatsApp; reply STOP there to turn them off.</p>`;
+      $('#wabody').innerHTML = waConnect(await api('POST', '/api/me/whatsapp/code')) + '<p class="muted small" id="wawait">Waiting for your message. This page updates by itself when it arrives.</p>';
       alertsPoll = setInterval(async () => {
         if (location.pathname !== '/alerts') return clearInterval(alertsPoll);
         try { await refreshMe(); } catch { return; }
@@ -1277,7 +1429,7 @@ async function alertsPage() {
 
 // ------------------------------------------------------------ router
 const routes = [
-  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
+  [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)(?:-[a-z0-9-]*)?$/, deal], [/^\/about$/, aboutPage], [/^\/building\/(\d{10})$/, buildingPage], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
   [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
@@ -1309,7 +1461,7 @@ async function render() {
     if (!hit) main.innerHTML = '<div class="empty"><h1>Page not found</h1><p class="muted">The address may be mistyped, or the deal may have come off the list.</p><a class="btn" href="/deals">Browse deals</a></div>';
     else await hit[1](...hit[0].slice(1));
   } catch (e) {
-    if (e.status === 401) return go('/login?next=' + encodeURIComponent(location.pathname));
+    if (e.status === 401) return go('/login?next=' + encodeURIComponent(location.pathname + location.search));
     main.innerHTML = `<div class="empty"><h1>${e.status === 404 ? 'That page is not available' : e.status === 403 ? 'You do not have access to this page' : 'Something went wrong'}</h1><p class="muted">${esc(e.message)}</p><a class="btn" href="/deals">Browse deals</a></div>`;
   }
   if (S.me && S.cfg.requireVerified && !S.me.email_verified && location.pathname !== '/verify') {
