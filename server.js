@@ -1869,7 +1869,7 @@ async function newsExtra(n) {
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
-      const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? String(n.ref).replace(/^loan:/, '') : n.ref);
+      const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
       const val = { v: 7, at: Date.now(), ...x };
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); return val;
@@ -1882,12 +1882,16 @@ route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
   if (!n.extra) rateLimit(`nx:${ctx.ip}`, 60, 3600000);
   const x = await newsExtra(n); if (!x) return { extra: null };
   // Other recent sales and loans by the same buyer or borrower, from the lists the site already keeps.
-  const other = [], names = new Set((x.parties || []).filter((p) => p.side === 'Buyer' || p.side === 'Borrower').map((p) => p.name.toUpperCase())), self = String(n.ref).replace(/^loan:/, '');
+  const other = [], names = new Set((x.parties || []).filter((p) => p.side === 'Buyer' || p.side === 'Borrower').map((p) => p.name.toUpperCase())), self = new Set(n.kind === 'loan' ? loanIds(n.ref) : [String(n.ref)]);
   if (names.size) for (const [t, what, side] of [['DEED', 'Bought', 'to'], ['MTGE', 'Borrowed against', 'from']]) for (const r of ((tape(t) || {}).rows || [])) {
-    if (other.length >= 6 || r.doc_id === self || !r[side].names.some((nm) => names.has(String(nm).toUpperCase()))) continue;
+    if (other.length >= 6 || self.has(r.doc_id) || !r[side].names.some((nm) => names.has(String(nm).toUpperCase()))) continue;
     other.push({ what, address: r.address, borough: r.borough, more: r.lots > 1 ? r.lots - 1 : 0, amount: r.amount, date: r.recorded, bbl: r.lots === 1 ? r.bbl : '' });
   }
   const { v, at, ...rest } = x, multi = /\band \d+ other lots?\b/.test(n.body);
+  if (n.kind === 'loan' && self.size > 1 && rest.deal) { // the figures are for the whole financing, not its largest piece
+    const total = ((tape('MTGE') || {}).rows || []).filter((r) => self.has(r.doc_id)).reduce((t, r) => t + r.amount, 0), f = rest.facts || {};
+    rest.deal = { ...rest.deal, amount: total || rest.deal.amount, per_sf: total && f.sqft ? Math.round(total / f.sqft) : undefined, per_unit: total && f.units ? Math.round(total / f.units) : undefined, pieces: self.size };
+  }
   if (multi && rest.deal) { rest.deal = { ...rest.deal }; delete rest.deal.per_sf; delete rest.deal.per_unit; delete rest.deal.unused_sqft; } // one lot's size says nothing about a loan on several
   return { extra: { ...rest, other, multi } };
 });
@@ -1951,27 +1955,46 @@ function filingArticle(x) {
     'A filing is an application, not an approval. Figures are taken from the application as filed and can change before a permit is issued.'].filter(Boolean).join('\n\n') };
 }
 // Financing news is written from mortgages recorded against whole buildings. Lenders and company borrowers are named as recorded; individuals are not.
-function loanArticle(x) {
+function loanArticle(x, parts = []) {
+  const several = parts.length > 1, total = several ? parts.reduce((t, p) => t + p.amount, 0) : x.amount;
   const addr = titleCase(x.address), boro = /bronx/i.test(x.borough) ? 'the Bronx' : x.borough, lender = titleCase(x.to.names.slice(0, 2).join(' and '));
   const borrower = x.from.names.length ? titleCase(x.from.names.slice(0, 2).join(' and ')) : 'a private borrower', more = x.lots > 1 ? ` and ${x.lots - 1} other ${x.lots === 2 ? 'lot' : 'lots'}` : '';
   const kind = x.lots > 1 || !x.type || x.type === 'property' || x.type === 'portfolio' ? '' : ` ${x.type}`, an = /^[aeiou]/i.test(x.type || '') ? 'an' : 'a';
   const facts = x.lots > 1 ? [] : [x.units ? `${x.units} ${x.units === 1 ? 'unit' : 'units'}` : '', x.sqft ? `${x.sqft.toLocaleString('en-US')} square feet` : ''].filter(Boolean);
   const when = new Date(`${x.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
-  return { title: line(`${lender} lends ${millions(x.amount)} on ${addr}${kind} in ${boro}`, 160),
-    body: [`${lender} made a $${x.amount.toLocaleString('en-US')} loan to ${borrower} secured by ${addr} in ${boro}${more}, according to a mortgage recorded with the New York City Department of Finance on ${when}.`,
+  return { title: line(`${lender} lends ${millions(total)} on ${addr}${kind} in ${boro}`, 160),
+    body: [several ? `${lender} made loans totaling $${total.toLocaleString('en-US')} to ${borrower} secured by ${addr} in ${boro}${more}, according to ${parts.length} mortgages recorded with the New York City Department of Finance on ${when}: ${parts.map((p, i2) => `${i2 && i2 === parts.length - 1 ? 'and ' : ''}$${p.amount.toLocaleString('en-US')}`).join(parts.length > 2 ? ', ' : ' ').replace(', and ', ' and ')}.`
+      : `${lender} made a $${x.amount.toLocaleString('en-US')} loan to ${borrower} secured by ${addr} in ${boro}${more}, according to a mortgage recorded with the New York City Department of Finance on ${when}.`,
+      several ? 'Mortgages recorded together by one lender on one property are usually parts of a single financing, such as separate notes.' : '',
       kind && facts.length ? `City records describe the property as ${an} ${x.type} with ${facts.join(' and ')}.` : '',
       'The figure is the mortgage amount as recorded. When an existing loan is refinanced and consolidated, only the new money is recorded as a mortgage, so the full loan can be larger.'].filter(Boolean).join('\n\n') };
 }
 let loansNewsBusy = false;
+// Mortgages recorded the same day by the same lender to the same borrower on the same property are one financing: one story.
+const loanIds = (ref) => String(ref || '').replace(/^loan:/, '').split('+').filter(Boolean);
+function loanGroups(rows) {
+  const by = new Map();
+  for (const x of rows) { if (!x.to.names.length || !x.address) continue; const k = [x.bbl, x.recorded, x.to.names.join('|'), x.from.names.join('|')].join('~'); by.set(k, [...(by.get(k) || []), x]); }
+  return [...by.values()].map((g) => g.sort((a, b) => b.amount - a.amount)).map((g) => ({ lead: g[0], parts: g, total: g.reduce((t, p) => t + p.amount, 0) }));
+}
 async function refreshLoansNews() {
   if (loansNewsBusy || !CFG.nycData || !CFG.autoNews) return 0; loansNewsBusy = true; let added = 0;
   try {
     if (!tape('MTGE')) await refreshTapes();
-    const rows = ((tape('MTGE') || {}).rows || []).filter((x) => x.amount >= CFG.newsLoanMin && x.to.names.length && x.address && x.recorded > new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10));
-    for (const x of rows.slice(0, 40).reverse()) {
-      if (added >= 15 || q("SELECT 1 FROM news WHERE ref=?").get(`loan:${x.doc_id}`)) continue;
-      const a = loanArticle(x);
-      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'loan', ?, ?)").run(a.title, a.body, `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(x.doc_id)}`, `loan:${x.doc_id}`, x.bbl || ''); added++;
+    const recent = ((tape('MTGE') || {}).rows || []).filter((x) => x.recorded > new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10));
+    const have = q("SELECT id, ref FROM news WHERE kind='loan'").all(), idOf = new Map(); for (const n of have) for (const d of loanIds(n.ref)) idOf.set(d, n.id);
+    const link = (d) => `https://a836-acris.nyc.gov/DS/DocumentSearch/DocumentDetail?doc_id=${encodeURIComponent(d)}`;
+    for (const g of loanGroups(recent).filter((x) => x.total >= CFG.newsLoanMin).slice(0, 60).reverse()) {
+      const ids = g.parts.map((p) => p.doc_id), ref = `loan:${ids.join('+')}`, mine = [...new Set(ids.map((d) => idOf.get(d)).filter(Boolean))].sort((a, b) => a - b);
+      const a = loanArticle(g.lead, g.parts);
+      if (mine.length) { // stories written one mortgage at a time are folded into the first of them
+        const keep = have.find((n) => n.id === mine[0]); if (g.parts.length === 1 || (mine.length === 1 && keep.ref === ref)) continue;
+        q("UPDATE news SET title=?, body=?, url=?, ref=?, bbl=?, extra='' WHERE id=?").run(a.title, a.body, link(g.lead.doc_id), ref, g.lead.bbl || '', keep.id);
+        for (const id of mine.slice(1)) q("DELETE FROM news WHERE id=? AND kind='loan'").run(id);
+        continue;
+      }
+      if (added >= 15) continue;
+      q("INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?, 'loan', ?, ?)").run(a.title, a.body, link(g.lead.doc_id), ref, g.lead.bbl || ''); added++;
     }
   } catch (e) { console.error('[loans news]', e.message); } finally { loansNewsBusy = false; }
   return added;
@@ -2252,6 +2275,7 @@ if (require.main === module) {
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
+    setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
