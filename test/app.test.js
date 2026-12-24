@@ -761,3 +761,12 @@ test('a deal with no photos shows aerial views: the area for everyone, the prope
   const own = (await admin.get(`/api/listings/${dealId}`)).data.listing;
   assert.equal(own.aerials.length, 2); assert.equal((await admin.get(`/files/aerial/${dealId}/site.jpg`)).status, 200);
 });
+
+test('a management company at a care-of address leads a headline only when a second record agrees', () => {
+  const n = { kind: 'sale', title: '9 Rule Street in Brooklyn sells for $12M', created_at: '2026-12-01 00:00:00' };
+  let k = 0; const party = (address, extra = {}) => ({ parties: [{ side: 'Buyer', name: `RULE OWNER ${['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA'][k++]} LLC`, address, ...extra }], people: [] });
+  assert.match(app.namedHeadline(n, party('C/O ACME CAPITAL LLC, 1 MAIN ST, NEW YORK, NY')), /^Acme Capital LLC buys/);
+  assert.match(app.namedHeadline(n, party('C/O BRICK MANAGEMENT CORP, 1 MAIN ST, NEW YORK, NY')), /^Rule Owner Bravo LLC buys/);
+  assert.match(app.namedHeadline(n, party('C/O BRICK MANAGEMENT CORP, 1 MAIN ST, NEW YORK, NY', { also_address: 'C/O BRICK MANAGEMENT CORP, 1 MAIN ST' })), /^Brick Management Corp buys/);
+  assert.match(app.namedHeadline(n, { ...party('C/O BRICK MANAGEMENT CORP, 1 MAIN ST, NEW YORK, NY'), registration: { owner: 'Brick Management Corp', officers: [] } }), /^Brick Management Corp buys/);
+});
