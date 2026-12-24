@@ -572,7 +572,7 @@ async function newsExtra(bbl, kind, docId) {
     const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
     for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
     if (!tally.size || (!suite && tally.size > 3)) continue;
-    for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2)) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
+    for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2).reverse()) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
   }
   return {
     deal,
