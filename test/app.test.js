@@ -56,6 +56,12 @@ before(async () => {
       { job_filing_number: 'Q02-I1', filing_status: 'Pending', filing_date: '2026-12-22T00:00:00.000', house_no: '166-50GAR', street_name: '21 ROAD', borough: 'Queens', job_type: 'New Building', total_construction_floor_area: '380', building_type: '1 Family', proposed_dwelling_units: '0', owner_s_business_name: 'Not Applicable', owner_type: 'Individual', job_description: 'ONE CAR GARAGE' },
       { job_filing_number: 'B03-I1', filing_status: 'Pending', filing_date: '2026-12-21T00:00:00.000', house_no: '9', street_name: 'ELM STREET', borough: 'Brooklyn', job_type: 'Full Demolition', building_type: 'Other', existing_stories: '4', existing_dwelling_units: '8', owner_s_business_name: 'Not Applicable', owner_type: 'Individual', job_description: 'FULL DEMOLITION' }]);
     if (ds === '64uk-42ks') return j([{ bbl: '3000010001', zipcode: '11201', bldgclass: 'C4', address: '1 TEST PLACE', ownername: 'TEST PLACE LLC', latitude: '40.6931', longitude: '-73.9897', lotarea: '4000', bldgarea: '10000', builtfar: '2.5', residfar: '6', commfar: '2', facilfar: '6.5', zonedist1: 'R8', unused: '14000', borough: 'BK' }]);
+    const w = u.searchParams.get('$where') || '', ago = (n) => `${new Date(Date.now() - n * 86400000).toISOString().slice(0, 10)}T00:00:00.000`;
+    if (ds === 'bnx9-e6tj' && /'SAT','ASST','CDEC'/.test(w)) return j(u.searchParams.get('$offset') !== '0' ? [] : [{ document_id: 'S1', doc_type: 'SAT', recorded_datetime: ago(20) }, { document_id: 'A1', doc_type: 'ASST', recorded_datetime: ago(20) }, { document_id: 'S2', doc_type: 'SAT', recorded_datetime: ago(3) }, { document_id: 'C1', doc_type: 'CDEC', recorded_datetime: ago(3) }]);
+    if (ds === 'bnx9-e6tj' && /crfn in/.test(w)) return j([{ document_id: 'M9', crfn: '2020000000001', doc_type: 'MTGE', document_amt: '30000000', recorded_datetime: '2020-01-05T00:00:00.000' }]);
+    if (ds === 'pwkr-dpni') return j([{ document_id: 'S1', reference_by_crfn_: '2020000000001' }, { document_id: 'A1', reference_by_crfn_: '2020000000001' }, { document_id: 'S2', reference_by_crfn_: '2020000000001' }]);
+    if (ds === '8h5j-fqxa' && /'S1'/.test(w)) return j([{ document_id: 'S1', borough: '3', block: '77', lot: '5', street_number: '9', street_name: 'PAYOFF ROAD' }, { document_id: 'A1', borough: '3', block: '78', lot: '6', street_number: '11', street_name: 'TRANSFER ROAD' }, { document_id: 'S2', borough: '3', block: '79', lot: '7', street_number: '13', street_name: 'TOO NEW ROAD' }, { document_id: 'C1', borough: '3', block: '80', lot: '8', street_number: '15', street_name: 'CONDO ROAD' }]);
+    if (ds === '636b-3b5g' && /'S1'/.test(w)) return j([{ document_id: 'S1', party_type: '1', name: 'BORROWER HOLDINGS LLC' }, { document_id: 'S1', party_type: '2', name: 'BIG BANK NA' }, { document_id: 'A1', party_type: '1', name: 'BIG BANK NA' }, { document_id: 'A1', party_type: '1', name: 'MORTGAGE ELECTRONIC REGISTRATION SYSTEMS, INC.' }, { document_id: 'A1', party_type: '2', name: 'DEBT FUND LP' }, { document_id: 'S2', party_type: '1', name: 'NEW BORROWER LLC' }, { document_id: 'S2', party_type: '2', name: 'BIG BANK NA' }, { document_id: 'C1', party_type: '1', name: 'SPONSOR DEVELOPMENT LLC' }]);
     if (ds === '8h5j-fqxa') return j([{ document_id: 'D1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }, { document_id: 'M1', borough: '3', block: '1', lot: '1', street_number: '1', street_name: 'TEST PLACE' }]);
     if (ds === 'bnx9-e6tj') return j([{ document_id: 'D1', doc_type: 'DEED', document_date: '2015-06-01T00:00:00.000', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '7000000' }, { document_id: 'M1', doc_type: 'MTGE', recorded_datetime: '2015-06-09T00:00:00.000', document_amt: '4500000' }]);
     if (ds === '636b-3b5g') return j([{ document_id: 'D1', party_type: '1', name: 'SELLER CO' }, { document_id: 'D1', party_type: '2', name: 'TEST PLACE LLC' }, { document_id: 'M1', party_type: '2', name: 'BIG BANK NA' }]);
@@ -714,4 +720,23 @@ test('a rent report for a building pairs the city record with area rents', async
   assert.equal(r.data.area.name, 'Brooklyn'); assert.ok(r.data.area.rent.all.value > 0);
   if (r.data.building.units) assert.equal(r.data.gross.all, Math.round(r.data.area.rent.all.value * r.data.building.units * 12));
   q("DELETE FROM nyc_cache WHERE key='rents'").run();
+});
+
+test('payoffs, loan transfers and condo declarations become stories; a block can be followed; WhatsApp has a monthly ceiling', async () => {
+  assert.equal(await app.eventNews(), 3, 'the payoff, the transfer and the declaration; the three-day-old satisfaction waits');
+  assert.equal(await app.eventNews(), 0, 'read once a day');
+  const t = (k) => (q('SELECT title, body FROM news WHERE kind=?').get(k) || {});
+  assert.equal(t('payoff').title, 'Borrower Holdings LLC pays off $30M Big Bank NA loan on 9 Payoff Road in Brooklyn');
+  assert.equal(t('assignment').title, 'Debt Fund LP takes over $30M mortgage on 11 Transfer Road in Brooklyn from Big Bank NA');
+  assert.equal(t('condo').title, 'Sponsor Development LLC files condominium declaration for 15 Condo Road in Brooklyn');
+  assert.ok(!/Too New/.test(JSON.stringify(q('SELECT title FROM news').all())));
+  const fin = (await client().get('/api/news?kind=financing')).data.news.map((n) => n.kind);
+  assert.ok(fin.includes('payoff') && fin.includes('assignment') && !fin.includes('condo'));
+  const m = await member('blockfan@example.com', 'Block Fan');
+  assert.equal((await m.post('/api/block/3000770005/follow', {})).data.following, true);
+  assert.equal((await m.get('/api/block/3000770005/follow')).data.following, true);
+  assert.equal((await m.post('/api/block/3000770005/follow', { on: false })).data.following, false);
+  const before = app.waSpend(); assert.equal(before.cap, 20);
+  q("INSERT INTO wa_messages (phone, direction, body) VALUES ('1', 'out', '[template] x')").run();
+  assert.equal(app.waSpend().templates, before.templates + 1, 'an alert is counted toward the ceiling');
 });
