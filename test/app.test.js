@@ -660,5 +660,15 @@ test('financing news is written from recorded mortgages and names companies only
   assert.equal(app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { parties: [{ side: 'Buyer', name: 'NEW LLC', address: '38 W 31ST ST' }, { side: 'Seller', name: 'GUTIERREZ, ESQ., AS REFEREE, RICHARD M.', address: '', person: true }] }), 'New LLC buys A for $2M from Richard M. Gutierrez (Referee)', 'every sale names its buyer and seller as the deed does');
   assert.equal(app.namedHeadline({ kind: 'sale', title: 'Old Firm buys A for $2M from Somebody Else, up 5% since 2020' }, { parties: [{ side: 'Buyer', name: 'NEW LLC', address: '' }] }), 'New LLC buys A for $2M, up 5% since 2020', 'a headline is renamed from the record, not stacked');
   assert.equal(app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { parties: [] }), '', 'no party on the record, no change');
+  const ppl = (o) => ({ name: 'Jane Roe', role: 'Signed a building application as owner', for: 'OLD OWNER LLC', source: 'Buildings Department', date: '2025-03-01', tie: 'party', side: 'Seller', ...o });
+  const sale = (people) => app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { deal: { date: '2026-11-01' }, parties: [{ side: 'Buyer', name: 'NEW LLC', address: '' }, { side: 'Seller', name: 'OLD OWNER LLC', address: '1 MAIN ST' }], people });
+  assert.equal(sale([ppl()]), 'New LLC buys A for $2M from Old Owner LLC (Jane Roe)', 'a signer for the exact company is named beside it');
+  assert.equal(sale([ppl({ for: 'OLD OWNER CORP' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a different company with a similar name is not');
+  assert.equal(sale([ppl({ tie: 'lot' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a filing on the lot is not');
+  assert.equal(sale([ppl({ tie: 'address' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a shared address is not');
+  assert.equal(sale([ppl({ side: 'Buyer' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a signer never crosses to the other side');
+  assert.equal(sale([ppl({ date: '2015-03-01' })]), 'New LLC buys A for $2M from Old Owner LLC', 'an old filing is not');
+  assert.equal(sale([ppl(), ppl({ name: 'John Doe' })]), 'New LLC buys A for $2M from Old Owner LLC', 'two different signers: neither is named');
+  assert.equal(sale([ppl({ name: 'N/A N/A' })]), 'New LLC buys A for $2M from Old Owner LLC', 'a placeholder is not a name');
   assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .* according to 3 mortgages .*: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
