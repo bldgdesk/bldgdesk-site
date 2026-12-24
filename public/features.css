@@ -222,3 +222,12 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .aerial figcaption{margin-top:6px}
 #nx h2{margin-top:32px} .nxfacts{max-width:460px} .nxfacts td{padding:7px 0} .nxfacts td:first-child{width:9.5em}
 .nxfacts td:first-child{width:11.5em}
+/* the hero's one flourish: a block of buildings in the logo's line language */
+.skyline{display:block;width:100%;max-width:560px;height:auto;margin:44px 0 0}
+.sk-wall{fill:none;stroke:var(--brand);stroke-width:2}
+.sk-pane{fill:none;stroke:var(--rule);stroke-width:1}
+.sk-lit{fill:var(--brand);opacity:0;animation:sk-on 18s ease-in-out infinite}
+.sk-1{animation-delay:-1s}.sk-2{animation-delay:-4s}.sk-3{animation-delay:-7s}.sk-4{animation-delay:-10s}.sk-5{animation-delay:-13s}.sk-6{animation-delay:-16s}
+@keyframes sk-on{0%,8%{opacity:0}16%,46%{opacity:1}56%,100%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.sk-lit{animation:none;opacity:0}.sk-1,.sk-3,.sk-5{opacity:1}}
+@media screen and (max-width:860px){.skyline{margin-top:22px;max-width:100%}}

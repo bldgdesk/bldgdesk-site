@@ -143,12 +143,26 @@ function welcomePrompt() {
 }
 
 // ------------------------------------------------------------ pages
+// A row of buildings drawn in the logo's own lines: outlined blocks divided into panes, with one pane filled the way the mark's corner is.
+// The filled panes come and go slowly, a building at a time, like deals arriving on the desk.
+function skyline() {
+  const C = 16, blocks = [[3, 5, [[1, 3]]], [2, 3, [[0, 1]]], [4, 7, [[2, 2], [0, 5]]], [3, 4, [[2, 3]]], [2, 6, [[1, 1]]], [5, 3, [[3, 2]]], [3, 8, [[1, 4], [2, 7]]], [2, 4, [[0, 2]]], [4, 5, [[3, 4]]], [3, 3, [[1, 0]]]];
+  const H = 8 * C + 2; let x = 1, n = 0, out = '';
+  for (const [cols, rows, lit] of blocks) {
+    const w = cols * C, h = rows * C, y = H - h - 1; let lines = '';
+    for (let i = 1; i < cols; i++) lines += `M${x + i * C} ${y}V${y + h}`;
+    for (let j = 1; j < rows; j++) lines += `M${x} ${y + j * C}H${x + w}`;
+    out += `<path class="sk-pane" d="${lines}"/>${lit.map(([cx, cy]) => `<rect class="sk-lit sk-${(n++ % 6) + 1}" x="${x + cx * C}" y="${y + cy * C}" width="${C}" height="${C}"/>`).join('')}<rect class="sk-wall" x="${x}" y="${y}" width="${w}" height="${h}"/>`;
+    x += w + 10;
+  }
+  return `<svg class="skyline" viewBox="0 0 ${x - 9} ${H}" aria-hidden="true" focusable="false">${out}</svg>`;
+}
 async function home() {
   const [{ listings, total, new_week: fresh }, st] = await Promise.all([api('GET', '/api/listings?per=8'), api('GET', '/api/stats').catch(() => null)]);
   const site = esc(S.cfg.siteName), figs = st && st.deals >= 10 && st.sales >= 100 ? [[st.deals.toLocaleString('en-US'), 'off-market deals live now'], st.asking && [short(st.asking), 'total asking price of live deals'], [st.sales.toLocaleString('en-US'), 'NYC building sales reported in News'], st.filings >= 100 && [st.filings.toLocaleString('en-US'), 'new building plans reported in News']].filter(Boolean) : [];
   main.innerHTML = `
   <section class="hero">
-    <div><h1>Off-market deals, straight to you.</h1></div>
+    <div><h1>Off-market deals, straight to you.</h1>${skyline()}</div>
     <div><p>Buildings for sale that are never advertised, offered by owners and their brokers. Free to browse. The address opens when you sign.</p>
       <div class="row"><a class="btn" href="/deals">${total > 1 ? `Browse ${total} deals` : 'Browse deals'}</a><a class="btn ghost" href="/alerts">Get deal alerts</a></div>
       <p class="owner">Own a building? <a href="/list">Sell it quietly.</a> No public listing and no address shown. Buyers sign before they see it.</p></div>
