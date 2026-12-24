@@ -1581,7 +1581,7 @@ async function refreshRankings() {
   try { const r = await nyc.rankings(); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rankings', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify(r)); }
   catch (e) { console.error('[rankings]', e.message); } finally { rankingsBusy = false; }
 }
-function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(), r = row ? JSON.parse(row.json) : null; return !r || r.v !== 5 || Date.now() - Date.parse(r.built_at) > 20 * 3600000; }
+function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(), r = row ? JSON.parse(row.json) : null; return !r || r.v !== 6 || Date.now() - Date.parse(r.built_at) > 20 * 3600000; }
 // The transactions and loans lists: the latest deeds and mortgages recorded against whole buildings. Rebuilt daily in the background, like the rankings.
 let tapesBusy = false;
 async function refreshTapes() {
@@ -1600,7 +1600,7 @@ route('GET', '/api/nyc/tape/(deeds|loans)', (ctx, which) => {
 });
 route('GET', '/api/nyc/rankings', (ctx) => {
   const u = needNyc(ctx), row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get();
-  if (!row || JSON.parse(row.json).v !== 5) { refreshRankings(); return { building: true }; } // lists built before the companies-only rule are rebuilt, not shown
+  if (!row || JSON.parse(row.json).v !== 6) { refreshRankings(); return { building: true }; } // lists built before the companies-only rule are rebuilt, not shown
   const r = JSON.parse(row.json), paid = u.plan === 'pro' || isAdmin(u), cut = (a) => (paid ? a : a.slice(0, 10));
   return { ...r, lenders: cut(r.lenders), buyers: cut(r.buyers), sellers: cut(r.sellers), full: paid };
 });
@@ -1651,7 +1651,7 @@ route('GET', '/api/nyc/overview', async (ctx) => {
   const order = ['manhattan', 'brooklyn', 'queens', 'bronx', 'staten-island']; boroughs.sort((a, b) => order.indexOf(a.slug) - order.indexOf(b.slug));
   const month = boroughs.map((b) => b.month).sort().pop() || '';
   let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
-  if (rk.v !== 5) rk = {};
+  if (rk.v !== 6) rk = {};
   const top5 = (rows) => (rows || []).slice(0, 5).map((x) => ({ name: x.name, count: x.count, volume: x.volume, through: x.through || [] }));
   const fs = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), feed = fs ? JSON.parse(fs.json) : {};
   const out = { register_through: feed.register_through || '', checked_at: feed.checked_at || '', month, boroughs: boroughs.map(({ top, ...b }) => b), top_sales: boroughs.filter((b) => b.month === month).flatMap((b) => b.top).sort((a, b) => b.price - a.price).slice(0, 8),
