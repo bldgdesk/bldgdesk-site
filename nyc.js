@@ -528,9 +528,19 @@ async function newsExtra(bbl, kind, docId) {
   }
   // The companies on the recorded deed or mortgage, with the address each gave on it.
   const parties = [], doc = docId && docs ? docs.find((d) => d.id === docId) : null;
+  const same = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
   if (doc) {
     const sides = kind === 'loan' ? [['Borrower', doc.party1_at], ['Lender', doc.party2_at]] : [['Seller', doc.party1_at], ['Buyer', doc.party2_at]];
     for (const [side, list] of sides) for (const x of (list || []).slice(0, 3)) { const co = isEntity(x.name.toUpperCase()); parties.push({ side, name: co ? x.name : personName(x.name), address: co ? x.address : '', person: !co }); } // a person's own address is left out
+    // A new company often names its parent on one recorded document and not on another: the deed gives a bare address, the purchase
+    // mortgage says "c/o" the sponsor. When the very same company appears on another document for this lot, its c/o address is kept too.
+    for (const y of parties.filter((q) => !q.person && q.side !== 'Lender' && !/C\/O/i.test(q.address || ''))) {
+      for (const d of docs) {
+        if (d.id === doc.id || !['DEED', 'MTGE'].includes(d.type)) continue;
+        const hit = [...(d.party1_at || []), ...(d.party2_at || [])].find((q) => same(q.name) === same(y.name) && /C\/O/i.test(q.address || ''));
+        if (hit) { y.also_address = hit.address; y.also_on = d.type === 'DEED' ? 'deed' : 'mortgage'; y.also_date = d.date || d.recorded || ''; break; }
+      }
+    }
     // The same company on other city filings: who signed for it there.
     for (const x of parties.filter((y) => y.side !== 'Lender' && !y.person).slice(0, 3)) {
       const nm = x.name.toUpperCase().replace(/'/g, "''");
@@ -571,7 +581,7 @@ async function newsExtra(bbl, kind, docId) {
   }
   for (const side of kind === 'loan' ? ['Borrower', 'Lender'] : kind === 'sale' ? ['Buyer', 'Seller'] : []) {
     const y = cos.find((c) => c.side === side); if (!y || !y.address || people.some((p) => p.side === side)) continue;
-    const via = (y.address.match(/C\/O[:.]?\s*([^,]{4,60})/i) || [])[1];
+    const via = (y.address.match(/C\/O[:.]?\s*([^,]{4,60})/i) || String(y.also_address || '').match(/C\/O[:.]?\s*([^,]{4,60})/i) || [])[1];
     if (via) {
       const hits = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,owner_s_business_name,filing_date', $where: `upper(owner_s_business_name) like '${NORM(via).replace(/'/g, '')}%'`, $order: 'filing_date DESC', $limit: '3' }));
       for (const h of hits || []) { const nm = person(h.owner_first_name, h.owner_last_name), k = `${nm.toUpperCase()}|co|${side}`; if (!nm || seen.has(k)) continue; seen.add(k); people.unshift({ name: nm, role: 'Signed a building application as owner', for: tidy(h.owner_s_business_name), source: 'Buildings Department', date: String(h.filing_date || '').slice(0, 10), tie: 'co', side }); }
@@ -584,8 +594,36 @@ async function newsExtra(bbl, kind, docId) {
     const rows = await part(() => soda(DS.hpdcontacts, { $select: 'firstname,lastname,businessapartment', $where: `businesshousenumber='${house}' AND businesszip like '${zip}%' AND upper(businessstreetname) like '%${key.replace(/'/g, '')}%' AND type in ('HeadOfficer','IndividualOwner','Officer')`, $limit: '200' }));
     const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
     for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
-    if (!tally.size || (!suite && tally.size > 3)) continue;
-    for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2).reverse()) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
+    if (tally.size && (suite || tally.size <= 3)) {
+      for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2).reverse()) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
+      continue;
+    }
+    // Small owners run every building through its own company but from one address. Other companies that gave this same address on
+    // recorded deeds and mortgages are found, and the person who signed building applications as their owner is named, with those companies.
+    // An address shared by many unrelated companies (a law office, a registered agent) is passed over.
+    const street = `${house} %${key.replace(/'/g, '')}%`;
+    const near = await part(() => soda(DS.parties, { $select: 'name,address_1,address_2', $where: `zip like '${zip}%' AND upper(address_1) like '${street}'`, $group: 'name,address_1,address_2', $limit: '300' }));
+    const SKIPCO = /\b(BANK|MORTGAGE|N\.?A\.?|TITLE|ABSTRACT|ESCROW|TRUST CO|CREDIT UNION|LENDING|FUNDING|CAPITAL ONE|P\.?L\.?L\.?C|L\.?L\.?P|ESQ|LAW|ATTORNEY)\b/, sisters = new Set(), me = same(y.name);
+    for (const r of near || []) {
+      const nm = tidy(r.name).toUpperCase(); if (!nm || !isEntity(nm) || SKIPCO.test(nm) || same(nm) === me) continue;
+      if (suite && !flat(`${r.address_1 || ''} ${r.address_2 || ''}`).includes(flat(suite))) continue;
+      sisters.add(nm);
+    }
+    if (!sisters.size || sisters.size > 12) continue;
+    const list = [...sisters].slice(0, 12).map((t) => `'${t.replace(/'/g, "''")}'`).join(',');
+    const signed = await part(() => soda(DS.filings, { $select: 'owner_first_name,owner_last_name,owner_s_business_name,filing_date', $where: `upper(owner_s_business_name) in (${list})`, $order: 'filing_date DESC', $limit: '80' }));
+    const by = new Map();
+    for (const h of signed || []) { const nm = person(h.owner_first_name, h.owner_last_name); if (!nm || isEntity(nm.toUpperCase()) || nm.split(' ').length < 2) continue; const e = by.get(nm.toUpperCase()) || { name: nm, cos: new Set(), date: '' }; e.cos.add(tidy(h.owner_s_business_name).toUpperCase()); if (!e.date) e.date = String(h.filing_date || '').slice(0, 10); by.set(nm.toUpperCase(), e); }
+    const rank = [...by.values()].sort((a2, b2) => b2.cos.size - a2.cos.size), top = rank[0];
+    // One clear name only: the same person for at least two of those companies, or for the only one or two there are; a tie names no one.
+    if (!top || (rank[1] && rank[1].cos.size === top.cos.size) || (top.cos.size < 2 && sisters.size > 2)) continue;
+    people.unshift({ name: top.name, role: 'Signed building applications as owner', for: [...top.cos].slice(0, 2).join(' and '), source: 'Buildings Department', date: top.date, tie: 'sister', side, count: top.cos.size });
+  }
+  // What the state's corporation records add for a buyer or borrower nobody has been found for: when it was formed and who receives its legal papers.
+  for (const y of cos.filter((c) => (c.side === 'Buyer' || c.side === 'Borrower') && !people.some((p) => p.side === c.side)).slice(0, 1)) {
+    const c = await part(() => company(y.name)); if (!c) continue;
+    const own = same(c.process_name) === same(y.name) || !c.process_name;
+    y.state = { formed: c.formed || '', process_name: own ? '' : c.process_name, process_address: c.process_address || '', jurisdiction: c.jurisdiction || '' };
   }
   return {
     deal,
