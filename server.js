@@ -1936,7 +1936,7 @@ function namedHeadline(n, x) {
     if (known && known.firm) return known.firm;
     const person = who || (known && known.signer) || '';
     return titleCase(y.name) + (person ? ` (${person})` : ''); };
-  let t = String(n.title), m, out = '';
+  let t = String(n.title).replace(/ \(The\)(?= )/g, ''), m, out = '';
   // A headline that already carries names is taken back to its plain form first, so every story is named the same way.
   if (n.kind === 'sale' && (m = t.match(/^.+? buys (.+) for (\$[\d.,]+[KMB]?)(?: from .+?)?((?:, (?:up|down|[\d.]+x) .*)?)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
   else if (n.kind === 'sale' && !/ sells for /.test(t) && (m = t.match(/^.+? sells (.+) for (\$[\d.,]+[KMB]?)(.*)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
@@ -1957,13 +1957,13 @@ async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
   const unnamed = old && n.kind !== 'filing' && !(old.people || []).some((p) => p.side === 'Buyer' || p.side === 'Borrower') && Date.parse(String(n.created_at || '').replace(' ', 'T') + 'Z') > Date.now() - 270 * 86400000;
-  if (old && old.v === 15 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
+  if (old && old.v === 16 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 15, at: Date.now(), ...x }, head = namedHeadline(n, x);
+      const val = { v: 16, at: Date.now(), ...x }, head = namedHeadline(n, x);
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); if (head) q('UPDATE news SET title=? WHERE id=?').run(head, n.id);
       return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
@@ -2374,7 +2374,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":15,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":16,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {
@@ -2389,7 +2389,7 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
-    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":15,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
+    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":16,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));

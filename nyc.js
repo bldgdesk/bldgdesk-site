@@ -603,6 +603,9 @@ async function newsExtra(bbl, kind, docId) {
     const house = (seg.match(/^(\d+(?:-\d+)?)\b/) || [])[1], rest = seg.replace(/^\S+\s+/, ''), suite = (rest.match(/\b(?:SUITE|STE\.?|APT\.?|UNIT|RM|ROOM|FL|FLOOR|#)\s*#?\s*([A-Z0-9-]+)/) || [])[1] || '';
     const key = (rest.match(/\b(\d+)(?:ST|ND|RD|TH)?\b/) || [])[1] || (rest.split(' ').find((w) => w.length >= 5 && !/^(NORTH|SOUTH|STREET|AVENUE|SUITE|FLOOR)$/.test(w)) || '');
     if (!house || !zip || !key) continue;
+    // An address that is the building itself says nothing about who is behind the company: the registrations and companies found
+    // there belong to whoever owned it before.
+    { const own = same(L && L.address); if (own && own.startsWith(`${house} `) && own.includes(key)) continue; }
     const rows = await part(() => soda(DS.hpdcontacts, { $select: 'firstname,lastname,businessapartment', $where: `businesshousenumber='${house}' AND businesszip like '${zip}%' AND upper(businessstreetname) like '%${key.replace(/'/g, '')}%' AND type in ('HeadOfficer','IndividualOwner','Officer')`, $limit: '200' }));
     const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
     for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
@@ -613,8 +616,6 @@ async function newsExtra(bbl, kind, docId) {
     // Small owners run every building through its own company but from one address. Other companies that gave this same address on
     // recorded deeds and mortgages are found, and the person who signed building applications as their owner is named, with those companies.
     // An address shared by many unrelated companies (a law office, a registered agent) is passed over.
-    // An address that is the building itself says nothing: the companies found there would be its earlier owners.
-    { const own = same(L && L.address); if (own && own.startsWith(`${house} `) && own.includes(key)) continue; }
     const street = `${house} %${key.replace(/'/g, '')}%`;
     const near = await part(() => soda(DS.parties, { $select: 'name,address_1,address_2', $where: `zip like '${zip}%' AND upper(address_1) like '${street}'`, $group: 'name,address_1,address_2', $limit: '300' }));
     const SKIPCO = /\b(BANK|MORTGAGE|N\.?A\.?|TITLE|ABSTRACT|ESCROW|TRUST CO|CREDIT UNION|LENDING|FUNDING|CAPITAL ONE|P\.?L\.?L\.?C|L\.?L\.?P|ESQ|LAW|ATTORNEY)\b/, sisters = new Set(), me = same(y.name);
@@ -667,7 +668,7 @@ async function newsExtra(bbl, kind, docId) {
     })(),
     // The owner registration the housing department holds for the building, as last filed.
     registration: reg && reg.contacts && reg.contacts.length ? { registered: reg.registered || '', owner: (reg.contacts.find((c) => c.role === 'Owner (company)') || {}).name || '',
-      officers: reg.contacts.filter((c) => /^(Head officer|Officer|Owner$)/.test(c.role) && !isEntity(c.name.toUpperCase())).slice(0, 3).map((c) => ({ name: c.name, role: c.role })),
+      officers: reg.contacts.filter((c, i, all) => /^(Head officer|Officer|Owner$)/.test(c.role) && !isEntity(c.name.toUpperCase()) && all.findIndex((d) => d.name.toUpperCase() === c.name.toUpperCase() && /^(Head officer|Officer|Owner$)/.test(d.role)) === i).slice(0, 3).map((c) => ({ name: c.name, role: c.role })),
       agent: (reg.contacts.find((c) => c.role === 'Managing agent') || {}).name || '' } : null,
   };
 }
