@@ -1647,7 +1647,8 @@ route('GET', '/api/nyc/overview', async (ctx) => {
   let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
   if (rk.v !== 2) rk = {};
   const top5 = (rows) => (rows || []).slice(0, 5).map((x) => ({ name: x.name, count: x.count, volume: x.volume }));
-  const out = { month, boroughs: boroughs.map(({ top, ...b }) => b), top_sales: boroughs.filter((b) => b.month === month).flatMap((b) => b.top).sort((a, b) => b.price - a.price).slice(0, 8),
+  const fs = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), feed = fs ? JSON.parse(fs.json) : {};
+  const out = { register_through: feed.register_through || '', checked_at: feed.checked_at || '', month, boroughs: boroughs.map(({ top, ...b }) => b), top_sales: boroughs.filter((b) => b.month === month).flatMap((b) => b.top).sort((a, b) => b.price - a.price).slice(0, 8),
     lenders: top5(rk.lenders), buyers: top5(rk.buyers), ranked_from: rk.mtge_from && rk.deed_from ? (rk.mtge_from > rk.deed_from ? rk.mtge_from : rk.deed_from) : '', ranked_min: rk.min || 0, deeds: ((tape('DEED') || {}).rows || []).slice(0, 6), loans: ((tape('MTGE') || {}).rows || []).slice(0, 6), filings: q(`SELECT id, title, created_at FROM news WHERE kind='filing' AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 6`).all(), sales_news: q(`SELECT id, title, created_at FROM news WHERE kind='sale' AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 6`).all() };
   if (boroughs.length && out.deeds.length && out.loans.length && out.lenders.length) { overviewVal = out; overviewAt = Date.now(); } // an incomplete picture is not kept
   return out;
@@ -2223,13 +2224,26 @@ if (require.main === module) {
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     checkFeeds().catch((e) => console.error(e));
     (async () => { if (rankingsDue()) await refreshRankings(); if (tapesDue()) await refreshTapes(); })().catch((e) => console.error(e));
-    // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":2,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     if (CFG.autoNews && !q("SELECT 1 FROM news WHERE kind='loan'").get()) refreshLoansNews().catch((e) => console.error(e)); // the first financing stories do not wait for the daily news run
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshLoansNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
   };
   hourly(); setInterval(hourly, 3600000).unref();
+    // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":2,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
+    let feedBusy = false;
+    const watchFeeds = async () => {
+      if (feedBusy || !CFG.nycData) return; feedBusy = true;
+      try {
+        const now = await nyc.feedState(), row = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), was = row ? JSON.parse(row.json) : {};
+        q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('feedstate', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ ...now, checked_at: new Date().toISOString() }));
+        if (!row) return; // first look: nothing to compare with
+        if (now.register_through && now.register_through !== was.register_through) { console.log('[feeds] register moved to', now.register_through); await refreshTapes(); await refreshSalesNews(); await refreshLoansNews(); refreshRankings().catch((e) => console.error(e)); }
+        if (now.filings_newest && now.filings_newest !== was.filings_newest) { console.log('[feeds] new filings', now.filings_newest); await refreshFilingsNews(); }
+      } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
+    };
+    watchFeeds(); setInterval(watchFeeds, 600000).unref();
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });

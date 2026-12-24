@@ -540,5 +540,10 @@ async function newsExtra(bbl, kind, docId) {
     parties, people,
   };
 }
-module.exports = { newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
+// How far the city's own feeds reach right now: two small questions, cheap enough to ask every few minutes.
+async function feedState() {
+  const [m, f] = await Promise.all([soda(DS.master, { $select: 'max(good_through_date) as through, max(recorded_datetime) as newest' }), soda(DS.filings, { $select: 'max(filing_date) as newest' })]);
+  return { register_through: String((m[0] || {}).through || (m[0] || {}).newest || '').slice(0, 10), filings_newest: String((f[0] || {}).newest || '').slice(0, 19) };
+}
+module.exports = { feedState, newsExtra,  recentDocs, recentFilings, plutoLots, distressed, lenderMatch, boroughSales, watchSnapshot, lotsInView, GROUPS, groupOf, classLabel, recentSales, isEntity, rankings, company, search, property, airRights, selfCheck, validBbl, validBin, BORO };
 if (require.main === module) selfCheck(process.argv[2]).then((o) => console.log(o.join('\n')));
