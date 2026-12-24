@@ -1097,10 +1097,11 @@ async function rentsPage() {
   const row = (a) => `<tr><td><a href="/rents/${esc(a.slug)}">${esc(a.name)}</a><div class="muted small">${esc(a.borough && a.borough !== a.name ? a.borough : '')}</div></td><td class="right"><b>${cell(a.rent.all)}</b></td><td class="right">${pctChange(a.rent.all && a.rent.all.change)}</td><td class="right">${cell(a.rent.studio)}</td><td class="right">${cell(a.rent.one)}</td><td class="right">${cell(a.rent.two)}</td><td class="right">${cell(a.rent.three)}</td><td class="right">${a.inventory ? num(Math.round(a.inventory.value)) : ''}</td><td class="right">${a.cuts ? `${(a.cuts.value <= 1 ? a.cuts.value * 100 : a.cuts.value).toFixed(0)}%` : ''}</td></tr>`;
   const thead = '<thead><tr><th>Area</th><th class="right">Median rent</th><th class="right">12 months</th><th class="right">Studio</th><th class="right">1 bed</th><th class="right">2 bed</th><th class="right">3+ bed</th><th class="right">Listings</th><th class="right">Cut rent</th></tr></thead>';
   main.innerHTML = `${head}<p class="muted">Median asking rent on listed apartments, ${esc(monthName(r.through))}.</p>
-  <form id="rentfind" class="rentfind"><label for="rfq">Rent report for a building</label><div class="row"><input id="rfq" name="q" placeholder="Street address, for example 235 East 10th Street" required minlength="4" autocomplete="off"><button class="btn">Get report</button></div></form>
+  <form id="rentfind" class="filters"><div class="wide"><label for="rfq">Rent report for a building</label><input id="rfq" name="q" placeholder="350 Fifth Avenue, Manhattan" required></div><div><button class="btn" type="submit">Find the building</button></div></form>
   ${whole.length ? `<div class="scroll"><table class="list">${thead}<tbody>${whole.map(row).join('')}</tbody></table></div>` : ''}
   <nav class="tabs" aria-label="Borough">${[['', 'All boroughs'], ...boros.map((b) => [b, b])].map(([k, t]) => `<a href="/rents${k ? `?borough=${encodeURIComponent(k)}` : ''}"${k === boro ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
   <div class="scroll"><table class="list">${thead}<tbody>${hoods.map(row).join('')}</tbody></table></div>`;
+  suggestBox($('#rfq'), (r) => go(`/rents/building/${r.bbl}`));
   onSubmit($('#rentfind'), async (o) => {
     const { results } = await api('GET', `/api/rent-find?q=${encodeURIComponent(o.q)}`);
     if (!results.length) return toast('No building found at that address. Add the borough and try again.', true);
@@ -1110,18 +1111,18 @@ async function rentsPage() {
 async function rentBuildingPage(bbl) {
   let r; try { r = await api('GET', `/api/rents/building/${bbl}`); } catch (e) { main.innerHTML = `<div class="empty"><h1>No rent report for that building</h1><p class="muted">${esc(e.message || '')}</p><p><a href="/rents">Rents by neighborhood</a></p></div>`; return; }
   const b = r.building, a = r.area, names = { all: 'All apartments', studio: 'Studio', one: '1 bed', two: '2 bed', three: '3+ bed' }, keys = ['all', 'studio', 'one', 'two', 'three'].filter((k) => a.rent[k]);
-  const pick = r.likely && a.rent[r.likely] ? r.likely : 'all', short2 = (v) => (v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : `$${num(Math.round(v / 1000))}K`);
+  const pick = r.likely && a.rent[r.likely] ? r.likely : 'all';
   document.title = `${b.address} rent report | ${S.cfg.siteName}`;
   const facts = [['Apartments', b.units ? num(b.units) : ''], ['Type', b.type], ['Built', b.year || ''], ['Floors', b.floors || ''], ['Building area', b.sqft ? `${num(b.sqft)} SF` : ''], ['Residential area', b.res_sqft ? `${num(b.res_sqft)} SF` : ''], ['Area per apartment', b.avg_sqft ? `${num(b.avg_sqft)} SF, common space included` : '']].filter(([, v]) => v);
-  const cells = [[`${a.name} median rent`, `$${num(Math.round(a.rent.all.value))}`], ['12 months', pctChange(a.rent.all.change)], [`Gross rent a year at the ${names[pick].toLowerCase()} median`, r.gross[pick] ? short2(r.gross[pick]) : ''], ['Rent per SF a year', r.per_sqft ? `$${r.per_sqft.toFixed(0)}` : '']].filter(([, v]) => v);
+  const cells = [[`${a.name} median rent`, `$${num(Math.round(a.rent.all.value))}`], ['12 months', pctChange(a.rent.all.change)], ['Rent per SF a year', r.per_sqft ? `$${r.per_sqft.toFixed(0)}` : '']].filter(([, v]) => v);
   main.innerHTML = `<p class="muted small"><a href="/data">Data</a> / <a href="/rents">Rents</a></p><h1>${esc(b.address)}</h1><p class="muted">${esc([a.name !== b.borough ? a.name : '', b.borough, b.zip, `Rents for ${monthName(r.through)}`].filter(Boolean).join(' | '))}</p>
   <dl class="factbox">${cells.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
   ${b.units ? '' : '<p class="note">The city records no apartments in this building, so the report shows area rents only.</p>'}
   <h2>The building</h2><table class="list nxfacts"><tbody>${facts.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${esc(String(v))}</td></tr>`).join('')}</tbody></table>
   <p><a href="/property/${esc(r.bbl)}">Full property report</a></p>
   <h2>Asking rents in ${esc(a.name)}</h2>
-  <div class="scroll"><table class="list"><thead><tr><th>Size</th><th class="right">Median rent</th><th class="right">12 months</th><th class="right">A year ago</th>${b.units ? '<th class="right">Building gross a year</th>' : ''}</tr></thead><tbody>${keys.map((k) => `<tr><td>${k === pick && r.likely ? `<b>${names[k]}</b><div class="muted small">Closest to this building's apartment size</div>` : names[k]}</td><td class="right">$${num(Math.round(a.rent[k].value))}</td><td class="right">${pctChange(a.rent[k].change)}</td><td class="right">${a.rent[k].year_ago ? `$${num(Math.round(a.rent[k].year_ago))}` : ''}</td>${b.units ? `<td class="right">${r.gross[k] ? short2(r.gross[k]) : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>
-  ${b.units ? `<p class="muted small">Building gross is ${num(b.units)} apartments at the median asking rent for that size, for 12 months, before vacancy and concessions.${b.may_be_regulated ? ' The building was built before 1974 and has six or more apartments, so some or all of them may be rent stabilized and rent for less.' : ''}</p>` : ''}
+  <div class="scroll"><table class="list"><thead><tr><th>Size</th><th class="right">Median rent</th><th class="right">12 months</th><th class="right">A year ago</th></tr></thead><tbody>${keys.map((k) => `<tr><td>${k === pick && r.likely ? `<b>${names[k]}</b><div class="muted small">Closest to this building's apartment size</div>` : names[k]}</td><td class="right">$${num(Math.round(a.rent[k].value))}</td><td class="right">${pctChange(a.rent[k].change)}</td><td class="right">${a.rent[k].year_ago ? `$${num(Math.round(a.rent[k].year_ago))}` : ''}</td></tr>`).join('')}</tbody></table></div>
+  ${b.may_be_regulated ? '<p class="muted small">The building was built before 1974 and has six or more apartments, so some or all of them may be rent stabilized and rent for less.</p>' : ''}
   <h2>Three years of asking rents</h2>${lineChart(keys.filter((k) => a.series.rent[k]).map((k) => ({ label: names[k], points: a.series.rent[k] })))}
   ${a.inventory || a.cuts ? `<h2>The market now</h2><table class="list nxfacts"><tbody>${[['Apartments listed', a.inventory ? `${num(Math.round(a.inventory.value))}${a.inventory.change != null ? `, ${pctChange(a.inventory.change)} in 12 months` : ''}` : ''], ['Listings that cut their rent', a.cuts ? `${(a.cuts.value <= 1 ? a.cuts.value * 100 : a.cuts.value).toFixed(0)}%` : '']].filter(([, v]) => v).map(([k, v]) => `<tr><td class="muted">${k}</td><td>${esc(v)}</td></tr>`).join('')}</tbody></table>` : ''}
   <p><a href="/rents/${esc(a.slug)}">More on ${esc(a.name)} rents</a></p>`;
@@ -1324,8 +1325,7 @@ async function newsItem(id) {
     // Asking rents around the building, and for an apartment building what its units would gross at the area's median.
     const rt = x.rent, rentRows = rt && rt.rent.all ? [['Median asking rent', `$${num(Math.round(rt.rent.all.value))}${rt.rent.all.change != null ? `, ${pctChange(rt.rent.all.change)} in 12 months` : ''}`],
       ['By size', ['studio', 'one', 'two', 'three'].filter((k) => rt.rent[k]).map((k) => `${{ studio: 'Studio', one: '1 bed', two: '2 bed', three: '3+ bed' }[k]} $${num(Math.round(rt.rent[k].value))}`).join(', ')],
-      ['Apartments listed', rt.inventory ? `${num(Math.round(rt.inventory.value))}${rt.inventory.change != null ? `, ${pctChange(rt.inventory.change)} in 12 months` : ''}` : ''],
-      ['Gross rent at the area median', !x.multi && f.units >= 4 && /apartment|mixed-use/i.test(f.class || '') ? (() => { const g = Math.round(f.units * rt.rent.all.value * 12); return `${short(g)} a year for ${f.units} units${dl.amount ? `, ${(g / dl.amount * 100).toFixed(1)}% of the ${sale ? 'price' : 'loan'}` : ''}. Regulated units rent for less.`; })() : '']].filter(([, v]) => v) : [];
+      ['Apartments listed', rt.inventory ? `${num(Math.round(rt.inventory.value))}${rt.inventory.change != null ? `, ${pctChange(rt.inventory.change)} in 12 months` : ''}` : '']].filter(([, v]) => v) : [];
     const rentHtml = rentRows.length ? `<h2>Rents in <a href="/rents/${esc(rt.slug)}">${esc(rt.name)}</a></h2><table class="list nxfacts"><tbody>${rentRows.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${esc(v)}</td></tr>`).join('')}</tbody></table>` : '';
     const record = [['Housing violations, past 12 months', st.violations_1y != null ? (st.violations_1y ? num(st.violations_1y) : 'None') : ''],
       ['Buildings Department penalties, past 12 months', st.penalties_1y != null ? (st.penalty_count ? `${money(st.penalties_1y)} on ${plural(st.penalty_count, 'violation', 'violations')}` : 'None') : ''],
@@ -1360,12 +1360,12 @@ async function newsItem(id) {
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
 }
 // Suggestions under an address box: appear as the person types, arrow keys move, Enter or a click opens the building.
-function suggestBox(input) {
+function suggestBox(input, onPick) {
   if (!input || input.dataset.sg) return; input.dataset.sg = '1'; input.setAttribute('autocomplete', 'off'); input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list');
   const box = document.createElement('ul'); box.className = 'suggest'; box.setAttribute('role', 'listbox'); box.hidden = true; input.parentNode.classList.add('sgwrap'); input.after(box);
   let timer = null, rows = [], at = -1, seq = 0;
   const close = () => { box.hidden = true; at = -1; input.setAttribute('aria-expanded', 'false'); };
-  const open = (r) => go(`/property/${r.bbl}${r.bin ? `?bin=${r.bin}` : ''}`);
+  const open = onPick || ((r) => go(`/property/${r.bbl}${r.bin ? `?bin=${r.bin}` : ''}`));
   const paint = () => { box.innerHTML = rows.map((r, i) => `<li role="option" data-i="${i}"${i === at ? ' aria-selected="true"' : ''}><b>${esc(titleCase(r.label))}</b> <span class="muted">${esc(r.borough)}</span></li>`).join(''); box.hidden = !rows.length; input.setAttribute('aria-expanded', String(!!rows.length)); };
   input.addEventListener('input', () => { clearTimeout(timer); const v = input.value.trim(); if (v.length < 3) { rows = []; return close(); }
     timer = setTimeout(async () => { const mine = ++seq; try { const { results } = await api('GET', `/api/nyc/suggest?q=${encodeURIComponent(v)}`); if (mine !== seq) return; rows = results || []; at = -1; paint(); } catch { /* typing carries on without suggestions */ } }, 180); });
