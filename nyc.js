@@ -106,7 +106,7 @@ async function company(name) {
 }
 // Most active lenders, buyers and sellers: built from the largest mortgages and deeds recorded in the city's register over the last 12 months.
 async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
-  const since = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10), out = { built_at: new Date().toISOString(), since, min };
+  const since = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10), out = { v: 2, built_at: new Date().toISOString(), since, min };
   const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
   const SKIP = /MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/;
   for (const [type, roles] of [['MTGE', { lenders: '2' }], ['DEED', { buyers: '2', sellers: '1' }]]) {
@@ -115,7 +115,7 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
     for (let i = 0; i < ids.length; i += 50) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids.slice(i, i + 50)), $limit: '1000' }));
     for (const [key, pt] of Object.entries(roles)) {
       const agg = new Map(), seen = new Set();
-      for (const p of parties) { if (String(p.party_type) !== pt || !p.name) continue; const name = clean(p.name), k = `${p.document_id}|${name}`; if (SKIP.test(name) || seen.has(k)) continue; seen.add(k);
+      for (const p of parties) { if (String(p.party_type) !== pt || !p.name) continue; const name = clean(p.name), k = `${p.document_id}|${name}`; if (SKIP.test(name) || seen.has(k) || !isEntity(name)) continue; seen.add(k);
         const d = byId.get(p.document_id), a = agg.get(name) || { name, count: 0, volume: 0, last: '' }; a.count++; a.volume += n(d.document_amt) || 0; const when = dobDate(d.recorded_datetime); if (when > a.last) a.last = when; agg.set(name, a); }
       out[key] = [...agg.values()].sort((a, b) => b.volume - a.volume).slice(0, 50);
     }
@@ -128,7 +128,7 @@ async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
 // Left out: partial interests, deeds covering several lots or a condo unit, and deeds where the same name is on both sides.
 const CLASS_NAMES = { A: 'one-family house', B: 'two-family house', C: 'walk-up apartment building', D: 'elevator apartment building', E: 'warehouse', F: 'industrial building', G: 'garage', H: 'hotel', I: 'health facility', K: 'retail building', L: 'loft building', M: 'house of worship', O: 'office building', S: 'mixed-use building', V: 'development site', W: 'school building' };
 const classLabel = (c) => CLASS_NAMES[String(c || '').charAt(0).toUpperCase()] || 'property';
-const isEntity = (name) => isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || ''));
+const isEntity = (name) => !/\b(FAMILY|REVOCABLE|IRREVOCABLE|LIVING|TESTAMENTARY|ESTATE OF|AS TRUSTEE|TRUSTEE)\b/i.test(String(name || '')) && (isCompany(name) || /\b(BANK|PROPERTIES|EQUITIES|GROUP|MANAGEMENT|DEVELOPMENT|CAPITAL|VENTURES|ESTATES|CHURCH|AUTHORITY|ASSOCIATION|INCORPORATED|CITY OF NEW YORK)\b/i.test(String(name || '')));
 // The city refreshes its deed file about once a month, so the window is wide and deeds already written up are passed in as `skip`.
 async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Set() } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
@@ -182,7 +182,7 @@ async function recentDocs(type, { min = 2000000, max_docs = 500, days = 150 } = 
   }
   const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' '), SKIP = /MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/, rows = [];
   for (const d of docs) {
-    const ls = legals.filter((l) => l.document_id === d.document_id); if (!ls.length || ls.some((l) => tidy(l.unit))) continue;
+    const ls = legals.filter((l) => l.document_id === d.document_id); if (!ls.length || ls.some((l) => tidy(l.unit) || (Number(l.lot) >= 1001 && Number(l.lot) <= 6999))) continue;
     const lots = [...new Set(ls.map((l) => `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`))], l = ls[0], bbl = validBbl(lots[0]) ? lots[0] : '';
     const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))].filter((x) => !SKIP.test(x));
     const a = names('1'), b = names('2'); if (!a.length || !b.length || (kind === 'DEED' && b.some((x) => a.includes(x)))) continue;
@@ -190,9 +190,9 @@ async function recentDocs(type, { min = 2000000, max_docs = 500, days = 150 } = 
     rows.push({ doc_id: d.document_id, amount: n(d.document_amt), recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), borough: BORO[l.borough] || '', address: tidy(`${l.street_number || ''} ${l.street_name || ''}`), bbl, lots: lots.length, from: shown(a), to: shown(b) });
   }
   const pluto = await plutoLots(rows.map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
-  for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.type = classLabel(lot.bldgclass); r.units = n(lot.unitstotal); r.sqft = n(lot.bldgarea); }
+  for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.type = r.lots > 1 ? 'portfolio' : classLabel(lot.bldgclass); r.units = r.lots > 1 ? null : n(lot.unitstotal); r.sqft = r.lots > 1 ? null : n(lot.bldgarea); }
   const kept = rows.filter((r) => r.address && !/^[ABR]/i.test(r.cls)).map(({ cls, ...r }) => r);
-  return { built_at: new Date().toISOString(), type: kind, min, from: kept.length ? kept[kept.length - 1].recorded : since, rows: kept };
+  return { v: 2, built_at: new Date().toISOString(), type: kind, min, from: kept.length ? kept[kept.length - 1].recorded : since, rows: kept };
 }
 
 // Plans newly filed with the Department of Buildings: new buildings, full demolitions and conversions that change a building's use or size.
