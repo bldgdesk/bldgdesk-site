@@ -1884,17 +1884,33 @@ const newsRow = (n) => { const { extra, ...rest } = n; return rest; };
 route('GET', '/api/news/(\\d+)', (ctx, id) => ({ item: newsRow(q(`SELECT * FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(id)) || bad('That article was not found.', 404)) }));
 // The photo position, building facts and names for one story, read from city records once and kept with the story.
 const extraBusy = new Map();
+// A headline names who is behind the deal when the record itself says so: the firm a company gave as its contact (c/o),
+// a person who bought or borrowed in their own name, or the owner on a filed plan. Names reached only by matching an
+// address stay in the story text, where the basis can be stated.
+function namedHeadline(n, x) {
+  const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) ? titleCase(v) : ''; };
+  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); return y ? (co(y) || (y.person ? titleCase(y.name) : '')) : ''; };
+  const t = String(n.title); let m, out = '';
+  if (n.kind === 'sale' && (m = t.match(/^(.+) sells for (\$[\d.,]+[KMB]?)(.*)$/))) { const b = of('Buyer'), sl = of('Seller'); out = b ? `${b} buys ${m[1]} for ${m[2]}${sl ? ` from ${sl}` : ''}${m[3]}` : sl ? `${sl} sells ${m[1]} for ${m[2]}${m[3]}` : ''; }
+  else if (n.kind === 'loan' && !/ lends \S+ to /.test(t) && (m = t.match(/^(.+) lends (\$[\d.,]+[KMB]?) on (.+)$/))) { const b = of('Borrower'); out = b ? `${m[1]} lends ${m[2]} to ${b} on ${m[3]}` : ''; }
+  else if (n.kind === 'filing' && (m = t.match(/^(Demolition plans|Plans) filed (for|to convert) (.+)$/))) {
+    const p = (x.people || []).find((y) => /^Signed/.test(y.role)), who = p ? (p.for && nyc.isEntity(p.for.toUpperCase()) ? titleCase(p.for) : titleCase(p.name)) : '';
+    out = who ? `${who} files ${m[1] === 'Plans' ? 'plans' : 'demolition plans'} ${m[2]} ${m[3]}` : '';
+  }
+  return out && out.length <= 170 ? out : '';
+}
 async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
-  if (old && old.v === 7 && old.at > Date.now() - 30 * 86400000) return old;
+  if (old && old.v === 8 && old.at > Date.now() - 30 * 86400000) return old;
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 7, at: Date.now(), ...x };
-      q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); return val;
+      const val = { v: 8, at: Date.now(), ...x }, head = namedHeadline(n, x);
+      q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); if (head) q('UPDATE news SET title=? WHERE id=?').run(head, n.id);
+      return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
   })();
   extraBusy.set(n.id, p); return p;
@@ -2283,7 +2299,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":7,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":8,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {
@@ -2298,10 +2314,11 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
+    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":8,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
