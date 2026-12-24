@@ -203,3 +203,5 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .hero{align-items:start;padding-top:8px} .hero>div:last-child>p:first-child{margin-top:6px}
 .cta-band>.acts{flex:none;display:flex;align-items:center;gap:16px} .cta-band.dark .acts .linkbtn{color:#fff}
 @media screen and (max-width:860px){ .cta-band>.acts{flex:1 1 100%;flex-wrap:wrap;justify-content:center} }
+.cta-slim.news{align-items:center;justify-content:space-between;gap:10px 24px;padding:14px 0} .cta-slim.news>span{flex:1 1 320px;color:var(--ink)} .cta-slim.news>span b{display:block} .cta-slim.news .capture{flex:0 1 420px} .cta-slim.news .capdone{flex:0 1 420px}
+.story+.cta-slim.news{margin-top:8px}
