@@ -5,7 +5,7 @@ const SODA = (process.env.NYC_SODA_BASE || 'https://data.cityofnewyork.us/resour
 const GEO = (process.env.NYC_GEO_BASE || 'https://geosearch.planninglabs.nyc/v2').replace(/\/$/, '');
 const TOKEN = process.env.NYC_APP_TOKEN || '';
 const NYS = (process.env.NYS_SODA_BASE || 'https://data.ny.gov/resource').replace(/\/$/, '');
-const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd' };
+const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd', jobs: 'ic3t-wcy2' };
 const BORO = { 1: 'Manhattan', 2: 'Bronx', 3: 'Brooklyn', 4: 'Queens', 5: 'Staten Island' };
 const BORO_CODE = { 1: 'MN', 2: 'BX', 3: 'BK', 4: 'QN', 5: 'SI' };
 
@@ -81,7 +81,7 @@ async function hpdContacts(bbl) {
   const ROLE = { CorporateOwner: 'Owner (company)', IndividualOwner: 'Owner', JointOwner: 'Owner', HeadOfficer: 'Head officer', Officer: 'Officer', Shareholder: 'Shareholder', Agent: 'Managing agent', SiteManager: 'Site manager', Lessee: 'Lessee' };
   return { registered: dobDate(reg.lastregistrationdate), expires: dobDate(reg.registrationenddate),
     contacts: rows.map((c) => ({ role: ROLE[c.type] || tidy(c.type), name: tidy(c.corporationname) || tidy(`${c.firstname || ''} ${c.lastname || ''}`), title: tidy(c.title),
-      house: tidy(c.businesshousenumber), street: tidy(c.businessstreetname), zip: tidy(c.businesszip).slice(0, 5), address: tidy([c.businesshousenumber, c.businessstreetname, c.businessapartment && `Unit ${c.businessapartment}`].filter(Boolean).join(' ')), city: tidy([c.businesscity, c.businessstate, c.businesszip].filter(Boolean).join(', ')) })).filter((c) => c.name) };
+      house: tidy(c.businesshousenumber), street: tidy(c.businessstreetname), zip: tidy(c.businesszip).slice(0, 5), address: tidy([c.businesshousenumber, c.businessstreetname, c.businessapartment && `Unit ${c.businessapartment}`].filter(Boolean).join(' ')), city: [tidy(c.businesscity), String(c.businessstate || '').trim().toUpperCase(), String(c.businesszip || '').trim().slice(0, 5)].filter(Boolean).join(', ') })).filter((c) => c.name) };
 }
 // Other buildings whose owner registration names the same business address: the usual way one owner's holdings are tied together when each sits in its own company.
 async function sameOwnerBuildings(contacts, bbl) {
@@ -234,13 +234,16 @@ async function recentFilings({ days = 12, limit = 15, skip = new Set() } = {}) {
 }
 async function property(bbl, bin) {
   const part = async (fn) => { try { return { ok: true, rows: await fn() }; } catch (e) { return { ok: false, error: e.message, rows: [] }; } };
-  const hasBin = validBin(bin);
+  // A report opened from a list has no building number; the permit file knows it for most buildings.
+  if (!validBin(bin)) { try { const hit = (await soda(DS.permits, { bbl: String(bbl), $select: 'bin__', $limit: '1' }))[0]; if (hit && validBin(hit.bin__)) bin = String(hit.bin__); } catch { /* the report still loads without it */ } }
+  const hasBin = validBin(bin), spj = splitBbl(bbl);
+  const jobs = await part(() => soda(DS.jobs, { $select: 'owner_s_first_name,owner_s_last_name,owner_s_business_name,latest_action_date', $where: `borough='${(BORO[String(bbl)[0]] || '').toUpperCase()}' AND block='${String(spj.block).padStart(5, '0')}' AND lot='${String(spj.lot).padStart(5, '0')}'`, $order: 'job__ DESC', $limit: '60' }));
   const [pluto, docs, dob, ecb, permits, hpd, owners] = await Promise.all([
     part(() => soda(DS.pluto, { bbl: String(bbl), $limit: '1' })),
     part(() => acris(bbl)),
     part(() => (hasBin ? soda(DS.dob, { bin: String(bin), $order: 'issue_date DESC', $limit: '100' }) : [])),
     part(() => (hasBin ? soda(DS.ecb, { bin: String(bin), $order: 'issue_date DESC', $limit: '100' }) : [])),
-    part(() => (hasBin ? soda(DS.permits, { bin__: String(bin), $order: 'job__ DESC', $limit: '50' }) : [])),
+    part(() => soda(DS.permits, hasBin ? { bin__: String(bin), $order: 'job__ DESC', $limit: '50' } : { bbl: String(bbl), $order: 'job__ DESC', $limit: '50' })),
     part(() => hpdViolations(bbl)), part(() => hpdContacts(bbl).then((r) => [r])),
   ]);
   const [lit, evi] = await Promise.all([part(() => soda(DS.litigation, { bbl: String(bbl), $order: 'caseopendate DESC', $limit: '50' })), part(() => soda(DS.evictions, { bbl: String(bbl), $order: 'executed_date DESC', $limit: '100' }))]);
@@ -300,9 +303,11 @@ async function property(bbl, bin) {
   const people = [], addPerson = (name, role, source, address, phone, date) => { name = tidy(name); if (name.length < 2 || /^(N\/?A|NONE|NOT APPLICABLE)$/i.test(name)) return; const digits = String(phone || '').replace(/\D/g, ''); people.push({ name, role, source, address: tidy(address), phone: digits.length === 10 && !/^(\d)\1{9}$/.test(digits) ? `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}` : '', date: date || '' }); };
   if (sale) for (const x of sale.party2_at || []) addPerson(x.name, 'Buyer on the last deed', 'City register', x.address, '', sale.date);
   if (loans[0]) for (const x of loans[0].party1_at || []) addPerson(x.name, 'Borrower on the latest mortgage', 'City register', x.address, '', loans[0].date);
-  for (const c of reg.contacts) addPerson(c.name, c.role + (c.title ? `, ${c.title}` : ''), 'Housing registration', [c.address, c.city].filter(Boolean).join(', '), '', reg.registered);
+  for (const c of reg.contacts) addPerson(c.name, c.role + (c.title && c.title.toLowerCase() !== c.role.toLowerCase() ? `, ${c.title.toLowerCase()}` : ''), 'Housing registration', [c.address, c.city].filter(Boolean).join(', '), '', reg.registered);
   for (const v of permits.rows) { const who = tidy(`${v.owner_s_first_name || ''} ${v.owner_s_last_name || ''}`), co = tidy(v.owner_s_business_name), addr = [tidy(`${v.owner_s_house__ || ''} ${v.owner_s_house_street_name || ''}`), tidy(v.city), tidy(v.state), tidy(v.owner_s_zip_code)].filter(Boolean).join(', ');
     if (who) addPerson(who, co && !/^(N\/?A|NONE)$/i.test(co) ? `Owner on a building permit, for ${co}` : 'Owner on a building permit', 'Buildings Department', addr, v.owner_s_phone__, dobDate(v.issuance_date)); else if (co) addPerson(co, 'Owner on a building permit', 'Buildings Department', addr, v.owner_s_phone__, dobDate(v.issuance_date)); }
+  for (const v of jobs.rows) { const who = tidy(`${v.owner_s_first_name || ''} ${v.owner_s_last_name || ''}`), co = tidy(v.owner_s_business_name), okCo = co && !/^(N\/?A|NONE|NOT APPLICABLE|OWNER)$/i.test(co);
+    if (who) addPerson(who, okCo ? `Owner on a building application, for ${co}` : 'Owner on a building application', 'Buildings Department', '', '', dobDate(v.latest_action_date)); else if (okCo) addPerson(co, 'Owner on a building application', 'Buildings Department', '', '', dobDate(v.latest_action_date)); }
   if (ent.rows[0]) { const e = ent.rows[0]; if (e.officer) addPerson(e.officer, 'Chief executive on the state record', 'Department of State', e.officer_address, '', ''); if (e.process_name) addPerson(e.process_name, 'Receives legal papers for the company', 'Department of State', e.process_address, '', ''); if (e.agent) addPerson(e.agent, 'Registered agent', 'Department of State', e.agent_address, '', ''); }
   // one line per name and role; the newest filing wins, and a phone number found on any filing is kept
   const merged = new Map();
@@ -393,6 +398,7 @@ async function boroughSales(borough) {
   const rows = (await soda(DS.sales, { $select: 'address,neighborhood,building_class_at_time_of,sale_price,sale_date,gross_square_feet,total_units,block,lot', $where: `borough='${Number(borough)}' AND sale_price > 250000 AND sale_date > '${since}' AND ${classes}`, $order: 'sale_date DESC', $limit: '20000' }))
     .filter((r) => !UNIT_CLASS.test(r.building_class_at_time_of || ''))
     .map((r) => ({ address: tidy(r.address), neighborhood: tidy(r.neighborhood), cls: tidy(r.building_class_at_time_of), group: groupOf(r.building_class_at_time_of), price: n(r.sale_price), date: dobDate(r.sale_date), sf: n(r.gross_square_feet), units: n(r.total_units), bbl: `${borough}${String(r.block || '').padStart(5, '0')}${String(r.lot || '').padStart(4, '0')}` }));
+  { const seen = new Set(); for (let i = rows.length - 1; i >= 0; i--) { const k = `${rows[i].price}|${rows[i].date}`; if (rows[i].price >= 1000000 && seen.has(k)) rows.splice(i, 1); else seen.add(k); } }
   const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); };
   const months = new Map();
   for (const r of rows) { const m = r.date.slice(0, 7); if (!months.has(m)) months.set(m, []); months.get(m).push(r); }

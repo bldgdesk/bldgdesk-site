@@ -1572,8 +1572,9 @@ function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='ra
 let tapesBusy = false;
 async function refreshTapes() {
   if (tapesBusy || !CFG.nycData) return; tapesBusy = true;
-  try { for (const t of ['DEED', 'MTGE']) { const r = await nyc.recentDocs(t); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?, ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(`tape:${t}`, JSON.stringify(r)); } }
-  catch (e) { console.error('[tapes]', e.message); } finally { tapesBusy = false; }
+  // each list is built and saved on its own, so one failing does not hold back the other
+  for (const t of ['DEED', 'MTGE']) { try { const r = await nyc.recentDocs(t); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES (?, ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(`tape:${t}`, JSON.stringify(r)); } catch (e) { console.error('[tapes]', t, e.message); } }
+  tapesBusy = false;
 }
 const tape = (t) => { try { const row = q('SELECT json FROM nyc_cache WHERE key=?').get(`tape:${t}`); return row ? JSON.parse(row.json) : null; } catch { return null; } };
 function tapesDue() { const d = tape('DEED'), m = tape('MTGE'); return !d || !m || d.v !== 2 || m.v !== 2 || Date.now() - Math.min(Date.parse(d.built_at), Date.parse(m.built_at)) > 20 * 3600000; }
@@ -2022,6 +2023,17 @@ function prerender(pathname) {
     return { title: `${b.address}, ${b.borough}: recorded sales and filed plans | ${CFG.siteName}`, desc: `Recorded sales and building plans filed for ${b.address} in ${b.borough}, from New York City records.`,
       html: `<h1>${h(b.address)}</h1><p>${h(b.borough)}, New York City</p>${b.articles.map((a) => `<h2><a href="/news/${a.id}">${h(a.title)}</a></h2><p>${h(a.lead)}</p>`).join('')}` };
   }
+  { const PAGES = {
+    '/about': ['About', 'A desk for off-market buildings: owners and brokers list quietly, buyers sign a confidentiality agreement to see the address and the numbers.', 'About the desk'],
+    '/pricing': ['Pricing', 'Browsing deals and deal alerts are free. Pro adds unlimited New York City property reports and the full transaction and loan lists.', 'Pricing'],
+    '/lenders': ['Lenders and loan requests', 'Lenders post the loans they make; borrowers post what they need financed. Free to list.', 'Lenders'],
+    '/list': ['List an off-market building', 'Send a building to the desk in two minutes. Your name and the address stay private until a buyer signs a confidentiality agreement.', 'List a deal'],
+    '/transactions': ['New York City building sales, newest first', 'Every recorded building sale of $2 million or more in New York City, with buyer, seller, price per square foot and the deed.', 'Transactions'],
+    '/loans': ['New York City commercial mortgages, newest first', 'Every recorded mortgage of $2 million or more on a New York City building, with lender, borrower and the document.', 'Loans'],
+    '/terms': ['Terms of use', 'The terms for using the site.', 'Terms of use'], '/privacy': ['Privacy', 'What the site collects and how it is used.', 'Privacy'],
+    '/nda': ['Confidentiality agreement', 'The confidentiality agreement a buyer signs before seeing a deal.', 'Confidentiality agreement'],
+    '/contact': ['Contact', 'How to reach the desk by email or WhatsApp.', 'Contact'],
+  }; const pg = PAGES[pathname]; if (pg) return { title: `${pg[0]} | ${CFG.siteName}`, desc: pg[1], html: `<h1>${h(pg[2])}</h1><p>${h(pg[1])}</p>` }; }
   if (pathname === '/alerts') return { title: `Off-market deal alerts by email and WhatsApp | ${CFG.siteName}`, desc: 'New off-market buildings sent to your email and WhatsApp the day they are listed. Free.', html: '<h1>New off-market deals, sent to you</h1><p>Enter your email to get each new deal the day it is listed. Add WhatsApp in one tap.</p>' };
   if (pathname === '/' || pathname === '/deals') {
     return { title: pathname === '/' ? `${CFG.siteName}: off-market buildings for sale` : `Off-market buildings for sale | ${CFG.siteName}`, desc: 'Off-market buildings offered by owners and their brokers. Free to browse. The address opens when you sign a confidentiality agreement.',
@@ -2172,8 +2184,7 @@ if (require.main === module) {
     sendDigests().catch((e) => console.error(e));
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     checkFeeds().catch((e) => console.error(e));
-    if (rankingsDue()) refreshRankings();
-    if (tapesDue()) refreshTapes();
+    (async () => { if (rankingsDue()) await refreshRankings(); if (tapesDue()) await refreshTapes(); })().catch((e) => console.error(e));
     if (CFG.autoNews && !q("SELECT 1 FROM news WHERE kind='loan'").get()) refreshLoansNews().catch((e) => console.error(e)); // the first financing stories do not wait for the daily news run
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshLoansNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
