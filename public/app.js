@@ -145,12 +145,12 @@ function welcomePrompt() {
 // ------------------------------------------------------------ pages
 async function home() {
   const [{ listings, total, new_week: fresh }, st] = await Promise.all([api('GET', '/api/listings?per=8'), api('GET', '/api/stats').catch(() => null)]);
-  const site = esc(S.cfg.siteName), figs = st ? [st.deals >= 3 && [st.deals.toLocaleString('en-US'), 'deals on the desk'], st.deals >= 3 && st.asking && [short(st.asking), 'in asking prices'], st.sales >= 10 && [st.sales.toLocaleString('en-US'), 'recorded sales written up'], st.filings >= 10 && [st.filings.toLocaleString('en-US'), 'filed building plans tracked'], st.nyc && ['5', 'boroughs, every lot on record']].filter(Boolean) : [];
+  const site = esc(S.cfg.siteName), figs = st && st.deals >= 10 && st.sales >= 100 ? [[st.deals.toLocaleString('en-US'), 'off-market deals live now'], st.asking && [short(st.asking), 'total asking price of live deals'], [st.sales.toLocaleString('en-US'), 'NYC building sales reported in News'], st.filings >= 100 && [st.filings.toLocaleString('en-US'), 'new building plans reported in News']].filter(Boolean) : [];
   main.innerHTML = `
   <section class="hero">
     <div><h1>Off-market New York buildings, on one desk.</h1></div>
     <div><p>Buildings for sale that are never advertised, offered by owners and their brokers. Free to browse. The address opens when you sign.</p>
-      <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/alerts">Get deal alerts</a></div>
+      <div class="row"><a class="btn" href="/deals">${total > 1 ? `Browse ${total} deals` : 'Browse deals'}</a><a class="btn ghost" href="/alerts">Get deal alerts</a></div>
       <p class="owner">Own a building? <a href="/list">Sell it quietly.</a> No public listing and no address shown. Buyers sign before they see it.</p></div>
   </section>
   ${figs.length >= 2 ? `<dl class="proof">${figs.map(([n, t]) => `<div><dt>${esc(t)}</dt><dd>${esc(n)}</dd></div>`).join('')}</dl>` : ''}
