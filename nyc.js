@@ -519,7 +519,22 @@ async function newsExtra(bbl, kind, docId) {
     }
   }
   const num = (v) => { const x = n(v); return x && x > 0 ? x : null; };
+  // What the recorded history adds: the seller's own purchase, or what stood behind a new loan.
+  const deal = {}, entNames = (list) => (list || []).filter((x) => isEntity(String(x).toUpperCase())).slice(0, 2).map(tidy);
+  if (doc && docs) {
+    const when = (d) => d.date || d.recorded || '', before = (types) => docs.filter((d) => types.includes(d.type) && d.id !== doc.id && d.amount > 0 && when(d) && when(d) < when(doc)).sort((x, y) => (when(x) < when(y) ? 1 : -1))[0];
+    deal.amount = doc.amount || null; deal.date = when(doc);
+    if (L && doc.amount) { const sf = num(L.bldgarea), un = num(L.unitstotal); if (sf) deal.per_sf = Math.round(doc.amount / sf); if (un) deal.per_unit = Math.round(doc.amount / un); }
+    if (kind === 'sale') { const prev = before(['DEED']); if (prev && prev.amount >= 10000) deal.prior_sale = { price: prev.amount, date: when(prev), years: Math.max(0, Math.round((new Date(when(doc)) - new Date(when(prev))) / 31557600000)) }; }
+    if (kind === 'loan') {
+      const near = docs.find((d) => d.type === 'DEED' && d.amount > 0 && Math.abs(new Date(when(d)) - new Date(when(doc))) < 75 * 86400000);
+      if (near) deal.with_sale = { price: near.amount, date: when(near) };
+      const prev = before(['MTGE']); if (prev) deal.prior_loan = { amount: prev.amount, date: when(prev), lenders: entNames(prev.party2) };
+    }
+  }
+  if (L && num(L.residfar) && num(L.builtfar) != null && num(L.lotarea)) { const spare = Math.round((n(L.residfar) - (n(L.builtfar) || 0)) * n(L.lotarea)); if (spare >= 1000) deal.unused_sqft = spare; }
   return {
+    deal,
     lat: L ? num(L.latitude) : null, lng: L && n(L.longitude) ? n(L.longitude) : null,
     facts: L ? { built: num(L.yearbuilt), floors: num(L.numfloors), units: num(L.unitstotal), sqft: num(L.bldgarea), lot_sqft: num(L.lotarea), zoning: tidy(L.zonedist1), class: classLabel(tidy(L.bldgclass)) || '', far_built: num(L.builtfar), far_allowed: num(L.residfar) } : null,
     parties, people,
