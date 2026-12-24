@@ -1619,7 +1619,8 @@ route('DELETE', '/api/saved-properties/(\\d{10})', (ctx, bbl) => { q('DELETE FRO
 let rankingsBusy = false;
 async function refreshRankings() {
   if (rankingsBusy || !CFG.nycData) return; rankingsBusy = true;
-  try { const r = await nyc.rankings(); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rankings', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify(r)); }
+  try { const r = await nyc.rankings(); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rankings', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify(r));
+    for (const list of ['buyers', 'sellers']) for (const e of r[list] || []) for (const t of e.through || []) rememberEntity(t, { firm: titleCase(e.name), source: 'the address it gave on a recorded document' }); } // every company a firm bought or sold through is remembered
   catch (e) { console.error('[rankings]', e.message); } finally { rankingsBusy = false; }
 }
 function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(), r = row ? JSON.parse(row.json) : null; return !r || r.v !== 7 || Date.now() - Date.parse(r.built_at) > 20 * 3600000; }
@@ -1906,6 +1907,15 @@ const extraBusy = new Map();
 // A headline names who is behind the deal when the record itself says so: the firm a company gave as its contact (c/o),
 // a person who bought or borrowed in their own name, or the owner on a filed plan. Names reached only by matching an
 // address stay in the story text, where the basis can be stated.
+// The site's own memory of who stands behind a company, built up from every record it reads.
+const entKey = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+function rememberEntity(name, { firm = '', signer = '', source = '' } = {}) {
+  const k = entKey(name); if (k.length < 6 || (!firm && !signer)) return;
+  const old = q('SELECT * FROM entity_links WHERE entity=?').get(k);
+  if (!old) q('INSERT INTO entity_links (entity, display, firm, signer, source) VALUES (?,?,?,?,?)').run(k, String(name), firm, signer, source);
+  else q("UPDATE entity_links SET firm=?, signer=?, source=?, seen_at=datetime('now') WHERE entity=?").run(firm || old.firm, signer || old.signer, source || old.source, k);
+}
+const knownEntity = (name) => { const k = entKey(name); return k.length < 6 ? null : (q('SELECT firm, signer, source FROM entity_links WHERE entity=?').get(k) || null); };
 function namedHeadline(n, x) {
   const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
   // The firm behind the entity when the record names one, otherwise the party exactly as the document names it.
@@ -1919,7 +1929,13 @@ function namedHeadline(n, x) {
     const names = [...new Set(hits.map((p) => exact(p.name)))];
     return names.length === 1 ? titleCase(hits[0].name) : ''; // two different signers for one company: name neither
   };
-  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); if (!y) return ''; if (y.person) return titleCase(nyc.personName(y.name)); const firm = co(y) || co({ address: y.also_address }); if (firm) return firm; const who = signer(y); return titleCase(y.name) + (who ? ` (${who})` : ''); };
+  const of = (side) => { const y = (x.parties || []).find((p) => p.side === side); if (!y) return ''; if (y.person) return titleCase(nyc.personName(y.name)); const firm = co(y) || co({ address: y.also_address }), who = firm ? '' : signer(y);
+    if (firm || who) rememberEntity(y.name, { firm, signer: who, source: firm ? 'the address it gave on a recorded document' : 'a city filing in its own name' });
+    if (firm) return firm;
+    const known = who ? null : knownEntity(y.name); // nothing on this record: what an earlier one showed
+    if (known && known.firm) return known.firm;
+    const person = who || (known && known.signer) || '';
+    return titleCase(y.name) + (person ? ` (${person})` : ''); };
   let t = String(n.title), m, out = '';
   // A headline that already carries names is taken back to its plain form first, so every story is named the same way.
   if (n.kind === 'sale' && (m = t.match(/^.+? buys (.+) for (\$[\d.,]+[KMB]?)(?: from .+?)?((?:, (?:up|down|[\d.]+x) .*)?)$/))) t = `${m[1]} sells for ${m[2]}${m[3]}`;
@@ -1941,13 +1957,13 @@ async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
   const unnamed = old && n.kind !== 'filing' && !(old.people || []).some((p) => p.side === 'Buyer' || p.side === 'Borrower') && Date.parse(String(n.created_at || '').replace(' ', 'T') + 'Z') > Date.now() - 270 * 86400000;
-  if (old && old.v === 14 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
+  if (old && old.v === 15 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 14, at: Date.now(), ...x }, head = namedHeadline(n, x);
+      const val = { v: 15, at: Date.now(), ...x }, head = namedHeadline(n, x);
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); if (head) q('UPDATE news SET title=? WHERE id=?').run(head, n.id);
       return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
@@ -1970,7 +1986,16 @@ route('GET', '/api/news/(\\d+)/extra', async (ctx, id) => {
     rest.deal = { ...rest.deal, amount: total || rest.deal.amount, per_sf: total && f.sqft ? Math.round(total / f.sqft) : undefined, per_unit: total && f.units ? Math.round(total / f.units) : undefined, pieces: self.size };
   }
   if (multi && rest.deal) { rest.deal = { ...rest.deal }; delete rest.deal.per_sf; delete rest.deal.per_unit; delete rest.deal.unused_sqft; } // one lot's size says nothing about a loan on several
-  return { extra: { ...rest, other, multi } };
+  // Where each side stands on the site's own most-active lists, and what earlier records showed about a company this one does not explain.
+  let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
+  const ranks = [], LIST = { Buyer: 'buyers', Seller: 'sellers', Lender: 'lenders', Borrower: 'buyers' };
+  for (const y of (rest.parties || [])) {
+    const rows = rk.v === 7 ? (rk[LIST[y.side]] || []) : [], k = entKey(y.name);
+    const i = rows.findIndex((r) => entKey(r.name) === k || (r.through || []).some((t) => entKey(t) === k));
+    if (i >= 0 && y.side !== 'Borrower') ranks.push({ side: y.side, name: rows[i].name, rank: i + 1, list: LIST[y.side], count: rows[i].count, volume: rows[i].volume });
+    const known = y.person ? null : knownEntity(y.name); if (known && (known.firm || known.signer)) y.known = known;
+  }
+  return { extra: { ...rest, other, multi, ranks } };
 });
 // Members send leads; nothing is published until an admin reads it and decides.
 const newsFields = (b) => {
@@ -2349,7 +2374,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":14,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":15,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {
@@ -2364,7 +2389,7 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
-    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":14,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
+    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":15,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));

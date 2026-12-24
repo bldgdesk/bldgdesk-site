@@ -5,7 +5,7 @@ const SODA = (process.env.NYC_SODA_BASE || 'https://data.cityofnewyork.us/resour
 const GEO = (process.env.NYC_GEO_BASE || 'https://geosearch.planninglabs.nyc/v2').replace(/\/$/, '');
 const TOKEN = process.env.NYC_APP_TOKEN || '';
 const NYS = (process.env.NYS_SODA_BASE || 'https://data.ny.gov/resource').replace(/\/$/, '');
-const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd', jobs: 'ic3t-wcy2' };
+const DS = { companies: 'n9v6-gdp6', litigation: '59kj-x8nc', evictions: '6z8x-wfk4', liens: '9rz4-mjek', hpd: 'wvxf-dwi5', hpdreg: 'tesw-yqqr', hpdcontacts: 'feu5-w2e2', sales: 'usep-8jbt', pluto: '64uk-42ks', legals: '8h5j-fqxa', master: 'bnx9-e6tj', parties: '636b-3b5g', dob: '3h2n-5cm9', ecb: '6bgk-3dad', permits: 'ipu4-2q9a', filings: 'w9ak-ipjd', jobs: 'ic3t-wcy2', co: 'bs8b-p36w' };
 const BORO = { 1: 'Manhattan', 2: 'Bronx', 3: 'Brooklyn', 4: 'Queens', 5: 'Staten Island' };
 const BORO_CODE = { 1: 'MN', 2: 'BX', 3: 'BK', 4: 'QN', 5: 'SI' };
 
@@ -514,6 +514,14 @@ async function newsExtra(bbl, kind, docId) {
     kind === 'filing' ? null : part(() => soda(DS.jobs, { $select: 'owner_s_first_name,owner_s_last_name,owner_s_business_name,applicant_s_first_name,applicant_s_last_name,applicant_professional_title,latest_action_date', $where: `borough='${boro.toUpperCase()}' AND block='${sp.block.padStart(5, '0')}' AND lot='${sp.lot.padStart(5, '0')}'`, $order: 'job__ DESC', $limit: '12' })),
     kind === 'filing' ? null : part(() => hpdContacts(bbl)),
   ]);
+  // The public record around the lot: violations and penalties in the last year, the first certificate of occupancy, and the rest of its block.
+  const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10), code = BORO_CODE[String(bbl)[0]];
+  const [viol, ecb, cofo, blockLots] = await Promise.all([
+    part(() => soda(DS.hpd, { boroid: sp.borough, block: sp.block, lot: sp.lot, $select: 'count(*) as n', $where: `inspectiondate > '${yearAgo}'` })),
+    part(() => soda(DS.ecb, { $select: 'penality_imposed,issue_date', $where: `boro='${sp.borough}' AND block='${sp.block.padStart(5, '0')}' AND lot in ('${sp.lot.padStart(4, '0')}','${sp.lot.padStart(5, '0')}') AND issue_date > '${yearAgo.replace(/-/g, '')}'`, $limit: '200' })),
+    part(() => soda(DS.co, { bbl: String(bbl), $select: 'min(c_o_issue_date) as first, max(nta) as nta' })),
+    code ? part(() => soda(DS.pluto, { $select: 'bbl,ownername,bldgclass,bldgarea', $where: `borough='${code}' AND block=${Number(sp.block)}`, $limit: '800' })) : null,
+  ]);
   const L = lot && lot[0], people = [], seen = new Set();
   const add = (name, role, forCo, source, date) => { if (!name) return; const k = `${name.toUpperCase()}|${source}`; if (seen.has(k) || people.length >= 14) return; seen.add(k); people.push({ name, role, for: forCo || '', source, date: date || '' }); };
   for (const f of now || []) {
@@ -636,6 +644,31 @@ async function newsExtra(bbl, kind, docId) {
     lat: L ? num(L.latitude) : null, lng: L && n(L.longitude) ? n(L.longitude) : null,
     facts: L ? { built: num(L.yearbuilt), floors: num(L.numfloors), units: num(L.unitstotal), sqft: num(L.bldgarea), lot_sqft: num(L.lotarea), zoning: tidy(L.zonedist1), class: classLabel(tidy(L.bldgclass)) || '', far_built: num(L.builtfar), far_allowed: num(L.residfar) } : null,
     parties, people,
+    site: (() => {
+      const o = {};
+      if (L) { const fr = num(L.lotfront), dp = num(L.lotdepth); if (fr && dp) { o.frontage = Math.round(fr); o.depth = Math.round(dp); } if (num(L.assesstot)) o.assessed = Math.round(n(L.assesstot)); if (num(L.commfar)) o.far_commercial = n(L.commfar); }
+      if (viol && viol[0] && viol[0].n != null) o.violations_1y = n(viol[0].n) || 0;
+      if (ecb) { o.penalty_count = ecb.length; o.penalties_1y = Math.round(ecb.reduce((t, r) => t + (n(r.penality_imposed) || 0), 0)); }
+      if (cofo && cofo[0]) { if (cofo[0].first) o.first_co = String(cofo[0].first).slice(0, 10); if (cofo[0].nta) o.neighborhood = tidy(cofo[0].nta); }
+      if (kind !== 'filing' && now) o.big_jobs = now.filter((f) => /new building|alteration/i.test(f.job_type || '') && (n(f.initial_cost) || 0) >= 1000000 && !/sign|complet|withdraw|cancel/i.test(f.filing_status || '')).length;
+      if (doc) { o.closed = doc.date || ''; o.recorded = doc.recorded || ''; }
+      return o;
+    })(),
+    // The block: how much of it there is, who holds the most of it by the city's ownership roll, and what kind of buildings stand on it.
+    block: (() => {
+      const rows = (blockLots || []).filter((r) => num(r.bldgarea)); if (rows.length < 3) return null;
+      const total = rows.reduce((t, r) => t + n(r.bldgarea), 0), own = new Map(), mix = new Map();
+      for (const r of rows) {
+        const nm = tidy(r.ownername).toUpperCase().replace(/[\s,.]+$/, ''); if (nm && !/^(UNAVAILABLE|NOT ON FILE|N\/?A)/.test(nm)) { const e = own.get(nm) || { owner: nm, sqft: 0, lots: 0 }; e.sqft += n(r.bldgarea); e.lots += 1; own.set(nm, e); }
+        const g = classLabel(r.bldgclass); mix.set(g, (mix.get(g) || 0) + n(r.bldgarea));
+      }
+      return { lots: rows.length, sqft: Math.round(total), top: [...own.values()].sort((a2, b2) => b2.sqft - a2.sqft).slice(0, 3).map((e) => ({ ...e, sqft: Math.round(e.sqft) })),
+        mix: [...mix.entries()].sort((a2, b2) => b2[1] - a2[1]).slice(0, 2).map(([g, v]) => ({ group: g, pct: Math.round((v / total) * 100) })) };
+    })(),
+    // The owner registration the housing department holds for the building, as last filed.
+    registration: reg && reg.contacts && reg.contacts.length ? { registered: reg.registered || '', owner: (reg.contacts.find((c) => c.role === 'Owner (company)') || {}).name || '',
+      officers: reg.contacts.filter((c) => /^(Head officer|Officer|Owner$)/.test(c.role) && !isEntity(c.name.toUpperCase())).slice(0, 3).map((c) => ({ name: c.name, role: c.role })),
+      agent: (reg.contacts.find((c) => c.role === 'Managing agent') || {}).name || '' } : null,
   };
 }
 // How far the city's own feeds reach right now: two small questions, cheap enough to ask every few minutes.

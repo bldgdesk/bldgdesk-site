@@ -119,6 +119,12 @@ function open(dataDir) {
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   `);
+  // What the records have shown about a company so far: the firm it named as its contact, and who signed for it. Kept for good, so a
+  // company seen once is recognised on every later deal.
+  db.exec(`CREATE TABLE IF NOT EXISTS entity_links (
+    entity TEXT PRIMARY KEY, display TEXT NOT NULL DEFAULT '', firm TEXT NOT NULL DEFAULT '', signer TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '', seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );`);
   // Columns added after version 1. Safe to run on every start.
   const addCol = (t, col, def) => {
     if (db.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === col)) return false;
