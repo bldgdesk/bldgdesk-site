@@ -199,3 +199,4 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 }
 @media print{.cta-band,.band,.capture,details.ask,.foot{display:none}}
 .form>p+p.hint{margin-top:12px}
+.cta-slim{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;max-width:none;margin:0 0 24px;padding:10px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);font-size:.9375rem} .cta-slim span{color:var(--muted)} .cta-slim a{font-weight:600}

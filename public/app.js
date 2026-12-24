@@ -186,7 +186,7 @@ async function deals() {
   const link = (pg) => { const n = new URLSearchParams(p); n.set('page', pg); return '/deals?' + n; };
   const AREAS = [['nyc', 'All of New York City'], ['manhattan', 'Manhattan'], ['brooklyn', 'Brooklyn'], ['queens', 'Queens'], ['bronx', 'The Bronx'], ['staten-island', 'Staten Island']];
   const moreOn = ['state', 'deal_type', 'price_min', 'price_max', 'units_min', 'cap_min', 'portfolio'].some((k) => g(k));
-  main.innerHTML = `<h1>Deals${data.new_week ? ` <span class="tag new">${data.new_week} new this week</span>` : ''}</h1>${alertsBand('deals')}
+  main.innerHTML = `<h1>Deals${data.new_week ? ` <span class="tag new">${data.new_week} new this week</span>` : ''}</h1>${alertsBand('deals', true)}
   <form class="filters" id="f">
     <div class="wide"><label for="q">Search</label><input id="q" name="q" value="${esc(g('q'))}" placeholder="City, state or keyword"></div>
     <div><label for="ar">Area</label><select id="ar" name="area"><option value="">Anywhere</option><optgroup label="New York City">${opts(AREAS, g('area'))}</optgroup><option value="outside"${g('area') === 'outside' ? ' selected' : ''}>Outside New York City</option></select></div>
@@ -1146,7 +1146,7 @@ const newsBody = (n) => String(n.body).split(/\n+/).map((p) => `<p>${esc(p)}</p>
 const newsFoot = (n) => `<p class="small">${n.bbl && ['sale', 'filing'].includes(n.kind) ? `<a href="/building/${esc(n.bbl)}">Everything on this building</a> <span class="muted">|</span> ` : ''}${n.bbl && S.cfg.nycData ? `<a href="/property/${esc(n.bbl)}">See the property record</a>` : ''}${n.url ? `${n.bbl ? ' <span class="muted">|</span> ' : ''}<a href="${esc(n.url)}" target="_blank" rel="noopener nofollow">${n.kind === 'sale' ? 'The recorded deed' : 'Read the source'}</a>` : ''}</p>`;
 async function newsPage() {
   const { news } = await api('GET', '/api/news'), admin = S.me?.role === 'admin';
-  main.innerHTML = `<h1>News</h1><p class="muted">Building sales and filed plans across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city records.</p>${alertsBand('news')}
+  main.innerHTML = `<h1>News</h1><p class="muted">Building sales and filed plans across New York City as they are recorded, written by ${esc(S.cfg.siteName)} Research from city records.</p>${alertsBand('news', true)}
   ${news.length ? news.map((n) => `<article class="msg"><h2><a href="/news/${n.id}">${esc(n.title)}</a></h2><time>${day(n.created_at)}</time>${['sale', 'report', 'filing'].includes(n.kind) ? ` <span class="muted small">${esc(S.cfg.siteName)} Research</span>` : ''}${admin ? ` <button class="linkbtn small" data-delnews="${n.id}">Delete</button>` : ''}<p>${esc(String(n.body).split(/\n+/)[0])}</p></article>`).join('') : '<div class="empty"><h3>No news yet</h3><p class="muted">Recorded sales and newly filed building plans appear here each day.</p></div>'}
   ${admin ? '<p><button class="btn ghost sm" type="button" id="newsref">Fetch new recorded sales now</button> <a href="/admin">Review news leads</a></p>' : ''}
   ${S.me ? `<form id="nf" class="form"><fieldset><legend>Send us a lead</legend><p class="hint">Know about a sale, a financing or a building coming to market? Tell us. We read every lead and decide what to publish. Your name is not shown.</p><div class="stack"><div><label for="n1">Headline</label><input id="n1" name="title" required maxlength="160"></div><div><label for="n2">What happened</label><textarea id="n2" name="body" required></textarea></div><div><label for="n3">Link to a source, if there is one</label><input id="n3" name="url" placeholder="https://"></div><p><button class="btn" type="submit">Send lead</button></p></div></fieldset></form>` : '<p class="muted">Have a lead on a sale or a building coming to market? <a href="/login">Sign in</a> to send it to us.</p>'}`;
@@ -1177,7 +1177,7 @@ async function dataPage() {
   ${tile('/news', 'Recorded sales and filed plans', 'Building sales and new-building, demolition and conversion plans, written up each day.', st && (st.sales || st.filings) ? `${n(st.sales)} sales and ${n(st.filings)} filings so far` : '')}</div>
   <h2>By borough</h2><p class="share">${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p><p class="muted small">Each borough page has its off-market deals, a monthly sales report, and a year of sales and prices.</p>
   <section class="about"><h2>About the data</h2><p>Nothing here is estimated. Ownership, deeds and mortgages come from the Department of Finance's ACRIS system, sales from its rolling sales file, lot and building facts from City Planning's PLUTO, violations and permits from Buildings and from Housing Preservation and Development, and company filings from the New York Department of State. Records are read when you ask for them, so a page is as current as the city's own files.</p></section>
-  ${S.me ? '' : alertsBand('data')}`;
+  ${S.me ? '' : alertsBand('data', true)}`;
 }
 async function buildingPage(bbl) {
   let b; try { b = (await api('GET', `/api/buildings/${bbl}`)).building; } catch { main.innerHTML = '<div class="empty"><h1>Building page not found</h1><p class="muted">We publish a page for a building once a recorded sale or a filed plan has been written up.</p><a class="btn" href="/news">See the news</a></div>'; return; }
@@ -1186,7 +1186,7 @@ async function buildingPage(bbl) {
   <p class="muted small">Written by ${esc(S.cfg.siteName)} Research from deeds recorded with the Department of Finance and applications filed with the Department of Buildings.</p>
   <h2>The full record</h2><p>Ownership, every deed and mortgage, violations, permits, liens and unused floor area for this lot.</p>
   <p>${S.me ? `<a class="btn" href="/property/${esc(b.bbl)}">Open the property record</a>` : `<a class="btn" href="/signup?next=${encodeURIComponent(`/property/${b.bbl}`)}">Create a free account to open it</a> <a href="/login?next=${encodeURIComponent(`/property/${b.bbl}`)}">Sign in</a>`}</p>
-  ${S.me ? '' : alertsBand('building')}`;
+  ${S.me ? '' : alertsBand('building', true)}`;
 }
 
 // ------------------------------------------------------------ data pages: boroughs, distressed list, lender match, map
@@ -1372,8 +1372,15 @@ document.addEventListener('submit', async (e) => {
   } catch (err) { toast(err.message, true); inp.setAttribute('aria-invalid', 'true'); inp.focus(); btn.disabled = false; }
 });
 document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('[data-wajoin]')) store.set('subscribed', '1'); });
-function alertsBand(source = 'band') {
+function alertsBand(source = 'band', slim = false) {
   const wa = S.cfg.whatsapp;
+  // Away from the home page the invitation is one quiet line, so it never competes with what the page is for.
+  if (slim) {
+    if (!S.me) return store.get('subscribed') ? '' : `<p class="cta-slim"><span>New off-market deals${wa ? ' by email or WhatsApp' : ' by email'}, the day they are listed.</span> <a href="/alerts">Get deal alerts</a></p>`;
+    if (wa && !S.me.whatsapp) return '<p class="cta-slim"><span>Get new deals on WhatsApp the moment they are listed.</span> <a href="/alerts">Connect WhatsApp</a></p>';
+    if (!S.me.deal_emails) return '<p class="cta-slim"><span>New-deal emails are off.</span> <a href="/alerts">Turn them on</a></p>';
+    return '';
+  }
   if (!S.me) return store.get('subscribed')
     ? `<div class="cta-band"><span><b>You are on the list.</b> New deals reach your inbox the day they are listed.</span><a class="btn ghost" href="/alerts">${wa ? 'Add WhatsApp' : 'Manage alerts'}</a></div>`
     : `<div class="cta-band dark"><span><b>Get each new deal the day it is listed.</b> ${wa ? 'By email, and on WhatsApp in one tap. Free.' : 'By email. Free.'}</span>${captureForm(source)}</div>`;
