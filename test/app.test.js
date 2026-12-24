@@ -702,3 +702,16 @@ test('a lister can choose to approve each buyer after they sign', async () => {
   assert.equal(b.approval, 'declined'); assert.equal(b.address, undefined);
   q('UPDATE listings SET approve_buyers=0, status=? WHERE id=?').run(l0.status, dealId);
 });
+
+test('a rent report for a building pairs the city record with area rents', async () => {
+  const pts = (v) => Array.from({ length: 13 }, (_, i) => [i < 12 ? `2025-${String(i + 1).padStart(2, "0")}` : "2026-01", v + i * 10]);
+  const area = { name: 'Brooklyn', borough: 'Brooklyn', type: 'borough', rent: { all: pts(3000), studio: pts(2400), one: pts(2900), two: pts(3600) }, inventory: pts(900), cuts: null };
+  q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rents', ?, datetime('now','+400 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json").run(JSON.stringify({ v: 1, through: '2026-01', built_at: new Date().toISOString(), areas: [area], errors: [], files: [] }));
+  const f = await client().get('/api/rent-find?q=1%20Test%20Place%20Brooklyn');
+  assert.equal(f.status, 200, JSON.stringify(f.data)); assert.equal(f.data.results[0].bbl, '3000010001');
+  const r = await client().get('/api/rents/building/3000010001');
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.area.name, 'Brooklyn'); assert.ok(r.data.area.rent.all.value > 0);
+  if (r.data.building.units) assert.equal(r.data.gross.all, Math.round(r.data.area.rent.all.value * r.data.building.units * 12));
+  q("DELETE FROM nyc_cache WHERE key='rents'").run();
+});
