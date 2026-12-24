@@ -160,6 +160,17 @@ function open(dataDir) {
     db.prepare("UPDATE offers SET status='superseded' WHERE id=?").run(o.id);
     db.prepare("INSERT INTO offers (listing_id, buyer_id, price, deposit, dd_days, closing_days, financing, notes, by) VALUES (?,?,?,?,?,?,?,?,'seller')").run(o.listing_id, o.buyer_id, o.counter_price || o.price, o.deposit, o.dd_days, o.closing_days, o.financing, o.counter_note || '');
   }
+  addCol('users', 'lite', 'INTEGER NOT NULL DEFAULT 0'); addCol('users', 'lite_key', "TEXT DEFAULT ''"); addCol('users', 'source', "TEXT DEFAULT ''"); addCol('users', 'google_sub', "TEXT DEFAULT ''");
+  db.exec(`
+  CREATE TABLE IF NOT EXISTS pending_ndas (
+    listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    signed_name TEXT NOT NULL, ip TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(listing_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS desk_questions (
+    id INTEGER PRIMARY KEY, listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    email TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  `);
   addCol('listings', 'warned_at', 'TEXT'); addCol('listings', 'deleted_at', 'TEXT'); addCol('users', 'totp_last_step', 'INTEGER NOT NULL DEFAULT 0');
   db.exec(`
   CREATE INDEX IF NOT EXISTS files_listing ON files(listing_id, kind, created_at);

@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const zlib = require('node:zlib');
 
 // ---------------------------------------------------------------- config
 (function loadEnv() {
@@ -38,6 +39,7 @@ const CFG = {
 // Email confirmation is enforced once an email provider is configured (override with REQUIRE_VERIFIED_EMAIL=0 or 1).
 CFG.proxyHops = Math.max(1, Number(env('TRUSTED_PROXY_HOPS', '1')));
 CFG.secureCookie = CFG.prod || CFG.baseUrl.startsWith('https:');
+CFG.googleId = env('GOOGLE_CLIENT_ID'); CFG.googleSecret = env('GOOGLE_CLIENT_SECRET');
 CFG.requireVerified = env('REQUIRE_VERIFIED_EMAIL', CFG.resendKey ? '1' : '0') === '1';
 const LISTING_TERMS_VERSION = '2026-12.2';
 const NDA_VERSION = '2026-12.2';
@@ -211,8 +213,8 @@ function useTotp(u, code) {
   q('UPDATE users SET totp_last_step=? WHERE id=?').run(step, u.id); return true;
 }
 const dropOtherSessions = (ctx, userId) => q('DELETE FROM sessions WHERE user_id=? AND token_hash != ?').run(userId, sha(cookies(ctx.req).sid || ''));
-function sendVerification(u) {
-  sendEmail(u.email, `${CFG.siteName}: confirm your email`, `Confirm your email to finish setting up your account:\n\n${CFG.baseUrl}/verify?token=${makeToken(u.id, 'verify', 72)}`);
+function sendVerification(u, why) {
+  sendEmail(u.email, `${CFG.siteName}: confirm your email`, `Confirm your email to ${why || 'finish setting up your account'}:\n\n${CFG.baseUrl}/verify?token=${makeToken(u.id, 'verify', 72)}\n\nIf you did not ask for this, ignore this email and nothing more will be sent.`);
 }
 
 // ---------------------------------------------------------------- sessions
@@ -257,6 +259,10 @@ const needVerified = (ctx) => {
 
 // ---------------------------------------------------------------- listings
 const dealNo = (id) => `BD-${String(1000 + id)}`;
+// The public address of a deal page: its number, then its public title and market. Nothing in it that the page does not already show.
+const dealPath = (l) => `/deals/${l.id}-${String(`${l.title} ${l.city}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 70)}`.replace(/-$/, '');
+const DEAL_RE = /^\/deals\/(\d+)(?:-[a-z0-9-]*)?$/;
+const boroOf = (l) => (l.state === 'NY' ? BOROUGHS.find((b) => b.cities.some((c) => String(l.city || '').toLowerCase().includes(c))) : null);
 const nowSql = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const isEarly = (l) => !!l.public_at && l.public_at > nowSql();
 function canSeeEarly(l, user) {
@@ -285,7 +291,8 @@ function teaser(l) {
     asset_type: l.asset_type, title: l.title, city: l.city, state: l.state, price: l.price, units: l.units, sqft: l.sqft,
     cap_rate: l.cap_rate, noi: l.noi, year_built: l.year_built, summary: l.summary, is_portfolio: !!l.is_portfolio,
     property_count: l.property_count, featured: !!l.featured, is_sample: !!l.is_sample, published_at: l.published_at,
-    created_at: l.created_at, cover: cover ? `/files/${cover.id}` : null, early: l.status === 'live' && isEarly(l),
+    created_at: l.created_at, cover: cover ? `/files/${cover.id}` : null, early: l.status === 'live' && isEarly(l), path: dealPath(l),
+    is_new: l.status === 'live' && !!l.published_at && l.published_at > new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 19).replace('T', ' '),
   };
 }
 function fullView(l, user) {
@@ -304,6 +311,7 @@ function fullView(l, user) {
   t.coop = l.coop || '';
   if (a.signed && !a.owner) t.my_offer = q('SELECT id, price, deposit, dd_days, closing_days, financing, status, by, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id DESC LIMIT 1').get(l.id, user.id) || null;
   t.viewer_is_admin = a.owner && !!user && user.id !== l.owner_id;
+  t.pending_signature = !!user && !a.signed && !!q('SELECT 1 FROM pending_ndas WHERE listing_id=? AND user_id=?').get(l.id, user.id);
   if (l.status === 'live' && isEarly(l)) t.public_at = l.public_at;
   if (a.owner) {
     t.review_note = l.review_note; t.views = l.views; t.nda_count = q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c;
@@ -471,28 +479,75 @@ route('GET', '/api/config', () => ({
   contactRequiresPro: CFG.contactRequiresPro, proPriceLabel: CFG.proPriceLabel,
   billingEnabled: !!(CFG.stripeKey && CFG.stripePrice), ndaVersion: NDA_VERSION, requireVerified: CFG.requireVerified,
   dealEmails: CFG.dealEmails, whatsapp: wa.enabled(), earlyHours: CFG.earlyHours, listingDays: CFG.listingDays, freeBoxes: CFG.freeBoxes, listingTermsVersion: LISTING_TERMS_VERSION,
-  feePct: Number(env('FEE_PERCENT', '1')), analyst: analyst.enabled(), nycData: CFG.nycData, nycFreeReports: CFG.nycFreeReports, loanTypes: LOAN_TYPES, contactEmail: CFG.contactEmail,
+  feePct: Number(env('FEE_PERCENT', '1')), analyst: analyst.enabled(), nycData: CFG.nycData, nycFreeReports: CFG.nycFreeReports, loanTypes: LOAN_TYPES, contactEmail: CFG.contactEmail, google: !!(CFG.googleId && CFG.googleSecret), whatsappJoin: WA_JOIN,
 }));
 
+// The same link for everyone who wants deals on WhatsApp without typing anything: it opens a chat with JOIN already written.
+const WA_JOIN = wa.enabled() ? (() => { const link = `https://wa.me/${wa.NUMBER}?text=JOIN`; let pic = null; try { pic = qr.path(link); } catch { /* the link still works */ } return { link, qr: pic }; })() : null;
 // --- auth
+// Creates the account, or turns an email-only subscriber into a full account. Used by sign-up, by signing a deal's agreement and by the short listing form.
+async function register(ctx, b, opt = {}) {
+  const email = line(b.email, 160).toLowerCase(), name = line(b.name, 120), pw = opt.pw || String(b.password || '');
+  const role = opt.role || (['buyer', 'seller', 'broker', 'lender'].includes(b.role) ? b.role : 'buyer');
+  if (!isEmail(email)) bad('Enter a valid email address.', 400, { field: 'email' });
+  if (name.length < 2) bad('Enter your name.', 400, { field: 'name' });
+  if (pw.length < 10) bad('Use a password of at least 10 characters.', 400, { field: 'password' });
+  if (role === 'broker' && !str(b.license_no, 60)) bad('Brokers need to enter a license number.', 400, { field: 'license_no' });
+  if (!b.accept_terms) bad('Accept the terms to create an account.');
+  const ex = q('SELECT * FROM users WHERE email=?').get(email);
+  if (ex && !ex.lite) bad('An account with that email already exists. Sign in instead.', 409, { login: true });
+  const ref = str(b.ref, 16) ? q('SELECT id FROM users WHERE ref_code=?').get(str(b.ref, 16)) : null, hash = await hashPasswordAsync(pw);
+  let id;
+  if (ex) {
+    // The same browser that subscribed keeps its confirmed email and WhatsApp link. Anyone else starts clean, so an address cannot be taken over by signing up with it.
+    const same = !!ex.lite_key && ex.lite_key === sha(String(cookies(ctx.req).sub || ''));
+    q("UPDATE users SET pass_hash=?, name=?, company=?, phone=?, role=?, license_no=?, lite=0, lite_key='', referred_by=COALESCE(referred_by, ?), email_verified=?, wa_phone=?, wa_optin_at=? WHERE id=?")
+      .run(hash, name, line(b.company, 120), line(b.phone, 40), role, str(b.license_no, 60), ref ? ref.id : null, same ? ex.email_verified : (CFG.requireVerified ? 0 : 1), same ? ex.wa_phone : '', same ? ex.wa_optin_at : null, ex.id);
+    id = ex.id;
+  } else {
+    id = Number(q('INSERT INTO users (email, pass_hash, name, company, phone, role, license_no, email_verified, ref_code, referred_by, source) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(email, hash, name, line(b.company, 120), line(b.phone, 40), role, str(b.license_no, 60), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), ref ? ref.id : null, line(opt.source || b.source, 40)).lastInsertRowid);
+  }
+  const u = q('SELECT * FROM users WHERE id=?').get(id);
+  if (CFG.requireVerified && !u.email_verified && !opt.quiet) sendVerification(u, opt.why);
+  startSession(ctx.res, u.id);
+  return u;
+}
 route('POST', '/api/auth/signup', async (ctx) => {
   rateLimit(`signup:${ctx.ip}`, 10, 600000);
-  const b = await readJson(ctx.req);
-  const email = line(b.email, 160).toLowerCase(), name = line(b.name, 120), pw = String(b.password || '');
-  const role = ['buyer', 'seller', 'broker', 'lender'].includes(b.role) ? b.role : 'buyer';
-  if (!isEmail(email)) bad('Enter a valid email address.');
-  if (name.length < 2) bad('Enter your name.');
-  if (pw.length < 10) bad('Use a password of at least 10 characters.');
-  if (role === 'broker' && !str(b.license_no, 60)) bad('Brokers need to enter a license number.');
-  if (!b.accept_terms) bad('Accept the terms to create an account.');
-  if (q('SELECT 1 FROM users WHERE email=?').get(email)) bad('An account with that email already exists. Sign in instead.', 409);
-  const ref = str(b.ref, 16) ? q('SELECT id FROM users WHERE ref_code=?').get(str(b.ref, 16)) : null;
-  const r = q('INSERT INTO users (email, pass_hash, name, company, phone, role, license_no, email_verified, ref_code, referred_by) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(email, await hashPasswordAsync(pw), name, line(b.company, 120), line(b.phone, 40), role, str(b.license_no, 60), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), ref ? ref.id : null);
-  const u = q('SELECT * FROM users WHERE id=?').get(Number(r.lastInsertRowid));
-  if (CFG.requireVerified) sendVerification(u);
+  return { user: publicUser(await register(ctx, await readJson(ctx.req))) };
+});
+// Sign in with Google. Off until GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set.
+const safeNext = (v) => (/^\/[^/\\]/.test(String(v || '')) ? String(v) : '/dashboard');
+route('GET', '/api/auth/google', (ctx) => {
+  if (!CFG.googleId || !CFG.googleSecret) bad('Not found.', 404);
+  const state = crypto.randomBytes(16).toString('hex'), flags = `HttpOnly; SameSite=Lax; Path=/; Max-Age=600${CFG.secureCookie ? '; Secure' : ''}`;
+  ctx.res.writeHead(302, { 'Set-Cookie': [`gstate=${state}; ${flags}`, `gnext=${encodeURIComponent(safeNext(ctx.url.searchParams.get('next')))}; ${flags}`],
+    Location: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({ client_id: CFG.googleId, redirect_uri: `${CFG.baseUrl}/api/auth/google/callback`, response_type: 'code', scope: 'openid email profile', state, prompt: 'select_account' })}` });
+  ctx.res.end(); return undefined;
+});
+route('GET', '/api/auth/google/callback', async (ctx) => {
+  if (!CFG.googleId || !CFG.googleSecret) bad('Not found.', 404);
+  const back = (to) => { ctx.res.statusCode = 302; ctx.res.setHeader('Location', to); ctx.res.end(); return undefined; };
+  const p = ctx.url.searchParams, ck = cookies(ctx.req);
+  if (!p.get('code') || !ck.gstate || p.get('state') !== ck.gstate) return back('/login?google=failed');
+  let info = null;
+  try {
+    const r = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(15000),
+      body: new URLSearchParams({ code: p.get('code'), client_id: CFG.googleId, client_secret: CFG.googleSecret, redirect_uri: `${CFG.baseUrl}/api/auth/google/callback`, grant_type: 'authorization_code' }) });
+    const t = await r.json(); info = JSON.parse(Buffer.from(String(t.id_token || '').split('.')[1] || '', 'base64url').toString('utf8')); // read straight from Google over TLS
+  } catch { return back('/login?google=failed'); }
+  const email = line(info && info.email, 160).toLowerCase();
+  if (!info || info.aud !== CFG.googleId || !info.email_verified || !isEmail(email)) return back('/login?google=failed');
+  let u = q('SELECT * FROM users WHERE email=?').get(email);
+  if (u && u.disabled) return back('/login?google=failed');
+  if (u && u.totp_enabled) return back('/login?google=twostep'); // an account with two-step sign-in keeps using its password and code
+  if (u && u.lite) q("UPDATE users SET lite=0, lite_key='', name=?, email_verified=1, google_sub=? WHERE id=?").run(line(info.name, 120) || email.split('@')[0], String(info.sub || ''), u.id);
+  else if (u) q('UPDATE users SET email_verified=1, google_sub=? WHERE id=?').run(String(info.sub || ''), u.id);
+  else u = { id: Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, google_sub, source) VALUES (?,?,?, 'buyer', 1, ?, ?, 'google')").run(email, hashPassword(crypto.randomBytes(24).toString('hex')), line(info.name, 120) || email.split('@')[0], crypto.randomBytes(4).toString('hex'), String(info.sub || '')).lastInsertRowid) };
+  applyPending(q('SELECT * FROM users WHERE id=?').get(u.id));
   startSession(ctx.res, u.id);
-  return { user: publicUser(u) };
+  return back(safeNext(ck.gnext));
 });
 route('POST', '/api/auth/login', async (ctx) => {
   rateLimit(`login:${ctx.ip}`, 10, 600000);
@@ -536,8 +591,62 @@ route('POST', '/api/auth/verify', async (ctx) => {
   const uid = useToken((await readJson(ctx.req)).token, 'verify');
   if (!uid) bad('That link has expired or was already used. Send a new one from Dashboard, Account.');
   q('UPDATE users SET email_verified=1 WHERE id=?').run(uid);
-  return { ok: true };
+  const u = q('SELECT * FROM users WHERE id=?').get(uid), opened = applyPending(u);
+  // A subscriber who has just proved the address is theirs can connect WhatsApp from the same page.
+  return { ok: true, subscriber: !!u.lite, opened: opened.map((l) => ({ path: dealPath(l), title: l.title })), whatsapp: u.lite && !u.wa_phone ? waJoin(u) : null };
 });
+// A signature given while creating the account takes effect when the email is confirmed.
+function applyPending(u) {
+  const out = [];
+  for (const p of q('SELECT * FROM pending_ndas WHERE user_id=?').all(u.id)) {
+    q('DELETE FROM pending_ndas WHERE listing_id=? AND user_id=?').run(p.listing_id, u.id);
+    const l = q('SELECT * FROM listings WHERE id=? AND deleted_at IS NULL').get(p.listing_id);
+    if (!l || !['live', 'under_contract'].includes(l.status) || !canSeeEarly(l, u) || l.owner_id === u.id) continue;
+    if (q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, p.signed_name, p.ip, NDA_VERSION).changes)
+      notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
+    out.push(l);
+  }
+  return out;
+}
+// ---------------------------------------------------------------- email-only deal alerts
+// The lightest way in: an email address. It becomes a subscriber with no password, who gets each deal when it opens to everyone and can add WhatsApp.
+// A subscriber is a row in users marked lite; creating an account later with the same email turns it into a full account.
+const subUser = (ctx) => { const k = String(cookies(ctx.req).sub || ''); return k.length === 48 ? q('SELECT * FROM users WHERE lite=1 AND disabled=0 AND lite_key=?').get(sha(k)) || null : null; };
+function waJoin(u) {
+  if (!wa.enabled()) return null;
+  let code; do { code = String(crypto.randomInt(100000, 1000000)); } while (q("SELECT 1 FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes')").get(code));
+  q("UPDATE users SET wa_code=?, wa_code_at=datetime('now') WHERE id=?").run(code, u.id);
+  const link = `https://wa.me/${wa.NUMBER}?text=${encodeURIComponent(`JOIN ${code}`)}`;
+  let pic = null; try { pic = qr.path(link); } catch { /* the button still works without the picture */ }
+  return { code, link, qr: pic, minutes: 30 };
+}
+function subscribe(ctx, email, source) {
+  const ex = q('SELECT * FROM users WHERE email=?').get(email);
+  if (ex && !ex.lite) return { member: true };
+  if (ex) {
+    const mine = subUser(ctx);
+    if (!ex.email_verified && CFG.requireVerified) { rateLimit(`sub-acct:${email}`, 3, 3600000); sendVerification(ex, `start getting new ${CFG.siteName} deals`); }
+    return { u: ex, confirm: CFG.requireVerified && !ex.email_verified, own: !!mine && mine.id === ex.id };
+  }
+  const key = crypto.randomBytes(24).toString('hex');
+  const id = Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, lite, lite_key, source) VALUES (?,?, '', 'buyer', ?, ?, 1, ?, ?)")
+    .run(email, hashPassword(crypto.randomBytes(24).toString('hex')), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), sha(key), line(source, 40)).lastInsertRowid);
+  const u = q('SELECT * FROM users WHERE id=?').get(id);
+  if (CFG.requireVerified) sendVerification(u, `start getting new ${CFG.siteName} deals`);
+  ctx.res.setHeader('Set-Cookie', `sub=${key}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${CFG.secureCookie ? '; Secure' : ''}`);
+  return { u, confirm: CFG.requireVerified, own: true };
+}
+route('POST', '/api/subscribe', async (ctx) => {
+  rateLimit(`sub:${ctx.ip}`, 8, 3600000);
+  const b = await readJson(ctx.req), email = line(b.email, 160).toLowerCase();
+  if (!isEmail(email)) bad('Enter a valid email address.', 400, { field: 'email' });
+  const r = subscribe(ctx, email, b.source);
+  if (r.member) return { ok: true, member: true };
+  return { ok: true, confirm: r.confirm, email, whatsapp: r.own && !r.u.wa_phone ? waJoin(r.u) : null };
+});
+route('GET', '/api/subscribe', (ctx) => { const u = subUser(ctx); return u ? { subscribed: true, email: u.email, confirmed: !!u.email_verified || !CFG.requireVerified, whatsapp: !!u.wa_phone && !!u.wa_optin_at } : { subscribed: false }; });
+route('POST', '/api/subscribe/whatsapp', (ctx) => { const u = subUser(ctx) || bad('Enter your email first.', 401); rateLimit(`wacode:${u.id}`, 10, 3600000); return { whatsapp: waJoin(u) }; });
+
 route('POST', '/api/auth/resend-verification', (ctx) => {
   const u = needUser(ctx); rateLimit(`verify:${u.id}`, 5, 3600000);
   if (!u.email_verified) sendVerification(u);
@@ -589,6 +698,8 @@ route('POST', '/api/me/totp/disable', async (ctx) => {
 // ---------------------------------------------------------------- WhatsApp
 // Private chats on one business number. A member connects by sending a one-time code from their own WhatsApp, which proves the number is theirs
 // and records their consent. New deals go to connected members; an assistant answers their questions and passes requests to sellers and the team.
+const WA_ONLY = 'whatsapp.invalid'; // the placeholder address of someone who joined by WhatsApp and has not given an email
+const waName = (u) => u.name || (String(u.email).endsWith(`@${WA_ONLY}`) ? `WhatsApp number ending ${String(u.wa_phone || u.email).replace(/\D/g, '').slice(-4)}` : u.email);
 const waOut = (userId, phone, body) => q("INSERT INTO wa_messages (user_id, phone, direction, body) VALUES (?,?, 'out', ?)").run(userId, phone, str(body, 4000));
 async function waSay(u, phone, body) { waOut(u ? u.id : null, phone, body); return wa.sendText(phone, body); }
 // Last check before anything about a deal leaves on WhatsApp: no address, name, phone, email or outside link, whatever produced the text.
@@ -643,7 +754,7 @@ function waTool(u, name, input) {
 }
 function waHandoff(u, reason) {
   q("INSERT INTO wa_requests (user_id, listing_id, kind, detail) VALUES (?, NULL, 'team', ?)").run(u.id, reason);
-  for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, null, 'whatsapp', `${u.name} asked for a person on WhatsApp: ${reason || 'no reason given'}. See Admin, WhatsApp.`, true);
+  for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, null, 'whatsapp', `${waName(u)} asked for a person on WhatsApp: ${reason || 'no reason given'}. See Admin, WhatsApp.`, true);
 }
 function waHistory(u) {
   // The newest messages, oldest first, merged so that turns alternate and the first is the member's.
@@ -664,22 +775,38 @@ async function waInbound(m) {
   const join = text.toUpperCase().match(/^JOIN\s+(\d{6})$/);
   if (join) {
     const who = q("SELECT * FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes') AND disabled=0").get(join[1]);
-    if (!who) return waSay(u, phone, `That code is not valid or has expired. Get a new one at ${CFG.baseUrl}/dashboard?tab=account`);
+    if (!who) return waSay(u, phone, `That code is not valid or has expired. Get a new one at ${CFG.baseUrl}/alerts`);
     q("UPDATE users SET wa_phone='', wa_optin_at=NULL WHERE wa_phone=? AND id != ?").run(phone, who.id);
     q("UPDATE users SET wa_phone=?, wa_optin_at=datetime('now'), wa_last_in=datetime('now'), wa_code='', wa_code_at=NULL WHERE id=?").run(phone, who.id);
     q('UPDATE wa_messages SET user_id=? WHERE wa_id=?').run(who.id, String(m.id));
-    return waSay(who, phone, wa.assistantOn() ? `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here, and you can ask me about deals, your agreements and offers, or to set up a call or tour with a seller. I'm an automated assistant. Type TEAM for a person, STOP to turn this off.`
-      : `You're connected, ${who.name.split(' ')[0]}. New ${CFG.siteName} deals will arrive here. Send a message any time and the ${CFG.siteName} team will reply. Type STOP to turn this off.`);
+    const hi = who.name ? `, ${who.name.split(' ')[0]}` : '';
+    return waSay(who, phone, wa.assistantOn() ? `You're connected${hi}. Save this number as ${CFG.siteName} so you know it's us. New ${CFG.siteName} deals will arrive here, and you can ask me about deals, your agreements and offers, or to set up a call or tour with a seller. I'm an automated assistant. Type TEAM for a person, STOP to turn this off.`
+      : `You're connected${hi}. Save this number as ${CFG.siteName} so you know it's us. New deals will arrive here. Send a message any time and the ${CFG.siteName} team will reply. Type STOP to turn this off.`);
+  }
+  // WhatsApp alone is enough: JOIN from a number we do not know makes it a subscriber. Writing to us first is the person's consent.
+  if (!u && /^(JOIN|START|SUBSCRIBE|DEALS)\b/.test(text.toUpperCase().trim())) {
+    const id = Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, lite, source, deal_emails, wa_phone, wa_optin_at, wa_last_in) VALUES (?,?, '', 'buyer', 0, ?, 1, 'whatsapp', 0, ?, datetime('now'), datetime('now'))")
+      .run(`${phone}@${WA_ONLY}`, hashPassword(crypto.randomBytes(24).toString('hex')), crypto.randomBytes(4).toString('hex'), phone).lastInsertRowid);
+    q('UPDATE wa_messages SET user_id=? WHERE wa_id=?').run(id, String(m.id));
+    return waSay(q('SELECT * FROM users WHERE id=?').get(id), phone, `You're in. New ${CFG.siteName} deals will arrive here the day they are listed. Save this number as ${CFG.siteName} so you know it's us.\n\nWant them by email too? Reply with your email address.\n\nSend a message any time and the team will reply. Type STOP to turn this off.`);
   }
   if (!u) {
     if (q("SELECT COUNT(*) c FROM wa_messages WHERE phone=? AND direction='out' AND created_at > datetime('now','-1 day')").get(phone).c >= 3) return;
-    return waSay(null, phone, `This number is not connected to a ${CFG.siteName} account. Sign in at ${CFG.baseUrl}/dashboard?tab=account and choose Connect WhatsApp.`);
+    return waSay(null, phone, `This number is not connected to a ${CFG.siteName} account. Reply JOIN to get new deals here, or connect your account at ${CFG.baseUrl}/alerts`);
   }
   q("UPDATE users SET wa_last_in=datetime('now') WHERE id=?").run(u.id); u = q('SELECT * FROM users WHERE id=?').get(u.id);
   const word = text.toUpperCase().replace(/[^A-Z]/g, '');
   if (['STOP', 'UNSUBSCRIBE', 'CANCEL'].includes(word)) { q('UPDATE users SET wa_optin_at=NULL WHERE id=?').run(u.id); return waSay(u, phone, `Done. ${CFG.siteName} will not send you deals on WhatsApp. Type START to turn them back on.`); }
   if (word === 'START') { q("UPDATE users SET wa_optin_at=datetime('now') WHERE id=?").run(u.id); return waSay(u, phone, 'New deals are back on. Type STOP any time.'); }
   if (['TEAM', 'HUMAN', 'AGENT', 'PERSON'].includes(word)) { waHandoff(u, 'Asked for a person'); return waSay(u, phone, `I've passed this to the ${CFG.siteName} team. Someone will follow up here or by email.`); }
+  // A WhatsApp-only subscriber who replies with an email address adds email alerts.
+  if (u.lite && u.email.endsWith(`@${WA_ONLY}`) && isEmail(text.trim().toLowerCase()) && !/\s/.test(text.trim())) {
+    const em = text.trim().toLowerCase();
+    if (q('SELECT 1 FROM users WHERE email=?').get(em)) return waSay(u, phone, `That email already gets ${CFG.siteName} deals or has an account. You're all set here on WhatsApp.`);
+    q('UPDATE users SET email=?, deal_emails=1, email_verified=? WHERE id=?').run(em, CFG.requireVerified ? 0 : 1, u.id);
+    if (CFG.requireVerified) sendVerification(q('SELECT * FROM users WHERE id=?').get(u.id), `start getting new ${CFG.siteName} deals by email`);
+    return waSay(u, phone, CFG.requireVerified ? `Thanks. We sent a link to ${em}. Open it and deals will reach your inbox too.` : `Thanks. New deals will reach ${em} too.`);
+  }
   if (!text) return waSay(u, phone, 'I can only read text messages. Type your question, or TEAM for a person.');
   if (q("SELECT COUNT(*) c FROM wa_messages WHERE user_id=? AND direction='out' AND created_at > datetime('now','-1 day')").get(u.id).c >= 60) return;
   if (!wa.assistantOn()) { waHandoff(u, text.slice(0, 200)); // With no assistant the team answers by hand: acknowledge once, not after every message in a conversation.
@@ -715,11 +842,7 @@ route('POST', '/api/whatsapp/webhook', async (ctx) => {
 route('POST', '/api/me/whatsapp/code', (ctx) => {
   const u = needVerified(ctx); if (!wa.enabled()) bad('WhatsApp is not set up yet.', 503);
   rateLimit(`wacode:${u.id}`, 10, 3600000);
-  let code; do { code = String(crypto.randomInt(100000, 1000000)); } while (q("SELECT 1 FROM users WHERE wa_code=? AND wa_code_at > datetime('now','-30 minutes')").get(code));
-  q("UPDATE users SET wa_code=?, wa_code_at=datetime('now') WHERE id=?").run(code, u.id);
-  const link = `https://wa.me/${wa.NUMBER}?text=${encodeURIComponent(`JOIN ${code}`)}`;
-  let code2d = null; try { code2d = qr.path(link); } catch { /* the button still works without the picture */ }
-  return { code, link, qr: code2d, minutes: 30 };
+  return waJoin(u);
 });
 route('DELETE', '/api/me/whatsapp', (ctx) => {
   const u = needUser(ctx); q("UPDATE users SET wa_phone='', wa_optin_at=NULL, wa_code='', wa_code_at=NULL WHERE id=?").run(u.id);
@@ -733,7 +856,7 @@ route('GET', '/api/admin/whatsapp', (ctx) => {
     messages: q('SELECT m.direction, m.body, m.created_at, u.name FROM wa_messages m LEFT JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 100').all(),
     // One chat per connected member who has written in the last 30 days, newest first, for the team to read and answer.
     chats: q("SELECT u.id, u.name, u.email, u.company, u.wa_last_in, u.wa_phone FROM users u WHERE u.wa_phone != '' AND u.wa_last_in > datetime('now','-30 days') ORDER BY u.wa_last_in DESC LIMIT 40").all().map((u) => ({
-      user_id: u.id, name: u.name, email: u.email, company: u.company, last_in: u.wa_last_in, window_open: waWindowOpen(u), waiting: (q('SELECT direction FROM wa_messages WHERE user_id=? ORDER BY id DESC LIMIT 1').get(u.id) || {}).direction === 'in',
+      user_id: u.id, name: waName(u), email: String(u.email).endsWith(`@${WA_ONLY}`) ? '' : u.email, company: u.company, last_in: u.wa_last_in, window_open: waWindowOpen(u), waiting: (q('SELECT direction FROM wa_messages WHERE user_id=? ORDER BY id DESC LIMIT 1').get(u.id) || {}).direction === 'in',
       messages: q('SELECT direction, body, created_at FROM wa_messages WHERE user_id=? ORDER BY id DESC LIMIT 30').all(u.id).reverse() })),
   };
 });
@@ -742,7 +865,7 @@ route('POST', '/api/admin/whatsapp/reply', async (ctx) => {
   const admin = needAdmin(ctx), b = await readJson(ctx.req), body = str(b.body, 4000), u = q("SELECT * FROM users WHERE id=? AND wa_phone != '' AND disabled=0").get(Number(b.user_id)) || bad('That member is not connected on WhatsApp.', 404);
   if (!wa.enabled()) bad('WhatsApp is not set up yet.');
   if (!body) bad('Write a reply first.');
-  if (!waWindowOpen(u)) bad(`${u.name} last wrote more than 24 hours ago, and WhatsApp only allows a reply within 24 hours. Email them at ${u.email} instead.`, 409);
+  if (!waWindowOpen(u)) bad(`${waName(u)} last wrote more than 24 hours ago, and WhatsApp only allows a reply within 24 hours.${String(u.email).endsWith(`@${WA_ONLY}`) ? '' : ` Email them at ${u.email} instead.`}`, 409);
   rateLimit(`wareply:${admin.id}`, 120, 3600000);
   const found = waSealed(body, u);
   if (found && !b.confirm) bad(`This reply contains ${found}. Addresses, names and contact details normally stay in the deal room until the confidentiality agreement is signed. Send it anyway?`, 409, { confirm: true });
@@ -795,6 +918,10 @@ route('GET', '/api/listings', (ctx) => {
   const range = (key, col, op) => { const v = Number(p.get(key)); if (p.get(key) && Number.isFinite(v)) { where.push(`${col} ${op} ?`); args.push(v); } };
   range('price_min', 'price', '>='); range('price_max', 'price', '<='); range('units_min', 'units', '>='); range('cap_min', 'cap_rate', '>=');
   if (p.get('portfolio') === '1') where.push('is_portfolio=1');
+  // Area: a borough, all of New York City, or everything outside it.
+  const area = str(p.get('area'), 20), ab = boroBy(area), inCity = (cs) => `(state='NY' AND (${cs.map(() => 'lower(city) LIKE ?').join(' OR ')}))`, pat = (cs) => cs.map((c) => `%${c}%`);
+  if (ab && area === ab.slug) { where.push(inCity(ab.cities)); args.push(...pat(ab.cities)); }
+  else if (area === 'nyc' || area === 'outside') { const all = BOROUGHS.flatMap((x) => x.cities); where.push(`${area === 'outside' ? 'NOT ' : ''}${inCity(all)}`); args.push(...pat(all)); }
   const text = str(p.get('q'), 80);
   if (text) {
     const like = `%${text.replace(/[%_]/g, '')}%`, st = STATE_NAMES[text.toLowerCase()] || (STATES.includes(text.toUpperCase()) ? text.toUpperCase() : '');
@@ -805,7 +932,7 @@ route('GET', '/api/listings', (ctx) => {
   const w = where.join(' AND ');
   const total = q(`SELECT COUNT(*) c FROM listings WHERE ${w}`).get(...args).c;
   const rows = q(`SELECT * FROM listings WHERE ${w} ORDER BY ${sort}, id DESC LIMIT ? OFFSET ?`).all(...args, per, (page - 1) * per);
-  return { total, page, per, listings: rows.map(teaser) };
+  return { total, page, per, listings: rows.map(teaser), new_week: q(`SELECT COUNT(*) c FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND published_at > datetime('now','-7 days')`).get().c };
 });
 route('GET', '/api/markets', () => ({
   markets: q("SELECT state, COUNT(*) deals, MIN(price) min_price, MAX(price) max_price FROM listings WHERE status='live' AND (public_at IS NULL OR public_at <= datetime('now')) GROUP BY state ORDER BY deals DESC, state").all(),
@@ -817,6 +944,30 @@ route('GET', '/api/listings/(\\d+)', (ctx, id) => {
 });
 
 // --- list a deal
+// The short start: a handful of fields, and for a new lister the account is made from the contact details. The rest of the form is filled in on the draft.
+route('POST', '/api/listings/start', async (ctx) => {
+  const b = await readJson(ctx.req); let u = ctx.user;
+  const cap = ['owner', 'agent', 'broker'].includes(b.lister_capacity) ? b.lister_capacity : '', asset = str(b.asset_type, 40), address = str(b.address, 200), city = line(b.city, 80), state = str(b.state || 'NY', 2).toUpperCase();
+  const price = num(b.price, { label: 'Asking price', field: 'price' }), units = num(b.units, { max: 100000, label: 'Units or keys', field: 'units' }), owner = str(b.owner_of_record, 160);
+  if (!cap) bad('Say whether you are the owner, the owner\'s authorized representative, or the listing broker.', 400, { field: 'lister_capacity' });
+  if (!address) bad('Enter the property address. Buyers see it only after they sign the confidentiality agreement.', 400, { field: 'address' });
+  if (!owner) bad('Enter the owner of record. Only our reviewers see it.', 400, { field: 'owner_of_record' });
+  if (!ASSET_TYPES.includes(asset)) bad('Choose a property type.', 400, { field: 'asset_type' });
+  if (!city) bad('Enter the city or borough.', 400, { field: 'city' });
+  if (!STATES.includes(state)) bad('Choose a state.', 400, { field: 'state' });
+  if (!price) bad('Enter the asking price.', 400, { field: 'price' });
+  if (!u) {
+    rateLimit(`signup:${ctx.ip}`, 10, 600000);
+    u = await register(ctx, { email: b.contact_email, name: b.contact_name, phone: b.contact_phone, company: b.company, license_no: b.license_no, accept_terms: b.accept_terms, ref: b.ref }, { role: cap === 'broker' ? 'broker' : 'seller', pw: crypto.randomBytes(18).toString('base64url'), quiet: true, source: 'list' });
+    // One email does both jobs: it proves the address and lets the lister choose a password.
+    sendEmail(u.email, `${CFG.siteName}: your draft is saved`, `Your deal is saved as a draft on ${CFG.siteName}.\n\nChoose a password to confirm your email and get back to it at any time:\n\n${CFG.baseUrl}/reset?token=${makeToken(u.id, 'reset', 72)}\n\nThe link works for three days. Nothing is shown to buyers until you send the deal for review and we approve it.`);
+  } else if (u.role === 'buyer') q("UPDATE users SET role='seller' WHERE id=?").run(u.id);
+  if (q("SELECT COUNT(*) c FROM listings WHERE owner_id=? AND deleted_at IS NULL AND status NOT IN ('sold','withdrawn')").get(u.id).c >= MAX_OPEN_DEALS && !isAdmin(u)) bad(`You can have up to ${MAX_OPEN_DEALS} open deals. Withdraw or delete one first.`);
+  const kind = asset.replace(' / development', '').toLowerCase(), title = line(units ? `${units}-${asset === 'Hospitality' ? 'key' : 'unit'} ${kind} property in ${city}` : `${asset} property in ${city}`, 120).replace(/^./, (c) => c.toUpperCase());
+  const r = q("INSERT INTO listings (owner_id, status, deal_type, asset_type, title, city, state, address, price, units, contact_name, contact_phone, contact_email, lister_capacity, owner_of_record) VALUES (?, 'draft', ?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(u.id, cap === 'broker' ? 'broker' : 'direct', asset, title, city, state, address, price, units, line(b.contact_name, 120) || u.name, line(b.contact_phone, 40) || u.phone || '', line(b.contact_email, 160).toLowerCase() || u.email, cap, owner);
+  return { id: Number(r.lastInsertRowid), user: publicUser(q('SELECT * FROM users WHERE id=?').get(u.id)), set_password: !ctx.user };
+});
 route('POST', '/api/listings', async (ctx) => {
   const u = needVerified(ctx), o = listingInput(await readJson(ctx.req)); listerNotNamed(o, u);
   if (q("SELECT COUNT(*) c FROM listings WHERE owner_id=? AND deleted_at IS NULL AND status NOT IN ('sold','withdrawn')").get(u.id).c >= MAX_OPEN_DEALS && !isAdmin(u)) bad(`You can have up to ${MAX_OPEN_DEALS} open deals. Withdraw or delete one first.`);
@@ -849,7 +1000,10 @@ route('POST', '/api/listings/(\\d+)/status', async (ctx, id) => {
     live: ['under_contract', 'sold', 'withdrawn'], under_contract: ['live', 'sold', 'withdrawn'], withdrawn: ['pending'], sold: [],
   }[l.status] || [];
   if (!allowed.includes(to)) bad('That change is not available for this deal.');
-  if (to === 'pending') rateLimit(`review:${u.id}`, 15, 86400000);
+  if (to === 'pending') {
+    rateLimit(`review:${u.id}`, 15, 86400000); needVerified(ctx);
+    try { listingInput(l); } catch (e) { if (e instanceof HttpError) bad(`Finish the deal form before sending it for review. ${e.message}`, 400, e.extra); throw e; }
+  }
   if (to === 'pending' && l.agreement_version !== LISTING_TERMS_VERSION) {
     if (!b.accept_listing_terms) bad('Accept the listing terms to send this deal for review.');
     q("UPDATE listings SET agreement_at=datetime('now'), agreement_version=? WHERE id=?").run(LISTING_TERMS_VERSION, l.id);
@@ -943,6 +1097,63 @@ route('POST', '/api/listings/(\\d+)/nda', async (ctx, id) => {
   if (r.changes) notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
   return { listing: fullView(l, u) };
 });
+// A visitor signs and creates the account in one form. The room opens once the email is confirmed.
+route('POST', '/api/listings/(\\d+)/join', async (ctx, id) => {
+  if (ctx.user) bad('You are already signed in. Sign the agreement on the deal page.');
+  rateLimit(`signup:${ctx.ip}`, 10, 600000);
+  const l = getListing(id), b = await readJson(ctx.req); visibleOrThrow(l, null);
+  if (!b.agree) bad('Tick the box to agree to the confidentiality agreement.');
+  const u = await register(ctx, { ...b, role: 'buyer' }, { why: `open the deal room for "${l.title}"`, source: 'sign' });
+  if (CFG.requireVerified && !u.email_verified) { q('INSERT OR REPLACE INTO pending_ndas (listing_id, user_id, signed_name, ip) VALUES (?,?,?,?)').run(l.id, u.id, u.name, ctx.ip); return { user: publicUser(u), signed: false }; }
+  q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, u.name, ctx.ip, NDA_VERSION);
+  notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
+  return { user: publicUser(u), signed: true };
+});
+// One question to the desk before signing. It goes to the team only, never to the lister, and the team answers by email without giving away what the agreement protects.
+route('POST', '/api/listings/(\\d+)/ask', async (ctx, id) => {
+  const l = getListing(id), b = await readJson(ctx.req), u = ctx.user; visibleOrThrow(l, u);
+  const email = u ? u.email : line(b.email, 160).toLowerCase(), body = str(b.question, 800);
+  if (!isEmail(email)) bad('Enter your email so we can answer.', 400, { field: 'email' });
+  if (body.length < 10) bad('Write your question first.', 400, { field: 'question' });
+  rateLimit(`ask:${ctx.ip}`, 5, 86400000); rateLimit(`ask-e:${email}`, 3, 86400000);
+  let sub = null; if (!u && b.alerts) sub = subscribe(ctx, email, 'question');
+  q('INSERT INTO desk_questions (listing_id, user_id, email, body) VALUES (?,?,?,?)').run(l.id, u ? u.id : (sub && sub.u ? sub.u.id : null), email, body);
+  for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, l.id, 'question', `Question for the desk on "${l.title}" from ${email}: ${body.slice(0, 200)}`, true, '/admin', 'Answer by email. Do not share the address, the owner or the documents: those open only after the confidentiality agreement is signed.');
+  return { ok: true, subscribed: !!(sub && sub.u), confirm: !!(sub && sub.confirm) };
+});
+route('GET', '/api/admin/questions', (ctx) => { needAdmin(ctx); return { questions: q("SELECT d.*, l.title FROM desk_questions d JOIN listings l ON l.id=d.listing_id ORDER BY (d.status='open') DESC, d.id DESC LIMIT 100").all() }; });
+route('POST', '/api/admin/questions/(\\d+)', (ctx, id) => { needAdmin(ctx); q("UPDATE desk_questions SET status='done' WHERE id=?").run(Number(id)); return { ok: true }; });
+// What surrounds a deal, for the public page: the borough's sales figures and a few other deals. Borough level only, so nothing narrows down where the building is.
+route('GET', '/api/listings/(\\d+)/context', async (ctx, id) => {
+  const l = getListing(id); visibleOrThrow(l, ctx.user);
+  const b = boroOf(l); let market = null;
+  if (b && CFG.nycData) { try { const s = await day1(`borosales:${b.code}`, () => nyc.boroughSales(b.code)), r = s && s.report; if (r) market = { name: b.name, slug: b.slug, month: r.month, sales: r.sales, volume: r.volume, median_price: r.median_price, median_ppsf: r.median_ppsf }; } catch { /* the page works without it */ } }
+  const others = q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND id != ? ORDER BY (asset_type=?) DESC, (state=?) DESC, published_at DESC LIMIT 3`).all(l.id, l.asset_type, l.state).map(teaser);
+  return { market, others };
+});
+// Real figures for the home and data pages. Counted, never rounded up.
+let statsAt = 0, statsVal = null;
+route('GET', '/api/stats', () => {
+  if (Date.now() - statsAt < 600000) return statsVal;
+  const c = (sql) => q(sql).get();
+  const d = c(`SELECT COUNT(*) n, COALESCE(SUM(price),0) v FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL`);
+  let lenders = 0, owners = 0; try { const rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); lenders = (rk.lenders || []).length; owners = (rk.buyers || []).length; } catch { /* not built yet */ }
+  statsAt = Date.now();
+  return (statsVal = { deals: d.n, asking: d.v, new_week: c(`SELECT COUNT(*) n FROM listings WHERE ${PUBLIC_LIVE} AND deleted_at IS NULL AND published_at > datetime('now','-7 days')`).n,
+    sales: c(`SELECT COUNT(*) n FROM news WHERE kind='sale' AND ${NEWS_LIVE}`).n, filings: c(`SELECT COUNT(*) n FROM news WHERE kind='filing' AND ${NEWS_LIVE}`).n,
+    sales_30d: c(`SELECT COUNT(*) n FROM news WHERE kind='sale' AND ${NEWS_LIVE} AND created_at > datetime('now','-30 days')`).n, lenders, owners, nyc: CFG.nycData });
+});
+// A public page for a building that has already been written about. It holds only what those articles say, taken from public records, and never points to a deal.
+const BORO_WORDS = '(the Bronx|Manhattan|Brooklyn|Queens|Staten Island)';
+function building(bbl) {
+  const rows = q(`SELECT id, title, body, kind, created_at FROM news WHERE bbl=? AND kind IN ('sale','filing') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 20`).all(String(bbl));
+  if (!rows.length) return null;
+  let address = '', borough = '';
+  for (const r of rows) { const m = String(r.body).match(new RegExp(`(?:bought|building at|to alter) (.{3,80}?) in ${BORO_WORDS}\\b`)); if (m) { address = m[1]; borough = m[2]; break; } }
+  if (!address) return null;
+  return { bbl: String(bbl), address, borough, articles: rows.map((r) => ({ id: r.id, title: r.title, kind: r.kind, created_at: r.created_at, lead: String(r.body).split(/\n+/)[0] })) };
+}
+route('GET', '/api/buildings/(\\d{10})', (ctx, bbl) => ({ building: building(bbl) || bad('That building page was not found.', 404) }));
 route('GET', '/api/listings/(\\d+)/ndas', (ctx, id) => {
   const u = needUser(ctx), l = getListing(id);
   if (!access(l, u).owner) bad('Only the seller can see who signed.', 403);
@@ -1122,7 +1333,8 @@ route('GET', '/api/admin/overview', (ctx) => {
       week_deals: c("SELECT COUNT(*) c FROM listings WHERE published_at > datetime('now','-7 days')"),
       week_ndas: c("SELECT COUNT(*) c FROM ndas WHERE created_at > datetime('now','-7 days')"),
       week_offers: c("SELECT COUNT(*) c FROM offers WHERE created_at > datetime('now','-7 days')"),
-      boxes: c('SELECT COUNT(*) c FROM criteria'),
+      boxes: c('SELECT COUNT(*) c FROM criteria'), subscribers: c('SELECT COUNT(*) c FROM users WHERE lite=1'), whatsapp: c("SELECT COUNT(*) c FROM users WHERE wa_phone != '' AND wa_optin_at IS NOT NULL"), week_subs: c("SELECT COUNT(*) c FROM users WHERE lite=1 AND created_at > datetime('now','-7 days')"),
+      questions: c("SELECT COUNT(*) c FROM desk_questions WHERE status='open'"),
       signed_14d: c("SELECT COUNT(*) c FROM listings l WHERE status='live' AND EXISTS (SELECT 1 FROM ndas n WHERE n.listing_id=l.id AND n.created_at < datetime(l.published_at,'+14 days'))"),
     },
     listings: q('SELECT l.*, u.name owner_name, u.email owner_email, u.license_no owner_license, u.company owner_company FROM listings l JOIN users u ON u.id=l.owner_id WHERE l.deleted_at IS NULL AND (?=\'\' OR l.status=\'pending\' OR l.title LIKE ? OR l.city LIKE ? OR l.address LIKE ? OR u.email LIKE ? OR u.name LIKE ?) ORDER BY (l.status=\'pending\') DESC, l.id DESC LIMIT 200').all(find, like, like, like, like, like)
@@ -1130,7 +1342,7 @@ route('GET', '/api/admin/overview', (ctx) => {
         owner_license: l.owner_license || '', owner_company: l.owner_company || '', lister_capacity: l.lister_capacity, owner_of_record: l.owner_of_record, seller_verified: !!l.seller_verified,
         photo_count: q("SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind='photo'").get(l.id).c, doc_count: q("SELECT COUNT(*) c FROM files WHERE listing_id=? AND kind='doc'").get(l.id).c, match_count: l.status === 'pending' ? matchedUsers(l).size : null })),
     lenders: q("SELECT l.*, u.email owner_email FROM lenders l JOIN users u ON u.id=l.user_id ORDER BY (l.status='pending') DESC, l.id DESC").all().map(lenderOut),
-    users: q('SELECT id, email, name, company, role, plan, disabled, license_no, created_at, pof_verified, email_verified, totp_enabled, (SELECT COUNT(*) FROM users r WHERE r.referred_by=users.id) referrals FROM users WHERE (?=\'\' OR email LIKE ? OR name LIKE ? OR company LIKE ?) ORDER BY id DESC LIMIT 200').all(find, like, like, like),
+    users: q('SELECT id, email, name, company, role, plan, disabled, license_no, created_at, pof_verified, email_verified, totp_enabled, lite, source, (wa_phone != \'\' AND wa_optin_at IS NOT NULL) whatsapp, (SELECT COUNT(*) FROM users r WHERE r.referred_by=users.id) referrals FROM users WHERE (?=\'\' OR email LIKE ? OR name LIKE ? OR company LIKE ?) ORDER BY id DESC LIMIT 200').all(find, like, like, like),
     find, total_listings: q('SELECT COUNT(*) c FROM listings WHERE deleted_at IS NULL').get().c, total_users: q('SELECT COUNT(*) c FROM users').get().c,
   };
 });
@@ -1688,7 +1900,7 @@ const h = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<'
 const PUBLIC_LIVE = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
 const usd = (n) => (n == null ? '' : `$${Number(n).toLocaleString('en-US')}`);
 function dealList(rows) {
-  return rows.length ? `<ul>${rows.map((l) => `<li><a href="/deals/${l.id}">${h(l.title)}</a>, ${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}.</li>`).join('')}</ul>` : '<p>No deals are listed here yet.</p>';
+  return rows.length ? `<ul>${rows.map((l) => `<li><a href="${dealPath(l)}">${h(l.title)}</a>, ${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}.</li>`).join('')}</ul>` : '<p>No deals are listed here yet.</p>';
 }
 function prerender(pathname) {
   let m;
@@ -1707,9 +1919,15 @@ function prerender(pathname) {
       html: `<h1>${h(b.name)}</h1><h2>Off-market deals</h2>${dealList(boroDeals(b))}<h2>Recorded sales</h2><ul>${rows.map((r) => `<li><a href="/news/${r.id}">${h(r.title)}</a></li>`).join('')}</ul>` };
   }
   if (pathname === '/data') return { title: `New York City property data | ${CFG.siteName}`, desc: 'Property records, owner and lender rankings and unused development rights for every lot in New York City.', html: '<h1>Data</h1><p>Property records, the most active lenders, buyers and sellers, and unused development rights for every lot in New York City, read from city records.</p>' };
+  if ((m = pathname.match(/^\/building\/(\d{10})$/))) {
+    const b = building(m[1]); if (!b) return null;
+    return { title: `${b.address}, ${b.borough}: recorded sales and filed plans | ${CFG.siteName}`, desc: `Recorded sales and building plans filed for ${b.address} in ${b.borough}, from New York City records.`,
+      html: `<h1>${h(b.address)}</h1><p>${h(b.borough)}, New York City</p>${b.articles.map((a) => `<h2><a href="/news/${a.id}">${h(a.title)}</a></h2><p>${h(a.lead)}</p>`).join('')}` };
+  }
+  if (pathname === '/alerts') return { title: `Off-market deal alerts by email and WhatsApp | ${CFG.siteName}`, desc: 'New off-market New York buildings sent to your email and WhatsApp the day they are listed. Free.', html: '<h1>New off-market deals, sent to you</h1><p>Enter your email to get each new deal the day it is listed. Add WhatsApp in one tap.</p>' };
   if (pathname === '/' || pathname === '/deals') {
-    return { title: `${CFG.siteName}: off-market real estate deals`, desc: CFG.tagline,
-      html: `<h1>${pathname === '/' ? 'Deals that never reach the open market.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
+    return { title: pathname === '/' ? `${CFG.siteName}: off-market New York buildings for sale` : `Off-market buildings for sale | ${CFG.siteName}`, desc: 'Off-market New York buildings offered by owners and their brokers. Free to browse. The address opens when you sign a confidentiality agreement.',
+      html: `<h1>${pathname === '/' ? 'Off-market New York buildings, on one desk.' : 'Deals'}</h1><p>${h(CFG.tagline)}</p>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} ORDER BY featured DESC, published_at DESC LIMIT 25`).all())}<p><a href="/markets">Browse by state</a></p>` };
   }
   if (pathname === '/markets') {
     const rows = q(`SELECT state, COUNT(*) c FROM listings WHERE ${PUBLIC_LIVE} GROUP BY state ORDER BY state`).all();
@@ -1721,41 +1939,58 @@ function prerender(pathname) {
     return { title: `Off-market real estate deals in ${st} | ${CFG.siteName}`, desc: `Off-market commercial and multifamily deals in ${st}.`,
       html: `<h1>Off-market deals in ${st}</h1>${dealList(q(`SELECT * FROM listings WHERE ${PUBLIC_LIVE} AND state=? ORDER BY published_at DESC LIMIT 50`).all(st))}` };
   }
-  if ((m = pathname.match(/^\/deals\/(\d+)$/))) {
-    const l = q(`SELECT * FROM listings WHERE id=? AND ${PUBLIC_LIVE}`).get(Number(m[1]));
+  if ((m = pathname.match(DEAL_RE))) {
+    const l = q(`SELECT * FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(m[1]));
     if (!l) return null;
-    return { title: `${l.title}, ${l.city}, ${l.state} | ${CFG.siteName}`, desc: String(l.summary).slice(0, 155),
-      html: `<h1>${h(l.title)}</h1><p>${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. Asking ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}${l.units ? `, ${l.units} units` : ''}${l.sqft ? `, ${Number(l.sqft).toLocaleString('en-US')} square feet` : ''}.</p><p>${h(l.summary)}</p><p>The address, documents and seller are available after signing a confidentiality agreement.</p>` };
+    const facts = `${h(l.city)}, ${h(l.state)}. ${h(l.asset_type)}. Asking ${usd(l.price)}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}${l.units ? `, ${l.units} units` : ''}${l.sqft ? `, ${Number(l.sqft).toLocaleString('en-US')} square feet` : ''}.`;
+    // Search engines get the public facts only: market, type, price and size. No street address, no owner, no broker.
+    const ld = { '@context': 'https://schema.org', '@type': 'RealEstateListing', name: l.title, description: String(l.summary).slice(0, 300), url: `${CFG.baseUrl}${dealPath(l)}`, datePosted: (l.published_at || l.created_at).slice(0, 10),
+      offers: { '@type': 'Offer', price: l.price, priceCurrency: 'USD', availability: 'https://schema.org/InStock' }, contentLocation: { '@type': 'Place', address: { '@type': 'PostalAddress', addressLocality: l.city, addressRegion: l.state, addressCountry: 'US' } }, provider: { '@type': 'Organization', name: CFG.siteName, url: CFG.baseUrl } };
+    return { title: `${l.title}, ${l.city}, ${l.state} | ${CFG.siteName}`, desc: `${l.asset_type} in ${l.city}, ${l.state}. Asking ${usd(l.price)}. ${String(l.summary)}`.slice(0, 155), canonical: dealPath(l), ld,
+      html: `<h1>${h(l.title)}</h1><p>${facts}</p><p>${h(l.summary)}</p><p>The address, documents and seller are available after signing a confidentiality agreement.</p>` };
   }
   return null;
 }
-const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|alerts|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
-function serveStatic(req, res, pathname) {
+const APP_ROUTES = /^\/(|rankings|deals|deals\/\d+|deals\/\d+\/book|list|list\/\d+|dashboard|admin|login|signup|forgot|reset|verify|pricing|terms|privacy|nda|listing-terms|markets|markets\/[A-Za-z]{2}|property|property\/\d{10}|air-rights|lenders|forum|forum\/\d+|news|news\/\d+|data|unsubscribe|two-step-reset|contact|alerts|about|building\/\d{10}|deals\/\d+-[a-z0-9-]*|distressed|lender-match|map|nyc\/(brooklyn|queens|manhattan|bronx|staten-island))$/;
+// The app's files carry a version in their address, so browsers can keep them for a year and still pick up every deploy.
+const VERSION = sha(['app.js', 'styles.css', 'features.css'].map((f) => { try { return fs.readFileSync(path.join(STATIC, f)); } catch { return ''; } }).join('|')).slice(0, 10);
+const ZIPPED = /^(text\/|application\/(json|xml|manifest\+json|rss\+xml)|image\/svg)/;
+const gzCache = new Map();
+function send(req, res, status, headers, body, cacheKey) {
+  let out = body;
+  if (body && body.length > 900 && ZIPPED.test(headers['Content-Type'] || '') && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    out = cacheKey ? gzCache.get(cacheKey) : null;
+    if (!out) { out = zlib.gzipSync(body, { level: cacheKey ? 9 : 5 }); if (cacheKey) gzCache.set(cacheKey, out); }
+    headers = { ...headers, 'Content-Encoding': 'gzip' };
+  }
+  res.writeHead(status, { ...headers, Vary: 'Accept-Encoding', 'Content-Length': out ? out.length : 0 });
+  res.end(req.method === 'HEAD' ? undefined : out);
+}
+function serveStatic(req, res, pathname, versioned) {
   let file = path.normalize(path.join(STATIC, pathname)), status = 200;
   if (pathname === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(`User-agent: *\nDisallow: /api/\nDisallow: /files/\nDisallow: /dashboard\nDisallow: /admin\nSitemap: ${CFG.baseUrl}/sitemap.xml\n`); }
   if (!file.startsWith(STATIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     if (path.extname(pathname)) { res.writeHead(404, { ...SECURITY, 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not found'); }
     file = path.join(STATIC, 'index.html');
-    const deal = pathname.match(/^\/deals\/(\d+)$/);
+    const deal = pathname.match(DEAL_RE);
     // Unknown pages, and deals that are not public, answer 404 so search engines drop them; the app still loads for signed-in members.
-    const article = pathname.match(/^\/news\/(\d+)$/);
-    if (!APP_ROUTES.test(pathname) || (article && !q(`SELECT 1 FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(article[1]))) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
+    const article = pathname.match(/^\/news\/(\d+)$/), bld = pathname.match(/^\/building\/(\d{10})$/);
+    if (!APP_ROUTES.test(pathname) || (bld && !building(bld[1])) || (article && !q(`SELECT 1 FROM news WHERE id=? AND ${NEWS_LIVE}`).get(Number(article[1]))) || (deal && !q(`SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL AND ${PUBLIC_LIVE}`).get(Number(deal[1])))) status = 404;
   }
   const ext = path.extname(file);
   let body = fs.readFileSync(file);
   if (ext === '.html') {
     const site = CFG.siteName.replace(/[<>&"]/g, ''), tag = CFG.tagline.replace(/[<>&"]/g, '');
-    let page = body.toString('utf8').replaceAll('<span>{{SITE_NAME}}</span>', () => `<span>${site}</span>`).replaceAll('{{SITE_NAME}} home', () => `${site} home`), pre = null;
+    let page = body.toString('utf8').replaceAll('<span>{{SITE_NAME}}</span>', () => `<span>${site}</span>`).replaceAll('{{SITE_NAME}} home', () => `${site} home`).replaceAll('{{V}}', VERSION), pre = null;
     try { pre = prerender(pathname); } catch (e) { console.error(e); }
-    if (pre) {
-      // Function replacers insert the text literally; a string replacement would treat "$" patterns in listing text as instructions.
-      page = page.replace('<title>{{SITE_NAME}}</title>', () => `<title>${h(pre.title)}</title>`).replace('content="{{TAGLINE}}"', () => `content="${h(pre.desc)}"`)
-        .replace('<main id="main" class="wrap" tabindex="-1"></main>', () => `<main id="main" class="wrap" tabindex="-1">${pre.html}</main>`);
-    }
-    body = Buffer.from(page.replace('<title>{{SITE_NAME}}</title>', () => `<title>${site}</title>`).replace('content="{{TAGLINE}}"', () => `content="${tag}"`));
+    const title = pre ? pre.title : site, desc = pre ? pre.desc : tag, url = `${CFG.baseUrl}${(pre && pre.canonical) || (pathname === '/' ? '' : pathname)}`;
+    // Function replacers insert the text literally; a string replacement would treat "$" patterns in listing text as instructions.
+    const head = `${status === 200 ? `<link rel="canonical" href="${h(url)}">` : '<meta name="robots" content="noindex">'}<meta property="og:site_name" content="${h(site)}"><meta property="og:type" content="website"><meta property="og:title" content="${h(title)}"><meta property="og:description" content="${h(desc)}"><meta property="og:url" content="${h(url)}"><meta property="og:image" content="${CFG.baseUrl}/icon-512.png"><meta name="twitter:card" content="summary">${pre && pre.ld ? `<script type="application/ld+json">${JSON.stringify(pre.ld).replace(/</g, '\\u003c')}</script>` : ''}`;
+    page = page.replace('<title>{{SITE_NAME}}</title>', () => `<title>${h(title)}</title>`).replace('content="{{TAGLINE}}"', () => `content="${h(desc)}"`).replace('</head>', () => `${head}\n</head>`);
+    if (pre) page = page.replace('<main id="main" class="wrap" tabindex="-1"></main>', () => `<main id="main" class="wrap" tabindex="-1">${pre.html}</main>`);
+    return send(req, res, status, { ...SECURITY, 'Content-Type': TYPES[ext], 'Cache-Control': 'no-cache' }, Buffer.from(page));
   }
-  res.writeHead(status, { ...SECURITY, 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300' });
-  res.end(req.method === 'HEAD' ? undefined : body);
+  send(req, res, status, { ...SECURITY, 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=300' }, body, `${file}:${fs.statSync(file).mtimeMs}`);
 }
 const server = http.createServer(async (req, res) => {
   let url;
@@ -1767,7 +2002,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') bad('Not found.', 404);
       if (url.pathname === '/feed.xml') {
         const rows = q("SELECT * FROM listings WHERE status='live' AND deleted_at IS NULL AND (public_at IS NULL OR public_at <= datetime('now')) ORDER BY COALESCE(public_at, published_at) DESC LIMIT 40").all();
-        const item = (l) => `<item><title>${h(`${l.title}, ${l.city}, ${l.state}`)}</title><link>${CFG.baseUrl}/deals/${l.id}</link><guid isPermaLink="true">${CFG.baseUrl}/deals/${l.id}</guid><pubDate>${new Date(`${(l.public_at || l.published_at || l.created_at).replace(' ', 'T')}Z`).toUTCString()}</pubDate><description>${h(`${l.asset_type}. Asking $${Number(l.price || 0).toLocaleString('en-US')}${l.units ? `, ${l.units} units` : ''}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}. ${l.summary}`)}</description></item>`;
+        const item = (l) => `<item><title>${h(`${l.title}, ${l.city}, ${l.state}`)}</title><link>${CFG.baseUrl}${dealPath(l)}</link><guid isPermaLink="true">${CFG.baseUrl}/deals/${l.id}</guid><pubDate>${new Date(`${(l.public_at || l.published_at || l.created_at).replace(' ', 'T')}Z`).toUTCString()}</pubDate><description>${h(`${l.asset_type}. Asking $${Number(l.price || 0).toLocaleString('en-US')}${l.units ? `, ${l.units} units` : ''}${l.cap_rate ? `, ${l.cap_rate}% cap rate` : ''}. ${l.summary}`)}</description></item>`;
         res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/rss+xml; charset=utf-8', 'Cache-Control': 'public, max-age=600' });
         return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${h(CFG.siteName)}: new off-market deals</title><link>${CFG.baseUrl}/deals</link><description>${h(CFG.tagline)}</description>\n${rows.map(item).join('\n')}\n</channel></rss>\n`);
       }
@@ -1778,12 +2013,16 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.pathname === '/sitemap.xml') {
         const live = "status='live' AND (public_at IS NULL OR public_at <= datetime('now'))";
-        const paths = ['/', '/deals', '/markets', '/lenders', '/forum', '/news', '/data', '/pricing', ...BOROUGHS.map((b) => `/nyc/${b.slug}`), ...q(`SELECT id FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 500`).all().map((r) => `/news/${r.id}`), ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT id FROM listings WHERE ${live}`).all().map((r) => `/deals/${r.id}`)];
+        const paths = ['/', '/deals', '/alerts', '/about', '/list', '/markets', '/lenders', '/forum', '/news', '/data', '/pricing', ...q(`SELECT bbl FROM news WHERE kind IN ('sale','filing') AND bbl != '' AND ${NEWS_LIVE} GROUP BY bbl ORDER BY MAX(id) DESC LIMIT 400`).all().filter((r) => building(r.bbl)).map((r) => `/building/${r.bbl}`), ...BOROUGHS.map((b) => `/nyc/${b.slug}`), ...q(`SELECT id FROM news WHERE ${NEWS_LIVE} ORDER BY id DESC LIMIT 500`).all().map((r) => `/news/${r.id}`), ...q(`SELECT DISTINCT state FROM listings WHERE ${live}`).all().map((r) => `/markets/${r.state}`), ...q(`SELECT * FROM listings WHERE ${live} AND deleted_at IS NULL`).all().map((r) => dealPath(r))];
         res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/xml; charset=utf-8' });
         return res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${paths.map((p) => `<url><loc>${CFG.baseUrl}${p}</loc></url>`).join('\n')}\n</urlset>\n`);
       }
       let pathname; try { pathname = decodeURIComponent(url.pathname); } catch { bad('Not found.', 404); }
-      return serveStatic(req, res, pathname);
+      if (pathname === '/contact.vcf' && wa.enabled()) { // one tap saves the WhatsApp number under the site's name
+        res.writeHead(200, { ...SECURITY, 'Content-Type': 'text/vcard; charset=utf-8', 'Content-Disposition': `attachment; filename="${CFG.siteName.replace(/[^\w]/g, '')}.vcf"`, 'Cache-Control': 'public, max-age=3600' });
+        return res.end(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${CFG.siteName}\r\nORG:${CFG.siteName}\r\nTEL;TYPE=CELL:+${wa.NUMBER}\r\n${CFG.contactEmail ? `EMAIL:${CFG.contactEmail}\r\n` : ''}URL:${CFG.baseUrl}\r\nEND:VCARD\r\n`);
+      }
+      return serveStatic(req, res, pathname, url.searchParams.has('v'));
     }
     if (!['GET', 'HEAD'].includes(req.method) && url.pathname !== '/api/billing/webhook' && url.pathname !== '/api/whatsapp/webhook' && req.headers.origin) {
       let host = ''; try { host = new URL(req.headers.origin).host; } catch { /* ignore */ }
@@ -1796,8 +2035,7 @@ const server = http.createServer(async (req, res) => {
       const m = url.pathname.match(r.re); if (!m) continue;
       const out = await r.handler(ctx, ...m.slice(1));
       if (out !== undefined && !res.writableEnded) {
-        res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify(out));
+        send(req, res, 200, { ...SECURITY, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, Buffer.from(JSON.stringify(out)));
       }
       return;
     }
@@ -1845,4 +2083,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
