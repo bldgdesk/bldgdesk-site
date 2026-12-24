@@ -2079,6 +2079,8 @@ function storeNews(rows) {
 }
 // Loans paid off, loans that changed hands and new condominium declarations. Read two weeks behind for loans, so that a payoff or
 // transfer that is only one leg of a refinancing or a sale is left to the story about that refinancing or sale.
+// One loan is one story, however many lots or documents its release or transfer is recorded on.
+const evKey = (kind, title) => { const m = kind === 'payoff' ? String(title).match(/pays off (\$\S+ .+?) loan on /) : String(title).match(/takes over (\$\S+) mortgage on .+ from (.+)$/); return m ? `${kind}:${m.slice(1).join('|')}` : ''; };
 let eventBusy = false;
 async function eventNews() {
   if (eventBusy || !CFG.nycData || !CFG.autoNews) return 0; const st = cacheGet('events') || {}, today = new Date().toISOString().slice(0, 10);
@@ -2086,6 +2088,7 @@ async function eventNews() {
   try {
     const d = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10), rows = await nyc.eventDocs({ since: d(45), until: d(-1) }), seen = new Set();
     const who = (r, side) => { const list = r.parties.filter((p) => p.side === side).map((p) => p.name), cos = list.filter(nyc.isEntity).filter((v) => !nyc.isAdviser(v)), first = cos[0] || ''; if (!first) return ''; const known = knownEntity(first); return known && known.firm ? known.firm : titleCase(first); };
+    const told = new Set(q("SELECT kind, title FROM news WHERE kind IN ('payoff','assignment') AND created_at > datetime('now','-90 days')").all().map((n) => evKey(n.kind, n.title)).filter(Boolean));
     for (const r of rows.sort((a, b) => ((b.loan || {}).amount || 0) - ((a.loan || {}).amount || 0))) {
       if (r.unit || !r.address || !nyc.validBbl(r.bbl) || q('SELECT 1 FROM news WHERE ref=?').get(`doc:${r.id}`)) continue;
       const addr = titleCase(r.address), boro = r.borough === 'Bronx' ? 'the Bronx' : r.borough, when = new Date(`${r.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
@@ -2096,17 +2099,19 @@ async function eventNews() {
         kind = 'condo'; title = `${a} files condominium declaration for ${addr} in ${boro}`;
         body = `${a} recorded a condominium declaration for ${addr}${more} in ${boro} on ${when}. A declaration divides a building into units that can be sold one at a time.`;
       } else {
-        if (!r.loan || r.recorded > d(14) || seen.has(`${r.type}:${r.bbl}`)) continue; // too recent to know what else was recorded with it
+        if (!r.loan || r.recorded > d(14) || seen.has(`${r.type}:${r.loan.id}`) || q('SELECT 1 FROM news WHERE ref=?').get(`loan:${r.type}:${r.loan.id}`)) continue; // too recent to know what else was recorded with it
         const near = q("SELECT d.type FROM acris_lot l JOIN acris_doc d ON d.id=l.doc_id WHERE l.bbl=? AND d.id != ? AND d.type IN ('MTGE','AGMT','M&CON','CMTG','DEED') AND d.recorded BETWEEN date(?, '-60 days') AND date(?, '+30 days')").all(r.bbl, r.loan.id, r.recorded, r.recorded);
         if (near.length) continue; // part of a refinancing or a sale
-        const a = who(r, 1), b = who(r, 2); if (!a || !b || entKey(a) === entKey(b)) continue; seen.add(`${r.type}:${r.bbl}`);
+        const a = who(r, 1), b = who(r, 2); const w1 = (v) => (String(v).toLowerCase().match(/[a-z0-9]{3,}/) || [''])[0];
+        if (!a || !b || entKey(a) === entKey(b) || (r.type === 'ASST' && w1(a) && w1(a) === w1(b))) continue; seen.add(`${r.type}:${r.loan.id}`); // a lender moving a loan between its own companies is not news
         const amt = millions(r.loan.amount), made = new Date(`${r.loan.recorded}T12:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
         if (r.type === 'SAT') { kind = 'payoff'; title = `${a} pays off ${amt} ${b} loan on ${addr} in ${boro}`;
           body = `${b} recorded a satisfaction of its ${amt} mortgage on ${addr}${more} in ${boro} on ${when}, which means ${a} has paid the loan off. The mortgage was recorded in ${made}. No new mortgage or deed of $2 million or more was recorded against the property in the weeks around it.`; }
         else { kind = 'assignment'; title = `${b} takes over ${amt} mortgage on ${addr} in ${boro} from ${a}`;
           body = `${a} assigned its ${amt} mortgage on ${addr}${more} in ${boro} to ${b}, an assignment recorded ${when} shows. The mortgage was recorded in ${made}. No new loan was recorded with it, which points to the loan itself changing hands and not a refinancing.`; }
       }
-      q('INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?,?,?,?)').run(line(title, 190), body, url, kind, `doc:${r.id}`, r.bbl); added += 1;
+      if (kind !== 'condo') { const k = evKey(kind, title); if (told.has(k)) continue; told.add(k); }
+      q('INSERT INTO news (title, body, url, kind, ref, bbl) VALUES (?,?,?,?,?,?)').run(line(title, 190), body, url, kind, r.type === 'CDEC' ? `doc:${r.id}` : `loan:${r.type}:${r.loan.id}`, r.bbl); added += 1;
     }
     cacheSet('events', { day: today, at: new Date().toISOString(), read: rows.length, added });
   } catch (e) { console.error('[event news]', e.message); } finally { eventBusy = false; }
@@ -2728,6 +2733,7 @@ if (require.main === module) {
       } catch (e) { console.error('[feeds]', e.message); } finally { feedBusy = false; }
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
+    try { const keep = new Set(); for (const n of q("SELECT id, title, kind FROM news WHERE kind IN ('payoff','assignment') ORDER BY id").all()) { const k = evKey(n.kind, n.title) || `id:${n.id}`, own = n.kind === 'assignment' && (() => { const m = n.title.match(/^(\S+) .* from (\S+)/); return m && m[1].length >= 3 && m[1].toLowerCase() === m[2].toLowerCase(); })(); if (keep.has(k) || own) q('DELETE FROM news WHERE id=?').run(n.id); else keep.add(k); } } catch (e) { console.error('[event tidy]', e.message); }
     setTimeout(storeStep, 90000).unref(); setInterval(storeStep, 40000).unref(); setTimeout(() => eventNews().catch(() => {}), 240000).unref(); setInterval(() => eventNews().catch(() => {}), 3 * 3600000).unref(); // the register store fills in the background
     setTimeout(() => refreshDue().catch(() => {}), 240000).unref();
     setTimeout(() => refreshRents().catch(() => {}), 60000).unref(); setInterval(() => refreshRents().catch(() => {}), 6 * 3600000).unref(); // looks weekly; the timer only checks whether a week has passed
