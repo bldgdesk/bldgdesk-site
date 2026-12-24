@@ -402,7 +402,7 @@ test('WhatsApp: connect by code, new deals, assistant with tools, stop and hand-
   q("UPDATE listings SET public_at=datetime('now','-1 minute') WHERE id=?").run(id);
   let mark = WA.length; assert.ok(app.broadcastDeals().whatsapp >= 1);
   for (let i = 0; i < 80 && WA.length === mark; i++) await new Promise((res) => setTimeout(res, 25));
-  let m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'text', 'inside the 24-hour window a plain message is sent'); assert.match(m.text.body, /Warehouse by the port/); assert.ok(!/1 Test Place/.test(m.text.body), 'no address');
+  let m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'text', 'inside the 24-hour window a plain message is sent'); assert.match(m.text.body, /Warehouse by the port. Newark, NJ.*Asking \$.*\/d\/\d+/); assert.ok(!/1 Test Place/.test(m.text.body), 'no address');
   q("UPDATE users SET wa_last_in=datetime('now','-2 days') WHERE id=?").run(w.id); q('UPDATE listings SET broadcast_at=NULL WHERE id=?').run(id);
   mark = WA.length; app.broadcastDeals(); for (let i = 0; i < 80 && WA.length === mark; i++) await new Promise((res) => setTimeout(res, 25));
   m = WA.slice(mark).find((x) => x.to === '15550001111'); assert.equal(m.type, 'template'); assert.equal(m.template.name, 'new_deal'); assert.equal(m.template.components[0].parameters.length, 3);
