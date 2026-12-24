@@ -2067,6 +2067,16 @@ async function refreshSalesNews() {
 }
 function salesNewsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='salesnews'").get(); return !row || Date.now() - Date.parse(JSON.parse(row.json).ran_at) > 20 * 3600000; }
 route('GET', '/api/admin/news/weekly', (ctx) => { needAdmin(ctx); const w = weeklyNews(), last = q("SELECT json FROM nyc_cache WHERE key='newsweekly'").get(); return { readers: weeklyReaders().length, asked: q('SELECT COUNT(*) c FROM users WHERE news_emails=1 AND disabled=0').get().c, preview: w, last: last ? JSON.parse(last.json) : null }; });
+// One copy of this week's email to one address, to see it in a real inbox. Nothing is recorded, so the Tuesday send is unaffected.
+route('POST', '/api/admin/news/weekly/test', async (ctx) => {
+  const u = needAdmin(ctx), b = await readJson(ctx.req), email = line(b.email, 160).toLowerCase();
+  if (!isEmail(email)) bad('Enter the address to send the test to.');
+  rateLimit(`weeklytest:${u.id}`, 6, 86400000);
+  const w = weeklyNews(); if (!w) bad('There is no news from the last seven days to send.');
+  const stop = `${CFG.baseUrl}/alerts`;
+  sendEmail(email, `[Test] ${w.subject}`, `${w.text}\n\n--\nThis is a test copy of the weekly ${CFG.siteName} email.`, undefined, w.html.replace('{{STOP}}', h(stop)));
+  return { ok: true, subject: w.subject, emailing: !!CFG.resendKey };
+});
 route('POST', '/api/admin/news/weekly', (ctx) => { const u = needAdmin(ctx); rateLimit(`weekly:${u.id}`, 3, 86400000); return sendWeeklyNews(true); });
 route('POST', '/api/admin/news/refresh', async (ctx) => { const u = needAdmin(ctx); rateLimit(`newsref:${u.id}`, 6, 3600000); return { added: await refreshSalesNews() + await refreshFilingsNews() + await refreshLoansNews() }; });
 route('DELETE', '/api/admin/news/(\\d+)', (ctx, id) => { needAdmin(ctx); q('DELETE FROM news WHERE id=?').run(Number(id)); return { ok: true }; });
