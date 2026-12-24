@@ -1341,6 +1341,9 @@ async function newsItem(id) {
     // In the story text, a person is named only when the filing ties them to the buyer or borrower itself, or to the company it gave as its address. A filed plan names the people on that filing.
     // Under the opening paragraph: for each side of the deal, the address it gave and the people the records put beside it.
     const lead = [], co = (t) => titleCase(t).replace(/\bLlc\b/g, 'LLC').replace(/\bLp\b/g, 'LP'), sides = n.kind === 'filing' ? [''] : sale ? ['Buyer', 'Seller'] : ['Borrower', 'Lender'];
+    // The firm and the company it acted through, said once and plainly.
+    if (n.kind !== 'filing') { const via = (sd) => { const y = x.parties.find((p) => p.side === sd); return y && y.firm ? `${co(y.firm)} through the entity ${co(y.name)}` : ''; }, a1 = via(sale ? 'Buyer' : 'Borrower'), a2 = sale ? via('Seller') : '';
+      if (a1 || a2) lead.push(sale ? `${a1 && a2 ? `${a1} bought from ${a2}` : a1 ? `${a1} was the buyer` : `${a2} was the seller`}.` : `${a1} was the borrower.`); }
     const say = (p) => p.tie === 'sister' ? `${titleCase(p.name)}, who signed building applications as owner for ${co(p.for)}${p.count > 2 ? ` and ${p.count - 2} more` : ''}, ${p.count > 1 ? 'companies' : 'a company'} that gave the same address on recorded documents` : `${titleCase(p.name)}${p.tie === 'address' ? `, head officer on ${p.count > 1 ? `${p.count} housing registrations` : 'a housing registration'} filed from that address`
       : p.for ? `, ${/^Signed/.test(p.role) ? 'who signed city filings as owner for' : `${p.role.toLowerCase()} of`} ${co(p.for)}` : `, ${p.role.toLowerCase()}`}${p.tie !== 'address' && my(p.date) ? ` (${my(p.date)})` : ''}`;
     for (const sd of sides) {
