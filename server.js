@@ -313,9 +313,11 @@ function fullView(l, user) {
   if (a.signed && !a.owner) t.my_offer = q('SELECT id, price, deposit, dd_days, closing_days, financing, status, by, created_at FROM offers WHERE listing_id=? AND buyer_id=? ORDER BY id DESC LIMIT 1').get(l.id, user.id) || null;
   t.viewer_is_admin = a.owner && !!user && user.id !== l.owner_id;
   t.pending_signature = !!user && !a.signed && !!q('SELECT 1 FROM pending_ndas WHERE listing_id=? AND user_id=?').get(l.id, user.id);
+  const rq = !!user && !a.signed && !a.owner ? q('SELECT status FROM nda_requests WHERE listing_id=? AND user_id=?').get(l.id, user.id) : null;
+  t.approval = rq ? rq.status : ''; t.approve_buyers = !!l.approve_buyers;
   if (l.status === 'live' && isEarly(l)) t.public_at = l.public_at;
   if (a.owner) {
-    t.review_note = l.review_note; t.views = l.views; t.nda_count = q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c;
+    t.review_note = l.review_note; t.views = l.views; t.nda_count = q('SELECT COUNT(*) c FROM ndas WHERE listing_id=?').get(l.id).c; t.request_count = q("SELECT COUNT(*) c FROM nda_requests WHERE listing_id=? AND status='pending'").get(l.id).c;
     t.lister_capacity = l.lister_capacity; t.owner_of_record = l.owner_of_record; t.seller_verified = !!l.seller_verified;
     t.match_count = matchedUsers(l).size; t.days_left = l.status === 'live' ? daysLeft(l) : null;
     t.terms_accepted = l.agreement_version === LISTING_TERMS_VERSION;
@@ -331,6 +333,7 @@ function listingInput(b) {
     year_built: num(b.year_built, { min: 1700, max: 2100, label: 'Year built', field: 'year_built' }), summary: str(b.summary, 1200), details: str(b.details, 8000),
     is_portfolio: b.is_portfolio ? 1 : 0, property_count: num(b.property_count, { max: 10000, label: 'Properties in the portfolio', field: 'property_count' }),
     contact_name: str(b.contact_name, 120), contact_phone: str(b.contact_phone, 40), contact_email: str(b.contact_email, 160),
+    approve_buyers: Number(b.approve_buyers) === 1 || b.approve_buyers === true ? 1 : 0,
     fee_terms: str(b.fee_terms, 300), coop: ['open', 'principals'].includes(b.coop) ? b.coop : '',
     lister_capacity: ['owner', 'agent', 'broker'].includes(b.lister_capacity) ? b.lister_capacity : '', owner_of_record: str(b.owner_of_record, 160),
   };
@@ -685,6 +688,19 @@ route('POST', '/api/auth/verify', async (ctx) => {
   // A subscriber who has just proved the address is theirs can connect WhatsApp from the same page.
   return { ok: true, news: !!u.news_emails, subscriber: !!u.lite, opened: opened.map((l) => ({ path: dealPath(l), title: l.title })), whatsapp: u.lite && !u.wa_phone ? waJoin(u) : null };
 });
+// Records a signed confidentiality agreement. Where the lister chose to approve buyers, the signature waits for the lister's decision and opens nothing.
+function signCa(l, u, name, ip) {
+  const who = `${u.name}${u.company ? ` (${u.company})` : ''}`;
+  if (q('SELECT 1 FROM ndas WHERE listing_id=? AND user_id=?').get(l.id, u.id)) return 'signed';
+  if (l.approve_buyers) {
+    if (q('INSERT OR IGNORE INTO nda_requests (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, name, ip, NDA_VERSION).changes)
+      notify(l.owner_id, l.id, 'nda', `${who} signed the confidentiality agreement on "${l.title}" and is waiting for your approval.`, true);
+    return 'waiting';
+  }
+  if (q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, name, ip, NDA_VERSION).changes)
+    notify(l.owner_id, l.id, 'nda', `${who} signed the confidentiality agreement on "${l.title}".`, true);
+  return 'signed';
+}
 // A signature given while creating the account takes effect when the email is confirmed.
 function applyPending(u) {
   const out = [];
@@ -692,8 +708,7 @@ function applyPending(u) {
     q('DELETE FROM pending_ndas WHERE listing_id=? AND user_id=?').run(p.listing_id, u.id);
     const l = q('SELECT * FROM listings WHERE id=? AND deleted_at IS NULL').get(p.listing_id);
     if (!l || !['live', 'under_contract'].includes(l.status) || !canSeeEarly(l, u) || l.owner_id === u.id) continue;
-    if (q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, p.signed_name, p.ip, NDA_VERSION).changes)
-      notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
+    signCa(l, u, p.signed_name, p.ip);
     out.push(l);
   }
   return out;
@@ -1224,8 +1239,7 @@ route('POST', '/api/listings/(\\d+)/nda', async (ctx, id) => {
   const signed = str(b.signed_name, 120);
   if (signed.toLowerCase() !== u.name.toLowerCase()) bad(`Type your full name exactly as on your account (${u.name}) to sign.`);
   if (!b.agree) bad('Tick the box to agree to the confidentiality agreement.');
-  const r = q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, signed, ctx.ip, NDA_VERSION);
-  if (r.changes) notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
+  signCa(l, u, signed, ctx.ip);
   return { listing: fullView(l, u) };
 });
 // A visitor signs and creates the account in one form. The room opens once the email is confirmed.
@@ -1236,9 +1250,7 @@ route('POST', '/api/listings/(\\d+)/join', async (ctx, id) => {
   if (!b.agree) bad('Tick the box to agree to the confidentiality agreement.');
   const u = await register(ctx, { ...b, role: 'buyer' }, { why: `open the deal room for "${l.title}"`, source: 'sign' });
   if (CFG.requireVerified && !u.email_verified) { q('INSERT OR REPLACE INTO pending_ndas (listing_id, user_id, signed_name, ip) VALUES (?,?,?,?)').run(l.id, u.id, u.name, ctx.ip); return { user: publicUser(u), signed: false }; }
-  q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, u.id, u.name, ctx.ip, NDA_VERSION);
-  notify(l.owner_id, l.id, 'nda', `${u.name}${u.company ? ` (${u.company})` : ''} signed the confidentiality agreement on "${l.title}".`, true);
-  return { user: publicUser(u), signed: true };
+  return { user: publicUser(u), signed: signCa(l, u, u.name, ctx.ip) === 'signed' };
 });
 // One question to the desk before signing. It goes to the team only, never to the lister, and the team answers by email without giving away what the agreement protects.
 route('POST', '/api/listings/(\\d+)/ask', async (ctx, id) => {
@@ -1288,7 +1300,23 @@ route('GET', '/api/buildings/(\\d{10})', (ctx, bbl) => ({ building: building(bbl
 route('GET', '/api/listings/(\\d+)/ndas', (ctx, id) => {
   const u = needUser(ctx), l = getListing(id);
   if (!access(l, u).owner) bad('Only the seller can see who signed.', 403);
-  return { ndas: q('SELECT n.signed_name, n.created_at, u.id user_id, u.company, u.email, u.phone, u.role, u.all_cash, u.buyer_profile, u.pof_verified FROM ndas n JOIN users u ON u.id=n.user_id WHERE n.listing_id=? ORDER BY n.id DESC').all(l.id) };
+  return { ndas: q('SELECT n.signed_name, n.created_at, u.id user_id, u.company, u.email, u.phone, u.role, u.all_cash, u.buyer_profile, u.pof_verified FROM ndas n JOIN users u ON u.id=n.user_id WHERE n.listing_id=? ORDER BY n.id DESC').all(l.id),
+    // Before approval the lister sees who is asking, not how to reach them.
+    requests: q("SELECT r.signed_name, r.created_at, r.status, u.id user_id, u.company, u.role, u.all_cash, u.buyer_profile, u.pof_verified FROM nda_requests r JOIN users u ON u.id=r.user_id WHERE r.listing_id=? ORDER BY r.status DESC, r.created_at DESC").all(l.id) };
+});
+route('POST', '/api/listings/(\\d+)/requests/(\\d+)', async (ctx, id, uid) => {
+  const u = needUser(ctx), l = getListing(id), b = await readJson(ctx.req);
+  if (!access(l, u).owner) bad('Only the lister can decide who enters the deal room.', 403);
+  const r = q('SELECT * FROM nda_requests WHERE listing_id=? AND user_id=?').get(l.id, Number(uid)) || bad('That request was not found.', 404);
+  if (b.approve) {
+    q('INSERT OR IGNORE INTO ndas (listing_id, user_id, signed_name, ip, nda_version) VALUES (?,?,?,?,?)').run(l.id, r.user_id, r.signed_name, r.ip, r.nda_version);
+    q('DELETE FROM nda_requests WHERE listing_id=? AND user_id=?').run(l.id, r.user_id);
+    notify(r.user_id, l.id, 'nda', `You were approved for the deal room on "${l.title}".`, true);
+  } else if (r.status !== 'declined') {
+    q("UPDATE nda_requests SET status='declined', decided_at=datetime('now') WHERE listing_id=? AND user_id=?").run(l.id, r.user_id);
+    notify(r.user_id, l.id, 'nda', `The lister did not open the deal room on "${l.title}" to you.`, true);
+  }
+  return { ok: true };
 });
 route('POST', '/api/listings/(\\d+)/watch', (ctx, id) => {
   const u = needUser(ctx), l = getListing(id); visibleOrThrow(l, u);
