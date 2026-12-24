@@ -1461,6 +1461,14 @@ route('POST', '/api/billing/checkout', async (ctx) => {
   if (!r.ok) { console.error('[stripe]', data); bad('Checkout could not be started. Try again shortly.', 502); }
   return { url: data.url };
 });
+// Until online billing is connected, a member asks for Pro and the desk switches the plan by hand.
+route('POST', '/api/billing/request', async (ctx) => {
+  const u = needUser(ctx);
+  if (u.plan === 'pro') bad('You are already on Pro.');
+  rateLimit(`proreq:${u.id}`, 2, 86400000);
+  for (const a of q("SELECT id FROM users WHERE role='admin' AND disabled=0").all()) notify(a.id, null, 'system', `${u.name || 'A member'} (${u.email}) asked for Pro.`, true, '/admin', 'Reply to them about payment, then set their plan to Pro under Admin, Members.');
+  return { ok: true };
+});
 route('POST', '/api/billing/portal', async (ctx) => {
   const u = needUser(ctx);
   if (!CFG.stripeKey || !u.stripe_customer) bad('There is no online subscription on this account.', 400);

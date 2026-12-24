@@ -34,6 +34,8 @@ const inList = (ids) => `document_id in(${ids.map((i) => `'${String(i).replace(/
 // The city writes dates three ways: 20230620, 12/07/2020 and 2024-05-30T00:00:00. All are returned as 2024-05-30.
 const dobDate = (v) => { const s = String(v || '').trim(); let m; if (/^\d{8}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6)}`; if ((m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))) return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return s.slice(0, 10); };
 const tidy = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+// The register writes N/A where a lot has no house number; show the street alone.
+const streetAddr = (l) => tidy(`${/^(N\/?A|NONE|0+)$/i.test(tidy(l.street_number)) ? '' : l.street_number || ''} ${l.street_name || ''}`);
 
 async function search(text) {
   const d = await get(`${GEO}/search?${new URLSearchParams({ text, size: '8' })}`);
@@ -165,7 +167,7 @@ async function recentSales({ min = 2000000, days = 50, limit = 15, skip = new Se
     const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))];
     const sellers = names('1'), buyers = names('2');
     if (!buyers.length || !sellers.length || buyers.some((b) => sellers.includes(b))) continue;
-    picked.push({ doc_id: d.document_id, bbl, borough: BORO[l.borough] || '', address: tidy(`${l.street_number || ''} ${l.street_name || ''}`), price: n(d.document_amt), date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), buyers, sellers });
+    picked.push({ doc_id: d.document_id, bbl, borough: BORO[l.borough] || '', address: streetAddr(l), price: n(d.document_amt), date: dobDate(d.document_date || d.recorded_datetime), recorded: dobDate(d.recorded_datetime), buyers, sellers });
     if (picked.length >= limit) break;
   }
   if (!picked.length) return [];
@@ -203,7 +205,7 @@ async function recentDocs(type, { min = 2000000, max_docs = 500, days = 150 } = 
     const names = (t) => [...new Set(parties.filter((p) => p.document_id === d.document_id && String(p.party_type) === t && p.name).map((p) => clean(p.name)))].filter((x) => !SKIP.test(x));
     const a = names('1'), b = names('2'); if (!a.length || !b.length || (kind === 'DEED' && b.some((x) => a.includes(x)))) continue;
     const shown = (list) => { const cos = list.filter(isEntity); return { names: cos.slice(0, 3), people: list.length - cos.length }; };
-    rows.push({ doc_id: d.document_id, amount: n(d.document_amt), recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), borough: BORO[l.borough] || '', address: tidy(`${l.street_number || ''} ${l.street_name || ''}`), bbl, lots: lots.length, from: shown(a), to: shown(b) });
+    rows.push({ doc_id: d.document_id, amount: n(d.document_amt), recorded: dobDate(d.recorded_datetime), date: dobDate(d.document_date || d.recorded_datetime), borough: BORO[l.borough] || '', address: streetAddr(l), bbl, lots: lots.length, from: shown(a), to: shown(b) });
   }
   const pluto = await plutoLots(rows.map((r) => r.bbl).filter(Boolean), 'bbl,address,bldgclass,unitstotal,bldgarea').catch(() => new Map());
   for (const r of rows) { const lot = pluto.get(r.bbl) || {}; if (!r.address && lot.address) r.address = tidy(lot.address); r.cls = String(lot.bldgclass || ''); r.type = r.lots > 1 ? 'portfolio' : classLabel(lot.bldgclass); r.units = r.lots > 1 ? null : n(lot.unitstotal); r.sqft = r.lots > 1 ? null : n(lot.bldgarea); }
@@ -372,7 +374,7 @@ async function lenderMatch({ borough, group, min = 0, max = 0, months = 24, max_
   const byId = new Map(docs.map((d) => [d.document_id, d])), ids = [...byId.keys()], legals = [];
   for (let i = 0; i < ids.length; i += 100) legals.push(...await soda(DS.legals, { $select: 'document_id,borough,block,lot,street_number,street_name', $where: `${inList(ids.slice(i, i + 100))} AND borough='${Number(borough)}'`, $limit: '2000' }));
   const docLot = new Map();
-  for (const l of legals) { if (String(l.borough) !== String(borough) || docLot.has(l.document_id)) continue; const bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`; if (validBbl(bbl)) docLot.set(l.document_id, { bbl, address: tidy(`${l.street_number || ''} ${l.street_name || ''}`) }); }
+  for (const l of legals) { if (String(l.borough) !== String(borough) || docLot.has(l.document_id)) continue; const bbl = `${l.borough}${String(l.block).padStart(5, '0')}${String(l.lot).padStart(4, '0')}`; if (validBbl(bbl)) docLot.set(l.document_id, { bbl, address: streetAddr(l) }); }
   const lots = await plutoLots([...new Set([...docLot.values()].map((x) => x.bbl))], 'bbl,bldgclass,address');
   const keep = [...docLot.entries()].filter(([, x]) => { const p = lots.get(x.bbl); return p && !UNIT_CLASS.test(p.bldgclass || '') && (!group || groupOf(p.bldgclass) === group); }).map(([id]) => id);
   const parties = [];
