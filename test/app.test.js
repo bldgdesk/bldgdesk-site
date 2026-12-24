@@ -610,3 +610,44 @@ test('WhatsApp alone is enough: JOIN subscribes a new number, and an email can b
   await app.waInbound({ from: '15550007701', id: 'wamid.wj3', type: 'text', text: { body: 'stop' } });
   assert.equal(u().wa_optin_at, null);
 });
+
+test('the weekly news email goes to people who asked for it, and one link stops it', async () => {
+  q("INSERT INTO news (title, body, kind, ref, bbl) VALUES ('1 Week Street in Queens sells for $5M', 'Body.', 'sale', 'doc-wk1', '4000990001')").run();
+  const c = client(), r = await c.post('/api/subscribe', { email: 'weekly@example.com', source: 'news', news: true });
+  assert.equal(r.data.news, true); assert.equal(q("SELECT news_emails FROM users WHERE email='weekly@example.com'").get().news_emails, 1);
+  assert.equal(q("SELECT news_emails FROM users WHERE email='jo@example.com'").get().news_emails, 0, 'nobody is signed up without asking');
+  const m = await member('wkm@example.com', 'Wee Kly'); await m.patch('/api/me', { name: 'Wee Kly', news_emails: true });
+  assert.equal((await m.get('/api/me')).data.user.news_emails, true);
+  const w = app.weeklyNews(); assert.match(w.text, /SALES\n/); assert.match(w.text, /1 Week Street in Queens/); assert.ok(!/Quiet Lane|Hidden Row/.test(w.text), 'no addresses of deals');
+  assert.equal(app.sendWeeklyNews().skipped || app.sendWeeklyNews().sent >= 0, true);
+  const sent = app.sendWeeklyNews(true); assert.ok(sent.sent >= 2);
+  assert.equal(app.sendWeeklyNews().sent, 0, 'not twice in a week');
+  const prev = await admin.get('/api/admin/news/weekly'); assert.ok(prev.data.readers >= 2); assert.equal((await m.get('/api/admin/news/weekly')).status, 403);
+  const u = q("SELECT id, unsub_key FROM users WHERE email='wkm@example.com'").get();
+  const off = await client().get(`/api/unsubscribe?u=${u.id}&k=${u.unsub_key}&t=news`);
+  assert.equal(off.data.news, true); const after = q('SELECT news_emails, deal_emails FROM users WHERE id=?').get(u.id);
+  assert.equal(after.news_emails, 0); assert.equal(after.deal_emails, 1, 'deal alerts are left alone');
+});
+
+test('transactions and loans lists are built from recorded deeds and mortgages', async () => {
+  await app.refreshTapes();
+  const m = await member('tape@example.com', 'Tay Pe');
+  for (const which of ['deeds', 'loans']) {
+    const r = await m.get(`/api/nyc/tape/${which}`); assert.equal(r.status, 200, JSON.stringify(r.data).slice(0, 200));
+    assert.ok(Array.isArray(r.data.rows)); assert.equal(r.data.full, false);
+    for (const x of r.data.rows) { assert.ok(x.address && x.amount >= 2000000); assert.ok(Array.isArray(x.from.names) && Array.isArray(x.to.names)); }
+  }
+  assert.equal((await client().get('/api/nyc/tape/deeds')).status, 401);
+  const ov = await client().get('/api/nyc/overview'); assert.equal(ov.status, 200); assert.ok(Array.isArray(ov.data.deeds) && Array.isArray(ov.data.boroughs));
+});
+
+test('financing news is written from recorded mortgages and names companies only', async () => {
+  const a = app.loanArticle({ doc_id: 'D1', amount: 69500000, recorded: '2026-11-30', borough: 'Manhattan', address: '165 EAST 56 STREET', bbl: '1013110033', lots: 1, type: 'office building', units: 7, sqft: 59400, from: { names: [], people: 2 }, to: { names: ['JPMORGAN CHASE BANK NATIONAL ASSOCIATION'], people: 0 } });
+  assert.equal(a.title, 'Jpmorgan Chase Bank National Association lends $69.5M on 165 East 56 Street office building in Manhattan');
+  assert.match(a.body, /to a private borrower secured by 165 East 56 Street in Manhattan/); assert.match(a.body, /only the new money is recorded/);
+  q("INSERT INTO news (title, body, kind, ref, bbl) VALUES (?,?, 'loan', 'loan:D1', '1013110033')").run(a.title, a.body);
+  const fin = await client().get('/api/news?kind=financing'); assert.ok(fin.data.news.length >= 1 && fin.data.news.every((n) => n.kind === 'loan')); assert.ok(fin.data.counts.loan >= 1);
+  assert.ok((await client().get('/api/news?kind=sales')).data.news.every((n) => n.kind === 'sale'));
+  assert.equal((await client().get('/api/buildings/1013110033')).data.building.address, '165 East 56 Street');
+  assert.match(app.weeklyNews().text, /FINANCING/);
+});
