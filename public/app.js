@@ -1170,10 +1170,25 @@ async function newsItem(id) {
   let n; try { n = (await api('GET', `/api/news/${id}`)).item; } catch { main.innerHTML = '<div class="empty"><h1>Article not found</h1><p><a href="/news">All news</a></p></div>'; return; }
   document.title = `${n.title} | ${S.cfg.siteName}`; joinPrompt('newsViews', 3);
   const url = `${location.origin}/news/${n.id}`, more = (await api('GET', '/api/news').catch(() => ({ news: [] }))).news.filter((x) => x.id !== n.id).slice(0, 4);
-  main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${['sale', 'report', 'filing', 'loan'].includes(n.kind) ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p>${newsBody(n)}${newsFoot(n)}
+  main.innerHTML = `<p class="muted small"><a href="/news">News</a></p><article class="story"><h1>${esc(n.title)}</h1><p class="muted small">${day(n.created_at)}${['sale', 'report', 'filing', 'loan'].includes(n.kind) ? ` | ${esc(S.cfg.siteName)} Research` : ''}</p><div id="nxphoto"></div>${newsBody(n)}<div id="nx"></div>${newsFoot(n)}
   <p class="share small"><span class="muted">Share</span><a href="https://wa.me/?text=${encodeURIComponent(`${n.title} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(n.title)}&body=${encodeURIComponent(url)}">Email</a><a href="https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}" target="_blank" rel="noopener">LinkedIn</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button></p></article>
   ${newsLine('article')}
   ${more.length ? `<h2>More news</h2>${more.map((x) => `<article class="msg"><h2><a href="/news/${x.id}">${esc(x.title)}</a></h2><time>${day(x.created_at)}</time></article>`).join('')}` : ''}`;
+  if (['sale', 'loan', 'filing'].includes(n.kind) && n.bbl) api('GET', `/api/news/${n.id}/extra`).then(({ extra: x }) => {
+    if (!x || location.pathname !== `/news/${n.id}`) return;
+    if (x.lat && x.lng && $('#nxphoto')) {
+      // An aerial photo of the block, centred on the lot: about 150 metres across.
+      const dx = 0.0009, dy = 0.00038, box = [x.lng - dx, x.lat - dy, x.lng + dx, x.lat + dy].map((v) => v.toFixed(6)).join(',');
+      $('#nxphoto').innerHTML = `<figure class="aerial"><div><img src="https://orthos.its.ny.gov/arcgis/rest/services/wms/Latest/MapServer/export?bbox=${box}&bboxSR=4326&imageSR=3857&size=1200,570&format=jpg&f=image" alt="Aerial photo of the block; the marker is on the lot" width="1200" height="570"><span class="pin" aria-hidden="true"></span></div><figcaption class="muted small">The marker is on the lot. Aerial photo: New York State ITS Geospatial Services. <a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${x.lat},${x.lng}" target="_blank" rel="noopener">Open street view</a></figcaption></figure>`;
+      const im = $('#nxphoto img'); im.onerror = () => { $('#nxphoto').innerHTML = ''; };
+    }
+    const f = x.facts || {}, num = (v) => Number(v).toLocaleString('en-US');
+    const facts = [['Type', f.class && f.class !== 'property' ? f.class.charAt(0).toUpperCase() + f.class.slice(1) : ''], ['Built', f.built], ['Floors', f.floors], ['Units', f.units], ['Building area', f.sqft ? `${num(f.sqft)} SF` : ''], ['Lot area', f.lot_sqft ? `${num(f.lot_sqft)} SF` : ''], ['Zoning', f.zoning], ['Floor area ratio', f.far_built ? `${f.far_built} built${f.far_allowed ? `, ${f.far_allowed} allowed for housing` : ''}` : '']].filter(([, v]) => v);
+    const d8 = (v) => (/^\d{4}-\d{2}-\d{2}/.test(v || '') ? day(`${v.slice(0, 10)} 00:00:00`) : '');
+    $('#nx').innerHTML = `${facts.length ? `<h2>The building</h2><table class="list nxfacts"><tbody>${facts.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${esc(String(v))}</td></tr>`).join('')}</tbody></table>` : ''}
+      ${x.parties.length ? `<h2>On the recorded document</h2><div class="scroll"><table class="list"><thead><tr><th>Party</th><th>Company</th><th>Address given on the document</th></tr></thead><tbody>${x.parties.map((p) => `<tr><td class="nowrap">${esc(p.side)}</td><td><b>${esc(titleCase(p.name))}</b></td><td class="small">${esc(titleCase(p.address)) || '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${x.people.length ? `<h2>People on the city's filings</h2><p class="muted small">Named on filings for this building or for a company in this story. A filing can predate a sale, so check the company and the date.</p><div class="scroll"><table class="list"><thead><tr><th>Name</th><th>Role</th><th>For</th><th>Filed with</th></tr></thead><tbody>${x.people.map((p) => `<tr><td><b>${esc(titleCase(p.name))}</b></td><td>${esc(p.role)}</td><td class="small">${esc(titleCase(p.for)) || '—'}</td><td class="small nowrap">${esc(p.source)}${d8(p.date) ? `<div class="muted">${d8(p.date)}</div>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+  }).catch(() => {});
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
 }
 async function dataPage() {

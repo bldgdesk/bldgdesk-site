@@ -216,3 +216,8 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .phone-only{display:none!important}
 #contact{display:contents}
 @media screen and (max-width:860px){ .phone-only{display:block!important} #nav #logout,#nav a[href="/signup"]{display:none} #nav{gap:0 16px} }
+.aerial{margin:20px 0 24px} .aerial>div{position:relative;overflow:hidden;background:var(--wash);border:1px solid var(--rule)}
+.aerial img{display:block;width:100%;height:auto;aspect-ratio:1200/570}
+.aerial .pin{position:absolute;left:50%;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;background:#fff;border:5px solid var(--ink);box-shadow:0 0 0 2px #fff}
+.aerial figcaption{margin-top:6px}
+#nx h2{margin-top:32px} .nxfacts{max-width:460px} .nxfacts td{padding:7px 0} .nxfacts td:first-child{width:9.5em}
