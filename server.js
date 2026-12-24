@@ -2174,6 +2174,7 @@ if (require.main === module) {
     checkFeeds().catch((e) => console.error(e));
     if (rankingsDue()) refreshRankings();
     if (tapesDue()) refreshTapes();
+    if (CFG.autoNews && !q("SELECT 1 FROM news WHERE kind='loan'").get()) refreshLoansNews().catch((e) => console.error(e)); // the first financing stories do not wait for the daily news run
     if (salesNewsDue()) refreshSalesNews().then(() => refreshFilingsNews()).then(() => refreshLoansNews()).then(() => refreshBoroughReports()).catch((e) => console.error(e));
     checkWatches().catch((e) => console.error('[watch]', e.message));
   };
