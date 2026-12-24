@@ -235,3 +235,13 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .suggest{position:absolute;z-index:20;left:0;right:0;top:100%;margin:2px 0 0;padding:4px 0;list-style:none;background:var(--paper);border:1px solid var(--rule-strong);box-shadow:0 8px 20px rgba(20,33,27,.12);max-height:320px;overflow:auto}
 .suggest li{padding:9px 12px;cursor:pointer;font-size:.9375rem} .suggest li:hover,.suggest li[aria-selected="true"]{background:var(--wash)} .suggest .muted{font-size:.8125rem;margin-left:6px}
 .lookup>div{flex-wrap:nowrap}
+
+/* News list as a ledger: the figure, the kind of property, the place, then the headline. */
+.ledger article{padding:18px 0;border-bottom:1px solid var(--rule)} .ledger article:first-child{border-top:2px solid var(--ink)}
+.lg-top{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap} .lg-amt{font-size:1.5rem;line-height:1.1} .lg-place{margin-left:auto;text-align:right}
+.ledger h2{font-size:1.0625rem;line-height:1.35;margin:8px 0 4px} .ledger h2 a{color:var(--ink);text-decoration:none} .ledger h2 a:hover{text-decoration:underline}
+.ledger p{margin:0} .actor{color:var(--brand)}
+/* The four figures a reader wants first, under a story's headline. */
+.factbox{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:18px 0 6px;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);max-width:640px}
+.factbox div{padding:12px 12px 12px 0} .factbox dt{font-size:.8125rem;color:var(--muted)} .factbox dd{margin:2px 0 0;font-weight:700;font-size:1.25rem;line-height:1.2}
+@media (max-width:560px){.factbox{grid-template-columns:repeat(2,minmax(0,1fr))} .lg-place{margin-left:0;flex-basis:100%;text-align:left}}
