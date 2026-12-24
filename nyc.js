@@ -130,17 +130,20 @@ async function company(name) {
 }
 // Most active lenders, buyers and sellers: built from the largest mortgages and deeds recorded in the city's register over the last 12 months.
 async function rankings({ min = 5000000, max_docs = 1500 } = {}) {
-  const since = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10), out = { v: 4, built_at: new Date().toISOString(), since, min };
+  const since = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10), out = { v: 5, built_at: new Date().toISOString(), since, min };
   const clean = (s) => tidy(s).toUpperCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
   const SKIP = /MORTGAGE ELECTRONIC REGISTRATION|^MERS\b/;
   for (const [type, roles] of [['MTGE', { lenders: '2' }], ['DEED', { buyers: '2', sellers: '1' }]]) {
     const docs = await soda(DS.master, { $select: 'document_id,document_amt,recorded_datetime', $where: `doc_type='${type}' AND document_amt >= ${Number(min)} AND recorded_datetime > '${since}'`, $order: 'recorded_datetime DESC', $limit: String(max_docs) });
     const byId = new Map(docs.map((d) => [d.document_id, d])), ids = [...byId.keys()], parties = [];
-    for (let i = 0; i < ids.length; i += 50) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name', $where: inList(ids.slice(i, i + 50)), $limit: '1000' }));
+    for (let i = 0; i < ids.length; i += 50) parties.push(...await soda(DS.parties, { $select: 'document_id,party_type,name,address_1,address_2', $where: inList(ids.slice(i, i + 50)), $limit: '1000' }));
     for (const [key, pt] of Object.entries(roles)) {
       const agg = new Map(), seen = new Set();
-      for (const p of parties) { if (String(p.party_type) !== pt || !p.name) continue; const name = clean(p.name), k = `${p.document_id}|${name}`; if (SKIP.test(name) || seen.has(k)) continue; seen.add(k);
-        const d = byId.get(p.document_id), a = agg.get(name) || { name, count: 0, volume: 0, last: '' }; a.count++; a.volume += n(d.document_amt) || 0; const when = dobDate(d.recorded_datetime); if (when > a.last) a.last = when; agg.set(name, a); }
+      for (const p of parties) { if (String(p.party_type) !== pt || !p.name) continue; const llc = clean(p.name);
+        // A deed names the company formed for the purchase. Where that company gave a larger firm as its contact (c/o), the deal is counted for that firm.
+        const via = key === 'lenders' ? '' : clean(((`${p.address_1 || ''} ${p.address_2 || ''}`).match(/C\/O[:.]?\s*([A-Z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i) || [])[1] || '').replace(/^(THE|ATTN)\s+/, '');
+        const name = via.length > 3 && isEntity(via) ? via : llc, k = `${p.document_id}|${name}`; if (SKIP.test(name) || seen.has(k)) continue; seen.add(k);
+        const d = byId.get(p.document_id), a = agg.get(name) || { name, count: 0, volume: 0, last: '', through: [] }; if (name !== llc && !a.through.includes(llc) && a.through.length < 4) a.through.push(llc); a.count++; a.volume += n(d.document_amt) || 0; const when = dobDate(d.recorded_datetime); if (when > a.last) a.last = when; agg.set(name, a); }
       out[key] = [...agg.values()].sort((a, b) => b.volume - a.volume).slice(0, 50);
     }
     out[`${type.toLowerCase()}_docs`] = docs.length; out[`${type.toLowerCase()}_from`] = docs.length ? dobDate(docs[docs.length - 1].recorded_datetime) : since;
