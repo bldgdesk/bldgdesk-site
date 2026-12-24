@@ -617,7 +617,10 @@ test('the weekly news email goes to people who asked for it, and one link stops 
   assert.equal(q("SELECT news_emails FROM users WHERE email='jo@example.com'").get().news_emails, 0, 'nobody is signed up without asking');
   const m = await member('wkm@example.com', 'Wee Kly'); await m.patch('/api/me', { name: 'Wee Kly', news_emails: true });
   assert.equal((await m.get('/api/me')).data.user.news_emails, true);
-  const w = app.weeklyNews(); assert.match(w.text, /SALES\n/); assert.match(w.text, /1 Week Street in Queens/); assert.ok(!/Quiet Lane|Hidden Row/.test(w.text), 'no addresses of deals'); assert.ok(!/NEW OFF-MARKET DEALS|\/deals\//.test(w.text), 'no single deal is named'); assert.match(w.text, /\/alerts/, 'ends with a way to sign up for deals');
+  q("INSERT INTO news (title, body, kind, ref, bbl) VALUES ('Plans filed for 9-story building at 2 Week Street in Queens', 'Body.', 'filing', 'job-wk1', '4000990002')").run();
+  const rec = app.recordsNews(); assert.match(rec.text, /SALES\n/); assert.match(rec.text, /1 Week Street in Queens/); assert.ok(!/FILED PLANS/.test(rec.text));
+  const w = app.weeklyNews(); assert.match(w.text, /FILED PLANS\n/); assert.match(w.text, /2 Week Street in Queens/); assert.ok(!/SALES\n|1 Week Street/.test(w.text), 'sales wait for the records email');
+  assert.equal(app.sendRecordsNews().skipped, true, 'nothing goes out until the city releases a batch'); assert.ok(app.sendRecordsNews(true).sent >= 2); assert.ok(!/Quiet Lane|Hidden Row/.test(w.text), 'no addresses of deals'); assert.ok(!/NEW OFF-MARKET DEALS|\/deals\//.test(w.text), 'no single deal is named'); assert.match(w.text, /\/alerts/, 'ends with a way to sign up for deals');
   assert.equal(app.sendWeeklyNews().skipped || app.sendWeeklyNews().sent >= 0, true);
   const sent = app.sendWeeklyNews(true); assert.ok(sent.sent >= 2);
   assert.equal(app.sendWeeklyNews().sent, 0, 'not twice in a week');
@@ -648,9 +651,12 @@ test('financing news is written from recorded mortgages and names companies only
   const fin = await client().get('/api/news?kind=financing'); assert.ok(fin.data.news.length >= 1 && fin.data.news.every((n) => n.kind === 'loan')); assert.ok(fin.data.counts.loan >= 1);
   assert.ok((await client().get('/api/news?kind=sales')).data.news.every((n) => n.kind === 'sale'));
   assert.equal((await client().get('/api/buildings/1013110033')).data.building.address, '165 East 56 Street');
-  assert.match(app.weeklyNews().text, /FINANCING/);
+  assert.match(app.recordsNews().text, /FINANCING/);
   const part = (id, amount) => ({ doc_id: id, amount, recorded: '2026-11-19', borough: 'Manhattan', address: '350 PARK AVENUE', bbl: '1012870033', lots: 1, type: 'office building', units: 2, sqft: 536992, from: { names: ['350 PARK EAT LLC'], people: 0 }, to: { names: ['350 PARK LENDER LLC'], people: 0 } });
   const parts = [part('P1', 240000000), part('P2', 105000000), part('P3', 55000000)], one = app.loanArticle(parts[0], parts);
   assert.equal(one.title, '350 Park Lender LLC lends $400M on 350 Park Avenue office building in Manhattan', 'pieces of one financing make one story');
+  assert.equal(app.namedHeadline({ kind: 'loan', title: one.title }, { parties: [{ side: 'Borrower', name: '350 PARK EAT LLC', address: 'C/O VORNADO REALTY TRUST, 888 SEVENTH AVENUE, NEW YORK, NY, 10106' }] }), '350 Park Lender LLC lends $400M to Vornado Realty Trust on 350 Park Avenue office building in Manhattan');
+  assert.equal(app.namedHeadline({ kind: 'sale', title: '1 Test Place walk-up apartment building in Brooklyn sells for $7M, up 5% since 2020' }, { parties: [{ side: 'Buyer', name: 'JOHN SMITH', address: '', person: true }, { side: 'Seller', name: 'X LLC', address: 'C/O EXTELL DEVELOPMENT COMPANY 805 THIRD AVE' }] }), 'John Smith buys 1 Test Place walk-up apartment building in Brooklyn for $7M from Extell Development Company, up 5% since 2020');
+  assert.equal(app.namedHeadline({ kind: 'sale', title: 'A sells for $2M' }, { parties: [{ side: 'Buyer', name: 'NEW LLC', address: '38 W 31ST ST' }] }), '', 'no name on the record, no change');
   assert.match(one.body, /loans totaling \$400,000,000 to 350 Park Eat LLC .* according to 3 mortgages .*: \$240,000,000, \$105,000,000 and \$55,000,000\./);
 });
