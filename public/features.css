@@ -127,3 +127,10 @@ dialog.prompt .x{position:absolute;top:14px;right:18px;font-size:.8125rem;color:
 }
 
 .wachat{border-top:1px solid var(--rule);padding:10px 0} .wachat>summary{cursor:pointer} .wachat .timeline{margin-top:10px;max-height:360px}
+
+/* deal alerts */
+.cta-band{display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center;justify-content:space-between;max-width:none;margin:0 0 28px;padding:14px 18px;border:2px solid var(--rule-strong);background:var(--wash)}
+.cta-band span{flex:1 1 320px}
+.alerts{max-width:760px} .alerts .row{margin:8px 0 28px} .chan{border-top:1px solid var(--rule-strong);padding:18px 0} .chan h2{margin:0 0 8px;font-size:1.375rem} .chan h2 .tag{vertical-align:middle}
+.btn.big{font-size:1.0625rem;padding:14px 22px} .qrrow{display:flex;gap:18px;align-items:center;margin:8px 0} .qrrow .qr{flex:none;border:1px solid var(--rule)} .qrrow p{margin:0;max-width:34ch}
+@media screen and (max-width:700px){ .qrrow{display:none} .cta-band .btn,.alerts .btn.big{width:100%;text-align:center} }

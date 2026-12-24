@@ -136,10 +136,10 @@ function prompt(key, html) {
 function joinPrompt(counter, after) {
   if (S.me) return;
   const n = Number(store.get(counter) || 0) + 1; store.set(counter, String(n));
-  if (n >= after) prompt('joinPrompt', `<h2 id="prompt-h">Get off-market deals that fit what you buy</h2><p>Create a free account and tell us what you buy. New deals that fit reach you first${S.cfg.whatsapp ? ', by email or WhatsApp' : ', by email'}, before they open to everyone.</p><div class="row"><a class="btn" href="/signup">Create a free account</a><button type="button" class="btn ghost">Not now</button></div><p class="small muted">Already a member? <a href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a></p>`);
+  if (n >= after) prompt('joinPrompt', `<h2 id="prompt-h">Get off-market deals that fit what you buy</h2><p>Create a free account and tell us what you buy. New deals that fit reach you first${S.cfg.whatsapp ? ', by email or WhatsApp' : ', by email'}, before they open to everyone.</p><div class="row"><a class="btn" href="/signup?next=%2Falerts">Get deal alerts</a><button type="button" class="btn ghost">Not now</button></div><p class="small muted">Already a member? <a href="/login?next=${encodeURIComponent(location.pathname)}">Sign in</a></p>`);
 }
 function welcomePrompt() {
-  prompt(`welcome:${S.me.id}`, `<h2 id="prompt-h">Welcome to ${esc(S.cfg.siteName)}</h2><p>${S.cfg.whatsapp ? 'Two steps' : 'One step'} and deals start coming to you:</p><ol><li><b>Set up a buy box.</b> Say what you buy and you hear about matching deals first. Without one you hear about every deal, later.</li>${S.cfg.whatsapp ? '<li><b>Connect WhatsApp.</b> Get deals there and message our assistant about calls and tours.</li>' : ''}</ol><div class="row"><button type="button" class="btn">Set up my buy box</button>${S.cfg.whatsapp ? '<a class="btn ghost" href="/dashboard?tab=account">Connect WhatsApp</a>' : ''}</div>`);
+  prompt(`welcome:${S.me.id}`, `<h2 id="prompt-h">Welcome to ${esc(S.cfg.siteName)}</h2><p>${S.cfg.whatsapp ? 'Two steps' : 'One step'} and deals start coming to you:</p><ol><li><b>Set up a buy box.</b> Say what you buy and you hear about matching deals first. Without one you hear about every deal, later.</li>${S.cfg.whatsapp ? '<li><b>Connect WhatsApp.</b> One tap, and new deals reach your phone the moment they are listed.</li>' : ''}</ol><div class="row"><button type="button" class="btn">Set up my buy box</button>${S.cfg.whatsapp ? '<a class="btn ghost" href="/alerts">Connect WhatsApp</a>' : ''}</div>`);
 }
 
 // ------------------------------------------------------------ pages
@@ -152,6 +152,7 @@ async function home() {
       <div class="row"><a class="btn" href="/deals">Browse ${total || ''} deals</a><a class="btn ghost" href="/list">List a deal</a></div>
       ${S.cfg.nycData ? '<p class="small muted">Backed by market intelligence on every lot in New York City: owners, debt, violations and recorded sales. <a href="/data">See the data</a></p>' : ''}</div>
   </section>
+  ${alertsBand()}
   ${S.cfg.nycData ? `<p class="share boros"><span class="muted">New York City</span>${BOROS.map((b) => `<a href="/nyc/${b[2]}">${b[1]}</a>`).join('')}</p>` : ''}
   ${total ? tape(listings, 'Latest deals') : '<div class="empty"><h3>Nothing is on the desk yet</h3><p class="muted">The first deals are being reviewed. Save a buy box to be told when one that fits you is listed, or list a deal of your own.</p><div class="row"><a class="btn" href="/dashboard?tab=boxes">Set up a buy box</a><a class="btn ghost" href="/list">List a deal</a></div></div>'}
   ${total > listings.length ? `<p class="pager"><span class="muted small">Showing ${listings.length} of ${total}</span><a href="/deals">See every deal</a></p>` : ''}
@@ -169,7 +170,7 @@ async function deals() {
   const data = await api('GET', '/api/listings?' + p.toString());
   const pages = Math.max(1, Math.ceil(data.total / data.per));
   const link = (pg) => { const n = new URLSearchParams(p); n.set('page', pg); return '/deals?' + n; };
-  main.innerHTML = `<h1>Deals</h1>
+  main.innerHTML = `<h1>Deals</h1>${alertsBand()}
   <form class="filters" id="f">
     <div class="wide"><label for="q">Search</label><input id="q" name="q" value="${esc(g('q'))}" placeholder="City, state or keyword"></div>
     <div><label for="st">State</label><select id="st" name="state">${opts(c.states, g('state'), 'Any')}</select></div>
@@ -650,7 +651,7 @@ async function dashboard() {
     </div></fieldset><p><button class="btn" type="submit">Save changes</button></p></form>
     ${c.whatsapp ? `<fieldset class="form"><legend>WhatsApp</legend><div id="wabox">${u.whatsapp
       ? `<p>Connected to the number ending ${esc(u.whatsapp_ending)}. ${u.whatsapp_deals ? 'New deals arrive on WhatsApp, and you can message the assistant there about deals, agreements, offers, calls and tours.' : 'New deals on WhatsApp are off. Send START in the chat to turn them back on.'}</p><p><button class="btn ghost" type="button" id="waoff">Disconnect WhatsApp</button></p>`
-      : `<p class="muted">Get every new deal on WhatsApp and message the ${esc(c.siteName)} assistant about deals, your agreements and offers, or to set up a call or tour with a seller.</p><p><button class="btn ghost" type="button" id="waon">Connect WhatsApp</button></p><p class="muted small">By connecting you agree to receive ${esc(c.siteName)} messages on WhatsApp. The assistant is automated; type TEAM there for a person and STOP to turn it off.</p>`}</div></fieldset>` : ''}
+      : `<p class="muted">Get every new deal on WhatsApp and message the ${esc(c.siteName)} assistant about deals, your agreements and offers, or to set up a call or tour with a seller.</p><p><a class="btn" href="/alerts">Connect WhatsApp</a></p><p class="muted small">By connecting you agree to receive ${esc(c.siteName)} messages on WhatsApp. The assistant is automated; type TEAM there for a person and STOP to turn it off.</p>`}</div></fieldset>` : ''}
     <fieldset class="form"><legend>Two-step sign-in</legend><div id="tw">${u.totp_enabled
       ? '<p>Two-step sign-in is on. You enter a code from your authenticator app each time you sign in.</p><form id="twoff" class="form row"><div><label for="twp">Password</label><input id="twp" name="password" type="password" required></div><button class="btn ghost" type="submit">Turn off two-step sign-in</button></form>'
       : `<p class="muted">Add a second step at sign-in using an authenticator app such as Google Authenticator, 1Password or Authy. If you lose the phone, write to ${contact} and we will turn it off after confirming who you are.</p><form id="twsetup" class="form row"><div><label for="twpw">Your password</label><input id="twpw" name="password" type="password" autocomplete="current-password" required></div><button class="btn ghost" type="submit">Set up two-step sign-in</button></form>`}</div></fieldset>
@@ -788,7 +789,7 @@ function authPage(mode) {
     try { S.me = (await api('POST', `/api/auth/${signup ? 'signup' : 'login'}`, o)).user; }
     catch (e) { if (e.data && e.data.need_code) { $('#codewrap').hidden = false; $('#c').focus(); } throw e; }
     await refreshMe();
-    if (signup && !explicit && S.me.role === 'buyer') return go('/dashboard?tab=boxes&welcome=1');
+    if (signup && !explicit && S.me.role === 'buyer') return go('/alerts');
     if (signup && !explicit && S.me.role === 'lender') return go('/lenders');
     if (!explicit && S.me.role === 'admin') return go('/admin');
     go(/^\/[^/\\]/.test(next) ? next : '/dashboard');
@@ -1232,13 +1233,55 @@ async function lendersPage() {
     const r = await api('POST', '/api/lenders', o); toast(r.status === 'live' ? 'Profile saved. Your changes are live.' : 'Profile sent for review. We will alert you here and by email when it is live.'); render(); });
 }
 
+// ------------------------------------------------------------ deal alerts: the one place to turn on WhatsApp and email
+// A strip shown on the busiest pages until the visitor has alerts on.
+function alertsBand() {
+  const wa = S.cfg.whatsapp;
+  if (!S.me) return `<p class="cta-band"><span><b>Hear about new deals first.</b> ${wa ? 'New off-market deals sent to your WhatsApp and email the moment they are listed.' : 'New off-market deals sent to your email the moment they are listed.'}</span><a class="btn" href="/alerts">Get deal alerts</a></p>`;
+  if (wa && !S.me.whatsapp) return '<p class="cta-band"><span><b>Get new deals on WhatsApp.</b> One tap to connect. Deals reach your phone the moment they are listed.</span><a class="btn" href="/alerts">Connect WhatsApp</a></p>';
+  if (!S.me.deal_emails) return '<p class="cta-band"><span><b>New-deal emails are off.</b> Turn them on to hear about every deal.</span><a class="btn" href="/alerts">Turn on emails</a></p>';
+  return '';
+}
+let alertsPoll = null;
+async function alertsPage() {
+  clearInterval(alertsPoll);
+  const site = esc(S.cfg.siteName), wa = S.cfg.whatsapp;
+  if (!S.me) {
+    main.innerHTML = `<div class="alerts"><h1>New off-market deals, sent to you</h1><p class="lede">${site} sends each new deal to members the moment it is listed${wa ? ', on WhatsApp and by email' : ', by email'}. Deals that match what you buy reach you first, before they open to everyone.</p>
+      <div class="row"><a class="btn" href="/signup?next=%2Falerts">Get deal alerts</a><a class="btn ghost" href="/login?next=%2Falerts">I already have an account</a></div>
+      <ol class="steps"><li><h3>Create a free account</h3><p class="muted">Name, email and a password. It takes a minute.</p></li>${wa ? '<li><h3>Tap once to connect WhatsApp</h3><p class="muted">WhatsApp opens with a message already typed. Press send and you are connected.</p></li>' : ''}<li><h3>Deals come to you</h3><p class="muted">Market, size, price and cap rate in each alert. The address and the seller open in the deal room after you sign that deal\'s confidentiality agreement.</p></li></ol>
+      <p class="muted small">Free. Turn either channel off at any time: reply STOP on WhatsApp, or use the link in any email.</p></div>`;
+    return;
+  }
+  const u = S.me, boxes = (await api('GET', '/api/criteria').catch(() => ({ criteria: [] }))).criteria || [];
+  main.innerHTML = `<div class="alerts"><h1>Your deal alerts</h1><p class="lede">Two ways to hear about a new deal the moment it is listed. Turn on both.</p>
+    ${wa ? `<section class="chan" id="chwa"><h2>WhatsApp ${u.whatsapp && u.whatsapp_deals ? '<span class="tag live">On</span>' : '<span class="tag stamp">Not connected</span>'}</h2><div id="wabody">${u.whatsapp ? `<p>Connected to the number ending ${esc(u.whatsapp_ending)}. ${u.whatsapp_deals ? 'New deals arrive there, and you can message the team in the same chat.' : 'Deals are paused. Send START in the chat to turn them back on.'}</p>` : '<p class="muted">Setting up your one-tap link.</p>'}</div></section>` : ''}
+    <section class="chan"><h2>Email ${u.deal_emails ? '<span class="tag live">On</span>' : '<span class="tag stamp">Off</span>'}</h2><p>${u.deal_emails ? `New deals are emailed to <b>${esc(u.email)}</b>.` : `New-deal emails to ${esc(u.email)} are off.`}</p>${u.deal_emails ? '' : '<p><button class="btn" type="button" id="emon">Turn on new-deal emails</button></p>'}</section>
+    <section class="chan"><h2>Buy box ${boxes.length ? '<span class="tag live">Set</span>' : '<span class="tag quiet">Optional</span>'}</h2><p>${boxes.length ? `You have ${plural(boxes.length, 'buy box', 'buy boxes')}. Deals that match reach you first, before they open to everyone.` : 'Say what you buy and matching deals reach you first, before they open to everyone. Without one you still hear about every deal.'}</p><p><a class="btn ghost" href="/dashboard?tab=boxes">${boxes.length ? 'Edit buy boxes' : 'Set up a buy box'}</a> <a href="/deals">Browse deals</a></p></section></div>`;
+  const emon = $('#emon'); if (emon) emon.onclick = () => act(emon, async () => { S.me = (await api('PATCH', '/api/me', { name: u.name, company: u.company, phone: u.phone, all_cash: u.all_cash, buyer_profile: u.buyer_profile, deal_emails: true })).user; toast('New-deal emails are on'); render(); });
+  if (wa && !u.whatsapp) {
+    try {
+      const r = await api('POST', '/api/me/whatsapp/code');
+      $('#wabody').innerHTML = `<p><b>Tap the button, then press send.</b> WhatsApp opens with the message <b>JOIN ${esc(r.code)}</b> already typed to ${site}. Sending it connects this account.</p>
+        <p><a class="btn big" href="${esc(r.link)}" target="_blank" rel="noopener">Open WhatsApp and connect</a></p>
+        ${r.qr ? `<div class="qrrow"><svg class="qr" viewBox="0 0 ${r.qr.size} ${r.qr.size}" width="150" height="150" role="img" aria-label="QR code that opens WhatsApp on your phone"><rect width="${r.qr.size}" height="${r.qr.size}" fill="#fff"/><path d="${r.qr.d}"/></svg><p class="muted small">On a computer? Point your phone's camera at this code. It opens WhatsApp on the phone with the same message.</p></div>` : ''}
+        <p class="muted small" id="wawait">Waiting for your message. This page updates by itself when it arrives. By connecting you agree to receive ${site} messages on WhatsApp; reply STOP there to turn them off.</p>`;
+      alertsPoll = setInterval(async () => {
+        if (location.pathname !== '/alerts') return clearInterval(alertsPoll);
+        try { await refreshMe(); } catch { return; }
+        if (S.me && S.me.whatsapp) { clearInterval(alertsPoll); toast('WhatsApp connected'); render(); }
+      }, 4000);
+    } catch (e) { $('#wabody').innerHTML = `<p class="note">${esc(e.message)}</p>`; }
+  }
+}
+
 // ------------------------------------------------------------ router
 const routes = [
   [/^\/$/, home], [/^\/deals$/, deals], [/^\/deals\/(\d+)$/, deal], [/^\/deals\/(\d+)\/book$/, dealBook], [/^\/list$/, () => listDeal()], [/^\/list\/(\d+)$/, listDeal],
   [/^\/dashboard$/, dashboard], [/^\/admin$/, admin], [/^\/login$/, () => authPage('login')], [/^\/signup$/, () => authPage('signup')],
   [/^\/pricing$/, pricing], [/^\/terms$/, () => { main.innerHTML = legal.terms(); }], [/^\/privacy$/, () => { main.innerHTML = legal.privacy(); }], [/^\/nda$/, () => { main.innerHTML = legal.nda(); }], [/^\/listing-terms$/, () => { main.innerHTML = legal.listing(); }],
   [/^\/property$/, propertySearch], [/^\/property\/(\d{10})$/, propertyReport], [/^\/air-rights$/, airRights], [/^\/rankings$/, rankingsPage], [/^\/lenders$/, lendersPage], [/^\/forum$/, forum], [/^\/forum\/(\d+)$/, forumTopic], [/^\/news$/, newsPage], [/^\/news\/(\d+)$/, newsItem], [/^\/data$/, dataPage], [/^\/nyc\/([a-z-]+)$/, boroughPage], [/^\/distressed$/, distressedPage], [/^\/lender-match$/, lenderMatchPage], [/^\/map$/, mapPage],
-  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/two-step-reset$/, twoStepReset], [/^\/contact$/, contactPage], [/^\/verify$/, verify], [/^\/unsubscribe$/, unsubscribePage], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
+  [/^\/forgot$/, forgot], [/^\/reset$/, reset], [/^\/two-step-reset$/, twoStepReset], [/^\/contact$/, contactPage], [/^\/alerts$/, alertsPage], [/^\/verify$/, verify], [/^\/unsubscribe$/, unsubscribePage], [/^\/markets$/, () => markets()], [/^\/markets\/([A-Za-z]{2})$/, markets],
 ];
 function contactPage() {
   const e = esc(S.cfg.contactEmail || '');
