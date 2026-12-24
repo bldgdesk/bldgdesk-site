@@ -300,6 +300,7 @@ function fullView(l, user) {
   const files = q('SELECT id, kind, name, size FROM files WHERE listing_id=? ORDER BY created_at').all(l.id);
   t.photos = files.filter((f) => f.kind === 'photo').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name }));
   t.doc_count = files.filter((f) => f.kind === 'doc').length;
+  if (isAdmin(user)) t.wa_post = dealBlurb(l);
   if (a.owner || isAdmin(user)) t.sources = files.filter((f) => f.kind === 'source').map((f) => ({ id: f.id, url: `/files/${f.id}`, name: f.name, size: f.size }));
   t.access = a;
   t.watching = !!user && !!q('SELECT 1 FROM watchlist WHERE user_id=? AND listing_id=?').get(user.id, l.id);
@@ -797,12 +798,29 @@ async function waSay(u, phone, body) { waOut(u ? u.id : null, phone, body); retu
 const waSealed = (text, u) => identifies(text, sealedWords(u ? u.id : 0)); // a lister may be told about their own deal
 const waWindowOpen = (u) => !!u.wa_last_in && u.wa_last_in > new Date(Date.now() - 23.5 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
 // Free text is only allowed within 24 hours of the member's last message; outside it WhatsApp requires the approved template.
+// A deal the way it reads in a WhatsApp feed: where, what, how big, the terms that matter, the price, a short link. Nothing that
+// identifies the building or the seller: those open after the confidentiality agreement.
+const priceWords = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : v >= 1e3 ? `${Math.round(v / 1e3)}K` : String(v));
+function dealBlurb(l) {
+  const kind = String(l.asset_type || 'property').toLowerCase(), first = String(l.summary || '').split(/(?<=[.!?])\s+/)[0] || '';
+  const bits = [`${l.city}, ${l.state} ${l.is_portfolio && l.property_count ? `${l.property_count}-property ${kind} portfolio` : kind}`,
+    l.units ? `${Number(l.units).toLocaleString('en-US')} units` : '', l.sqft ? `${Number(l.sqft).toLocaleString('en-US')} SF` : '', l.year_built ? `Built ${l.year_built}` : '',
+    l.noi ? `NOI $${priceWords(l.noi)}` : '', l.cap_rate ? `${l.cap_rate}% cap` : '', first && first.length <= 160 ? first.replace(/[.!?]+$/, '') : '',
+    l.price ? `Asking $${priceWords(l.price)}` : 'Price on request'].filter(Boolean);
+  return `${bits.join('. ')}. ${CFG.baseUrl.replace(/^https?:\/\//, '')}/d/${l.id}`;
+}
+const openCover = (l) => { try { visibleOrThrow(l, null); const c = q("SELECT id FROM files WHERE listing_id=? AND kind='photo' ORDER BY created_at LIMIT 1").get(l.id); return c ? `${CFG.baseUrl}/files/${c.id}` : ''; } catch { return ''; } };
 function waDeal(u, l, lead) {
   if (!wa.enabled() || !u.wa_phone || !u.wa_optin_at || u.disabled) return false;
   const facts = [`${l.city}, ${l.state}`, l.asset_type, `$${Number(l.price || 0).toLocaleString('en-US')}`, l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ');
   const link = `${CFG.baseUrl}/deals/${l.id}`;
   if (waSealed(`${l.title} ${facts}`, null)) { console.error('[whatsapp held] deal', l.id, 'public text identifies the property or seller'); return false; }
-  if (waWindowOpen(u)) { waSay(u, u.wa_phone, `${lead}: ${l.title}\n${facts}\n${link}\n\nReply STOP to turn these off.`); return true; }
+  if (waWindowOpen(u)) {
+    const blurb = dealBlurb(l), photo = openCover(l);
+    if (waSealed(blurb, null)) { waSay(u, u.wa_phone, `${lead}: ${l.title}\n${facts}\n${link}\n\nReply STOP to turn these off.`); return true; }
+    if (photo) { waOut(u.id, u.wa_phone, `[photo] ${blurb}`); wa.sendImage(u.wa_phone, photo, `${blurb}\n\nReply STOP to turn these off.`); } else waSay(u, u.wa_phone, `${blurb}\n\nReply STOP to turn these off.`);
+    return true;
+  }
   if (!wa.hasTemplate()) return false;
   waOut(u.id, u.wa_phone, `[template] ${l.title} | ${facts} | ${link}`); wa.sendTemplate(u.wa_phone, [l.title, facts, link]); return true;
 }
@@ -1162,6 +1180,18 @@ route('DELETE', '/api/files/([a-f0-9]{32})', (ctx, fid) => {
   q('DELETE FROM files WHERE id=?').run(fid);
   return { ok: true };
 });
+// One deal sent to the admin's own WhatsApp, exactly as a member would get it, to see it on a phone.
+route('POST', '/api/admin/listings/(\\d+)/wa-test', (ctx, id) => {
+  const u = needAdmin(ctx), l = getListing(Number(id)); rateLimit(`watest:${u.id}`, 10, 3600000);
+  if (!wa.enabled()) return { sent: false, why: 'WhatsApp is not connected on the server.' };
+  if (!u.wa_phone || !u.wa_optin_at) return { sent: false, why: 'This account has no WhatsApp number connected.' };
+  const open = waWindowOpen(u), photo = openCover(l);
+  if (!open && !wa.hasTemplate()) return { sent: false, why: 'More than 24 hours have passed since this number last messaged the business number, and no approved template is set. Send any message to the business number from this phone, then try again.' };
+  const ok = waDeal(u, l, `New on ${CFG.siteName}`);
+  return { sent: !!ok, how: !ok ? '' : open ? (photo ? 'photo with caption' : 'text') : 'template', post: dealBlurb(l), why: ok ? '' : 'The deal text was held by the privacy check or the account has alerts off.' };
+});
+// The short link used in WhatsApp posts.
+route('GET', '/d/(\\d+)', (ctx, id) => { ctx.res.writeHead(302, { ...SECURITY, Location: `/deals/${Number(id)}` }); ctx.res.end(); return undefined; });
 route('GET', '/files/([a-f0-9]{32})', (ctx, fid) => {
   const f = q('SELECT * FROM files WHERE id=?').get(fid) || bad('File not found.', 404);
   const l = getListing(f.listing_id), a = visibleOrThrow(l, ctx.user);

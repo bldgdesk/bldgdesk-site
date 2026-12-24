@@ -24,6 +24,8 @@ async function send(payload) {
     return true;
   } catch (e) { console.error('[whatsapp failed]', e.message); return false; }
 }
+// A photo with its caption underneath, the way a deal reads in a WhatsApp feed. The link must open without signing in.
+const sendImage = (to, link, caption) => send({ to, type: 'image', image: { link, caption: String(caption).slice(0, 1000) } });
 const sendText = (to, body) => send({ to, type: 'text', text: { preview_url: true, body: String(body).slice(0, 4000) } });
 // Template text may not hold line breaks, tabs or long runs of spaces.
 const flat = (s) => String(s).replace(/\s+/g, ' ').trim().slice(0, 900);
@@ -71,4 +73,4 @@ async function converse({ site, base, member, history, runTool }) {
   }
   return '';
 }
-module.exports = { enabled, assistantOn, verifySignature, sendText, sendTemplate, converse, NUMBER, VERIFY, hasTemplate: () => !!TEMPLATE };
+module.exports = { enabled, assistantOn, verifySignature, sendText, sendTemplate, converse, NUMBER, VERIFY, hasTemplate: () => !!TEMPLATE, sendImage };
