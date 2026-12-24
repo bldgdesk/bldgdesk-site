@@ -1212,11 +1212,13 @@ async function newsItem(id) {
     // In the story text, a person is named only when the filing ties them to the buyer or borrower itself, or to the company it gave as its address. A filed plan names the people on that filing.
     // Under the opening paragraph: for each side of the deal, the address it gave and the people the records put beside it.
     const lead = [], co = (t) => titleCase(t).replace(/\bLlc\b/g, 'LLC').replace(/\bLp\b/g, 'LP'), sides = n.kind === 'filing' ? [''] : sale ? ['Buyer', 'Seller'] : ['Borrower', 'Lender'];
-    const say = (p) => `${titleCase(p.name)}${p.tie === 'address' ? `, head officer on ${p.count > 1 ? `${p.count} housing registrations` : 'a housing registration'} filed from that address`
+    const say = (p) => p.tie === 'sister' ? `${titleCase(p.name)}, who signed building applications as owner for ${co(p.for)}${p.count > 2 ? ` and ${p.count - 2} more` : ''}, ${p.count > 1 ? 'companies' : 'a company'} that gave the same address on recorded documents` : `${titleCase(p.name)}${p.tie === 'address' ? `, head officer on ${p.count > 1 ? `${p.count} housing registrations` : 'a housing registration'} filed from that address`
       : p.for ? `, ${/^Signed/.test(p.role) ? 'who signed city filings as owner for' : `${p.role.toLowerCase()} of`} ${co(p.for)}` : `, ${p.role.toLowerCase()}`}${p.tie !== 'address' && my(p.date) ? ` (${my(p.date)})` : ''}`;
     for (const sd of sides) {
       const y = x.parties.find((p) => p.side === sd && !p.person), ppl = x.people.filter((p) => p.tie && (n.kind === 'filing' ? /^(Signed|Head officer|Officer)/.test(p.role) : p.side === sd)).slice(0, 2);
       if (y && y.address && (sd === 'Buyer' || sd === 'Borrower' || ppl.length)) lead.push(`${co(y.name)}, the ${sd.toLowerCase()}, gave its address as ${fixAddr(y.address)}.`);
+      if (y && y.also_address) lead.push(`On its ${y.also_on || 'mortgage'} for the same lot, ${co(y.name)} gave its address as ${fixAddr(y.also_address)}.`);
+      if (y && y.state && (y.state.process_name || y.state.formed)) lead.push(`State records show ${co(y.name)} was ${y.state.formed ? `formed ${my(y.state.formed) || y.state.formed}` : 'registered'}${y.state.process_name ? `, with legal papers going to ${co(y.state.process_name)}${y.state.process_address ? ` at ${fixAddr(y.state.process_address)}` : ''}` : ''}.`);
       if (ppl.length) lead.push(`${n.kind === 'filing' ? 'The filing names' : `On the ${sd.toLowerCase()}'s side, city records name`} ${ppl.map(say).join('; ')}.`);
     }
     if (lead.length && $('#nxlead')) $('#nxlead').innerHTML = `<p>${esc(lead.join(' '))}</p>`;
