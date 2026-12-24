@@ -739,4 +739,9 @@ test('payoffs, loan transfers and condo declarations become stories; a block can
   const before = app.waSpend(); assert.equal(before.cap, 20);
   q("INSERT INTO wa_messages (phone, direction, body) VALUES ('1', 'out', '[template] x')").run();
   assert.equal(app.waSpend().templates, before.templates + 1, 'an alert is counted toward the ceiling');
+  for (let i = 0; i < 640; i++) q("INSERT INTO wa_messages (phone, direction, body) VALUES ('1', 'out', '[template] x')").run();
+  assert.equal(app.waCapOk('template'), true, 'still under the ceiling'); assert.equal(q("SELECT json FROM nyc_cache WHERE key LIKE 'wacap:%'").get().json, '80', 'the admins are told at 80%');
+  for (let i = 0; i < 200; i++) q("INSERT INTO wa_messages (phone, direction, body) VALUES ('1', 'out', '[template] x')").run();
+  assert.equal(app.waCapOk('template'), false, 'nothing is sent past the ceiling'); assert.equal(q("SELECT json FROM nyc_cache WHERE key LIKE 'wacap:%'").get().json, '100');
+  q("DELETE FROM wa_messages WHERE body='[template] x'").run();
 });
