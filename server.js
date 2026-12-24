@@ -149,11 +149,11 @@ setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (h.res
 
 // Emails go through a small queue: a few at a time, with retries, so a deal that matches many buyers does not flood the provider.
 const outbox = []; let sending = 0;
-function sendEmail(to, subject, text, headers) {
+function sendEmail(to, subject, text, headers, html) {
   subject = line(subject, 200);
   if (!CFG.resendKey) { console.log(`[email not sent - no RESEND_API_KEY] to=${line(to)} subject=${subject}\n${text}`); return; }
   if (outbox.length > 20000) { console.error('[email dropped - queue full]', to); return; }
-  outbox.push({ to, subject, text, headers, tries: 0 }); drainOutbox();
+  outbox.push({ to, subject, text, headers, html, tries: 0 }); drainOutbox();
 }
 async function drainOutbox() {
   if (sending >= 2 || !outbox.length) return;
@@ -161,7 +161,7 @@ async function drainOutbox() {
   try {
     const r = await fetch('https://api.resend.com/emails', {
       method: 'POST', headers: { Authorization: `Bearer ${CFG.resendKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: CFG.emailFrom, to: m.to, subject: m.subject, text: m.text, ...(m.headers ? { headers: m.headers } : {}) }), signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ from: CFG.emailFrom, to: m.to, subject: m.subject, text: m.text, ...(m.html ? { html: m.html } : {}), ...(m.headers ? { headers: m.headers } : {}) }), signal: AbortSignal.timeout(15000),
     });
     if ((r.status === 429 || r.status >= 500) && ++m.tries < 4) setTimeout(() => { outbox.push(m); drainOutbox(); }, 2000 * 2 ** m.tries).unref();
     else if (!r.ok) console.error('[email failed]', r.status, await r.text());
@@ -439,6 +439,28 @@ function broadcastDeals() {
   return out;
 }
 // The weekly email: the week's recorded sales and filed plans, with any new deals first. Sent on Tuesdays to people who asked for it.
+// The weekly email as a designed page: the logo, one column, the week's headlines by section, and a sign-up block for deals.
+// Email programs ignore style sheets, so every style sits on its own element. {{STOP}} is replaced with each reader's own link.
+function weeklyHtml(day, sections, intro) {
+  const ink = '#14211b', brand = '#0f3d2e', muted = '#55635b', rule = '#cfd8d2', font = "font-family:Helvetica,Arial,sans-serif;";
+  const item = (r, last) => `<tr><td style="padding:14px 0;${last ? '' : `border-bottom:1px solid ${rule};`}"><a href="${CFG.baseUrl}/news/${r.id}" style="${font}font-size:16px;line-height:1.35;font-weight:bold;color:${ink};text-decoration:none">${h(r.title)}</a></td></tr>`;
+  const section = ([title, rows]) => (rows.length ? `<tr><td style="padding:30px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;font-weight:bold;color:${brand}">${h(title)}</td><td align="right" style="border-top:2px solid ${ink};padding:10px 0 0;${font}font-size:13px;color:${muted}">${rows.length}</td></tr>${rows.map((r, i) => `<tr><td colspan="2"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${item(r, i === rows.length - 1)}</table></td></tr>`).join('')}</table></td></tr>` : '');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><title>${h(CFG.siteName)} weekly</title></head>
+<body style="margin:0;padding:0;background:#ffffff"><div style="display:none;max-height:0;overflow:hidden;opacity:0">${h(intro)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff"><tr><td align="center" style="padding:0 20px">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px">
+<tr><td style="padding:22px 0 14px;border-bottom:1px solid ${ink}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td><a href="${CFG.baseUrl}"><img src="${CFG.baseUrl}/logo-email.png" width="196" height="48" alt="${h(CFG.siteName)}" style="display:block;border:0"></a></td><td align="right" style="${font}font-size:13px;color:${muted}">Week ending ${h(day)}</td></tr></table></td></tr>
+<tr><td style="padding:30px 0 0;${font}font-size:30px;line-height:1.1;font-weight:bold;color:${ink}">This week in New York buildings</td></tr>
+<tr><td style="padding:10px 0 0;${font}font-size:16px;line-height:1.5;color:${muted}">${h(intro)}</td></tr>
+${sections.map(section).join('')}
+<tr><td style="padding:22px 0 0;${font}font-size:14px"><a href="${CFG.baseUrl}/news" style="color:${ink};font-weight:bold">All news</a></td></tr>
+<tr><td style="padding:34px 0 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${brand}"><tr><td style="padding:26px 26px 28px">
+<div style="${font}font-size:22px;line-height:1.2;font-weight:bold;color:#ffffff">Off-market deals, straight to you.</div>
+<div style="padding:8px 0 18px;${font}font-size:15px;line-height:1.5;color:#dfe8e3">We also send buildings for sale that are never advertised, by email or WhatsApp, the day each one is listed. Free.</div>
+<a href="${CFG.baseUrl}/alerts" style="display:inline-block;background:#ffffff;color:${brand};${font}font-size:15px;font-weight:bold;text-decoration:none;padding:12px 20px">Get deal alerts</a></td></tr></table></td></tr>
+<tr><td style="padding:26px 0 34px;${font}font-size:12px;line-height:1.6;color:${muted}">You get this because you asked for the weekly ${h(CFG.siteName)} email. <a href="{{STOP}}" style="color:${muted}">Stop it</a>.${CFG.mailingAddress ? `<br>${h(CFG.siteName)}, ${h(CFG.mailingAddress)}` : ''}</td></tr>
+</table></td></tr></table></body></html>`;
+}
 function weeklyNews() {
   const pick = (kind, n) => q(`SELECT id, title FROM news WHERE kind=? AND ${NEWS_LIVE} AND created_at > datetime('now','-7 days') ORDER BY id DESC LIMIT ?`).all(kind, n);
   const sales = pick('sale', 10), loansN = pick('loan', 10), filings = pick('filing', 10), reports = pick('report', 5);
@@ -449,7 +471,7 @@ function weeklyNews() {
     sales.length ? `SALES\n\n${items(sales)}` : '', loansN.length ? `FINANCING\n\n${items(loansN)}` : '', filings.length ? `FILED PLANS\n\n${items(filings)}` : '', reports.length ? `MONTHLY REPORTS\n\n${items(reports)}` : '',
     `All news: ${CFG.baseUrl}/news`,
     `OFF-MARKET DEALS\n\nWe also send off-market buildings for sale, by email or WhatsApp, the day each one is listed. Free.\nSign up: ${CFG.baseUrl}/alerts`].filter(Boolean);
-  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), sales: sales.length, filings: filings.length };
+  return { subject: `${CFG.siteName} weekly: ${sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : ''}${sales.length && loansN.length ? ', ' : ''}${loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : ''}${(sales.length || loansN.length) && filings.length ? ', ' : ''}${filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''}`.replace(/: , /, ': '), text: parts.join('\n\n\n'), html: weeklyHtml(day, [['Sales', sales], ['Financing', loansN], ['Filed plans', filings], ['Monthly reports', reports]], [sales.length ? `${sales.length} building ${sales.length === 1 ? 'sale' : 'sales'}` : '', loansN.length ? `${loansN.length} ${loansN.length === 1 ? 'loan' : 'loans'}` : '', filings.length ? `${filings.length} filed ${filings.length === 1 ? 'plan' : 'plans'}` : ''].filter(Boolean).join(', ').replace(/, ([^,]*)$/, ' and $1') + ' recorded with the city, from the public record.'), sales: sales.length, filings: filings.length };
 }
 const weeklyReaders = () => q("SELECT * FROM users WHERE disabled=0 AND news_emails=1 AND email NOT LIKE ?").all(`%@${WA_ONLY}`).filter(canEmail);
 function sendWeeklyNews(force) {
@@ -461,7 +483,7 @@ function sendWeeklyNews(force) {
   for (const u of readers) {
     const stop = `${unsubLink(u)}&t=news`;
     sendEmail(u.email, w.subject, `${w.text}\n\n--\nYou get this because you asked for the weekly ${CFG.siteName} email.\nStop it: ${stop}${CFG.mailingAddress ? `\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`,
-      { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+      { 'List-Unsubscribe': `<${stop.replace('/unsubscribe?', '/api/unsubscribe?')}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }, w.html.replace('{{STOP}}', h(stop)));
   }
   q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('newsweekly', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify({ sent_at: now.toISOString(), readers: readers.length }));
   return { sent: readers.length, subject: w.subject };
