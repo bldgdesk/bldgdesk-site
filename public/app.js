@@ -366,6 +366,7 @@ function dealExtras(l) {
   let html = '';
   if (l.status === 'live' && !l.early) {
     const url = `${location.origin}${l.path || `/deals/${l.id}`}`, text = `${l.title}, ${l.city}, ${l.state} (${l.deal_no})`;
+    if (l.wa_post) html += `<fieldset class="form"><legend>WhatsApp post</legend><p id="wapost">${esc(l.wa_post)}</p><p><button class="btn ghost sm" type="button" id="wacopy">Copy post</button> <button class="btn ghost sm" type="button" id="watest">Send to my WhatsApp</button>${l.cover ? ` <a href="${esc(l.cover)}" target="_blank" rel="noopener">Open the photo</a>` : ''}</p></fieldset>`;
     html += `<p class="share small"><span class="muted">Share this deal</span><a href="https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}" target="_blank" rel="noopener">WhatsApp</a><a href="mailto:?subject=${encodeURIComponent(text)}&body=${encodeURIComponent(url)}">Email</a><button type="button" class="linkbtn" id="copylink" data-url="${esc(url)}">Copy link</button>${S.me && (S.me.role === 'admin' || l.access.owner) ? `<button type="button" class="linkbtn" id="copypost" data-post="${esc(`New on ${S.cfg.siteName}\n${l.title}\n${[`${l.city}, ${l.state}`, l.asset_type, money(l.price), l.units ? `${l.units} units` : '', l.cap_rate ? `${l.cap_rate}% cap` : ''].filter(Boolean).join(' | ')}\n\n${String(l.summary || '').slice(0, 280)}\n\nDetails and documents after a short confidentiality agreement:\n${url}`)}">Copy group post</button>` : ''}</p>`;
   }
   if (S.cfg.analyst) {
@@ -384,6 +385,8 @@ function dealExtras(l) {
   room.insertAdjacentHTML('afterend', html);
   const dq = $('#deskq'); if (dq) onSubmit(dq, async (o) => { const r = await api('POST', `/api/listings/${l.id}/ask`, o); if (r.subscribed) store.set('subscribed', '1'); dq.outerHTML = `<p class="note info" role="status"><b>Sent.</b> We will answer by email, usually within one business day.${r.confirm ? ' We also sent a link to confirm your email for deal alerts.' : ''}</p>`; });
   const gp = $('#copypost'); if (gp) gp.onclick = async () => { try { await navigator.clipboard.writeText(gp.dataset.post); toast('Post copied. Paste it into your WhatsApp group.'); } catch { toast(gp.dataset.post); } };
+  const wc = $('#wacopy'); if (wc) wc.onclick = async () => { try { await navigator.clipboard.writeText($('#wapost').textContent); toast('Post copied'); } catch { toast('Select the text and copy it'); } };
+  const wt = $('#watest'); if (wt) wt.onclick = async () => { const x = await api('POST', `/api/admin/listings/${l.id}/wa-test`, {}); toast(x.sent ? `Sent as ${x.how}.` : x.why); };
   const cp = $('#copylink'); if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(cp.dataset.url); toast('Link copied'); } catch { toast(cp.dataset.url); } };
   const f = $('#askf'); if (f) onSubmit(f, async (o) => { const out = $('#askout'); out.textContent = 'Working on it. This takes a few seconds.'; try { out.textContent = (await api('POST', `/api/listings/${l.id}/analyst`, o)).answer; } catch (e) { out.textContent = ''; throw e; } });
 }
