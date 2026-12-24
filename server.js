@@ -803,8 +803,10 @@ const waWindowOpen = (u) => !!u.wa_last_in && u.wa_last_in > new Date(Date.now()
 const priceWords = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(v >= 1e7 ? 1 : 2).replace(/\.?0+$/, '')}M` : v >= 1e3 ? `${Math.round(v / 1e3)}K` : String(v));
 function dealBlurb(l) {
   const kind = String(l.asset_type || 'property').toLowerCase(), first = String(l.summary || '').split(/(?<=[.!?])\s+/)[0] || '';
-  const bits = [`${l.city}, ${l.state} ${l.is_portfolio && l.property_count ? `${l.property_count}-property ${kind} portfolio` : kind}`,
-    l.units ? `${Number(l.units).toLocaleString('en-US')} units` : '', l.sqft ? `${Number(l.sqft).toLocaleString('en-US')} SF` : '', l.year_built ? `Built ${l.year_built}` : '',
+  // The lister's own headline leads when it is short and already says where and what; otherwise place and type do.
+  const head = l.title && l.title.length <= 110 ? String(l.title).replace(/[.!?]+$/, '') : '', said = (re) => re.test(head);
+  const bits = [head || `${l.city}, ${l.state} ${l.is_portfolio && l.property_count ? `${l.property_count}-property ${kind} portfolio` : kind}`, head && !said(new RegExp(String(l.city).replace(/[^A-Za-z ]/g, ''), 'i')) ? `${l.city}, ${l.state}` : '',
+    l.units && !said(/\b(units?|keys?|apartments?|rooms?)\b/i) ? `${Number(l.units).toLocaleString('en-US')} units` : '', l.sqft ? `${Number(l.sqft).toLocaleString('en-US')} SF` : '', l.year_built ? `Built ${l.year_built}` : '',
     l.noi ? `NOI $${priceWords(l.noi)}` : '', l.cap_rate ? `${l.cap_rate}% cap` : '', first && first.length <= 160 ? first.replace(/[.!?]+$/, '') : '',
     l.price ? `Asking $${priceWords(l.price)}` : 'Price on request'].filter(Boolean);
   return `${bits.join('. ')}. ${CFG.baseUrl.replace(/^https?:\/\//, '')}/d/${l.id}`;
@@ -1955,7 +1957,7 @@ const TAGS = [[/walk-up|elevator|apartment/i, 'Multifamily'], [/office/i, 'Offic
 function newsCard(n) {
   let x = null; try { x = n.extra ? JSON.parse(n.extra) : null; } catch { x = null; }
   const amt = (String(n.title).match(/\$[\d.,]+[KMB]\b/) || [''])[0], cls = (x && x.facts && x.facts.class) || '';
-  const tag = n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : n.kind === 'lease' ? 'Ground lease' : n.kind === 'airrights' ? 'Air rights' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
+  const tag = /\((Referee|Receiver)\)/.test(n.title) ? 'Foreclosure sale' : n.kind === 'filing' ? 'Development' : n.kind === 'report' ? 'Market' : n.kind === 'lease' ? 'Ground lease' : n.kind === 'airrights' ? 'Air rights' : ((TAGS.find(([re]) => re.test(cls) || re.test(n.title)) || [])[1] || '');
   const boro = (String(n.title).match(/\b(Manhattan|Brooklyn|Queens|the Bronx|Staten Island)\b/) || [''])[0].replace(/^the /, '');
   const value = amt ? Number(amt.replace(/[$,KMB]/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[amt.slice(-1)] || 1) : 0;
   return { amount: amt, value, tag, place: [(x && x.site && x.site.neighborhood) || '', boro].filter(Boolean).join(', ') };
