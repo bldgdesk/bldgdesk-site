@@ -317,7 +317,7 @@ async function property(bbl, bin) {
   const portfolio = reg.contacts.length ? await part(() => sameOwnerBuildings(reg.contacts, bbl).then((r) => [r])) : { ok: true, rows: [] };
   const motivation = { score, level: score >= 50 ? 'High' : score >= 25 ? 'Moderate' : 'Low', reasons: pts.map(([points, text]) => ({ points, text })) };
   return {
-    motivation, signals, liens: lienRows, litigation, evictions, owner_company: ent.rows[0] || null, owner_is_company: !!(lot && isCompany(lot.owner)),
+    signals, liens: lienRows, litigation, evictions, owner_company: ent.rows[0] || null, owner_is_company: !!(lot && isCompany(lot.owner)),
     bbl: String(bbl), bin: hasBin ? String(bin) : '', ...splitBbl(bbl), borough_name: BORO[String(bbl)[0]], fetched_at: new Date().toISOString(),
     lot, sources: { lot: pluto.ok, documents: docs.ok, dob: dob.ok, ecb: ecb.ok, permits: permits.ok, hpd: hpd.ok, owners: owners.ok, comps: sold.ok, liens: liens.ok, litigation: lit.ok, evictions: evi.ok, company: ent.ok },
     hpd: hpd.rows.slice(0, 100), hpd_open: { A: 0, B: 0, C: 0, I: 0, ...hpd.rows.filter((v) => v.open).reduce((a, v) => ({ ...a, [v.cls]: (a[v.cls] || 0) + 1 }), {}) }, hpd_total: hpd.rows.length,
