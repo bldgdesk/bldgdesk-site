@@ -1622,7 +1622,7 @@ async function refreshRankings() {
   try { const r = await nyc.rankings(); q("INSERT INTO nyc_cache (key, json, fetched_at) VALUES ('rankings', ?, datetime('now','+20 days')) ON CONFLICT(key) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at").run(JSON.stringify(r)); }
   catch (e) { console.error('[rankings]', e.message); } finally { rankingsBusy = false; }
 }
-function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(), r = row ? JSON.parse(row.json) : null; return !r || r.v !== 6 || Date.now() - Date.parse(r.built_at) > 20 * 3600000; }
+function rankingsDue() { const row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get(), r = row ? JSON.parse(row.json) : null; return !r || r.v !== 7 || Date.now() - Date.parse(r.built_at) > 20 * 3600000; }
 // The transactions and loans lists: the latest deeds and mortgages recorded against whole buildings. Rebuilt daily in the background, like the rankings.
 let tapesBusy = false;
 async function refreshTapes() {
@@ -1641,7 +1641,7 @@ route('GET', '/api/nyc/tape/(deeds|loans)', (ctx, which) => {
 });
 route('GET', '/api/nyc/rankings', (ctx) => {
   const u = needNyc(ctx), row = q("SELECT json FROM nyc_cache WHERE key='rankings'").get();
-  if (!row || JSON.parse(row.json).v !== 6) { refreshRankings(); return { building: true }; } // lists built before the companies-only rule are rebuilt, not shown
+  if (!row || JSON.parse(row.json).v !== 7) { refreshRankings(); return { building: true }; } // lists built before the companies-only rule are rebuilt, not shown
   const r = JSON.parse(row.json), paid = u.plan === 'pro' || isAdmin(u), cut = (a) => (paid ? a : a.slice(0, 10));
   return { ...r, lenders: cut(r.lenders), buyers: cut(r.buyers), sellers: cut(r.sellers), full: paid };
 });
@@ -1692,7 +1692,7 @@ route('GET', '/api/nyc/overview', async (ctx) => {
   const order = ['manhattan', 'brooklyn', 'queens', 'bronx', 'staten-island']; boroughs.sort((a, b) => order.indexOf(a.slug) - order.indexOf(b.slug));
   const month = boroughs.map((b) => b.month).sort().pop() || '';
   let rk = {}; try { rk = JSON.parse((q("SELECT json FROM nyc_cache WHERE key='rankings'").get() || {}).json || '{}'); } catch { rk = {}; }
-  if (rk.v !== 6) rk = {};
+  if (rk.v !== 7) rk = {};
   const top5 = (rows) => (rows || []).slice(0, 5).map((x) => ({ name: x.name, count: x.count, volume: x.volume, through: x.through || [] }));
   const fs = q("SELECT json FROM nyc_cache WHERE key='feedstate'").get(), feed = fs ? JSON.parse(fs.json) : {};
   const out = { register_through: feed.register_through || '', checked_at: feed.checked_at || '', month, boroughs: boroughs.map(({ top, ...b }) => b), top_sales: boroughs.filter((b) => b.month === month).flatMap((b) => b.top).sort((a, b) => b.price - a.price).slice(0, 8),
@@ -1907,7 +1907,7 @@ const extraBusy = new Map();
 // a person who bought or borrowed in their own name, or the owner on a filed plan. Names reached only by matching an
 // address stay in the story text, where the basis can be stated.
 function namedHeadline(n, x) {
-  const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) ? titleCase(v) : ''; };
+  const co = (p) => { const m = String((p && p.address) || '').match(/C\/O[:.]?\s*([A-Za-z0-9&'. -]{4,60}?)(?=\s+\d|\s*$|,)/i); const v = m ? m[1].replace(/^(the|attn)\s+/i, '').trim() : ''; return v.length > 3 && nyc.isEntity(v.toUpperCase()) && !nyc.isAdviser(v) ? titleCase(v) : ''; };
   // The firm behind the entity when the record names one, otherwise the party exactly as the document names it.
   // A person goes beside an LLC in a headline only on the strictest evidence the records give: a city filing made in that company's
   // exact name, signed by that person as its owner or officer, within five years of the deal. Parent firms, shared addresses and
@@ -1941,13 +1941,13 @@ async function newsExtra(n) {
   if (!CFG.nycData || !['sale', 'loan', 'filing'].includes(n.kind) || !nyc.validBbl(n.bbl)) return null;
   let old = null; try { old = n.extra ? JSON.parse(n.extra) : null; } catch { old = null; }
   const unnamed = old && n.kind !== 'filing' && !(old.people || []).some((p) => p.side === 'Buyer' || p.side === 'Borrower') && Date.parse(String(n.created_at || '').replace(' ', 'T') + 'Z') > Date.now() - 270 * 86400000;
-  if (old && old.v === 13 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
+  if (old && old.v === 14 && old.at > Date.now() - (unnamed ? 7 : 30) * 86400000) return old; // a new owner's own filings arrive later, so those are looked up again weekly
   if (extraBusy.has(n.id)) return extraBusy.get(n.id);
   const p = (async () => {
     try {
       const x = await nyc.newsExtra(n.bbl, n.kind, n.kind === 'loan' ? loanIds(n.ref)[0] : n.ref);
       if (!x.lat && !x.people.length && !x.parties.length) return old; // the city did not answer; try again on the next view
-      const val = { v: 13, at: Date.now(), ...x }, head = namedHeadline(n, x);
+      const val = { v: 14, at: Date.now(), ...x }, head = namedHeadline(n, x);
       q('UPDATE news SET extra=? WHERE id=?').run(JSON.stringify(val), n.id); if (head) q('UPDATE news SET title=? WHERE id=?').run(head, n.id);
       return val;
     } catch (e) { console.error('[news extra]', n.id, e.message); return old; } finally { extraBusy.delete(n.id); }
@@ -2349,7 +2349,7 @@ if (require.main === module) {
   };
   hourly(); setInterval(hourly, 3600000).unref();
     // New stories get their photo position, facts and names without anyone opening them: a few every ten minutes.
-    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":13,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
+    setInterval(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":14,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 4`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 600000).unref();
     // Every ten minutes, ask the city how far its feeds reach. The moment one moves, rebuild the lists and write the news from it.
     let feedBusy = false;
     const watchFeeds = async () => {
@@ -2364,7 +2364,7 @@ if (require.main === module) {
     };
     watchFeeds(); setInterval(watchFeeds, 600000).unref();
     setTimeout(() => refreshLoansNews().catch((e) => console.error(e)), 20000).unref();
-    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":13,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
+    setTimeout(async () => { try { for (const n of q(`SELECT * FROM news WHERE kind IN ('sale','loan','filing') AND bbl != '' AND (extra IS NULL OR extra = '' OR extra NOT LIKE '{"v":14,%') AND ${NEWS_LIVE} ORDER BY id DESC LIMIT 120`).all()) await newsExtra(n); } catch (e) { console.error('[news extra]', e.message); } }, 45000).unref();
     try { const byDoc = new Map((((tape('MTGE') || {}).rows) || []).map((r) => [r.doc_id, r.bbl])); for (const n of q("SELECT id, ref FROM news WHERE kind='loan' AND (bbl IS NULL OR bbl='')").all()) { const b = byDoc.get(String(n.ref).replace(/^loan:/, '')); if (b && nyc.validBbl(b)) q('UPDATE news SET bbl=? WHERE id=?').run(b, n.id); } } catch (e) { console.error('[loan lots]', e.message); }
   process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
   process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
