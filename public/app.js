@@ -1371,12 +1371,13 @@ document.addEventListener('submit', async (e) => {
     const box = document.createElement('div'); box.className = 'capdone'; box.setAttribute('role', 'status'); box.innerHTML = captureDone(r); (f.closest('.pick') || f).replaceWith(box);
   } catch (err) { toast(err.message, true); inp.setAttribute('aria-invalid', 'true'); inp.focus(); btn.disabled = false; }
 });
-document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('[data-wajoin]')) store.set('subscribed', '1'); });
+document.addEventListener('click', (e) => { if (!e.target.closest) return; if (e.target.closest('[data-wajoin]')) store.set('subscribed', '1'); const off = e.target.closest('[data-bandoff]'); if (off) { store.set('bandOff', String(Date.now())); off.closest('.cta-band').remove(); } });
 function alertsBand(source = 'band', slim = false) {
   const wa = S.cfg.whatsapp;
   // Away from the home page the invitation is one quiet line, so it never competes with what the page is for.
   if (slim) {
     if (!S.me) return store.get('subscribed') ? '' : `<p class="cta-slim"><span>New off-market deals${wa ? ' by email or WhatsApp' : ' by email'}, the day they are listed.</span> <a href="/alerts">Get deal alerts</a></p>`;
+    if (Date.now() - Number(store.get('bandOff') || 0) < 14 * 86400000) return '';
     if (wa && !S.me.whatsapp) return '<p class="cta-slim"><span>Get new deals on WhatsApp the moment they are listed.</span> <a href="/alerts">Connect WhatsApp</a></p>';
     if (!S.me.deal_emails) return '<p class="cta-slim"><span>New-deal emails are off.</span> <a href="/alerts">Turn them on</a></p>';
     return '';
@@ -1384,8 +1385,11 @@ function alertsBand(source = 'band', slim = false) {
   if (!S.me) return store.get('subscribed')
     ? `<div class="cta-band"><span><b>You are on the list.</b> New deals reach your inbox the day they are listed.</span><a class="btn ghost" href="/alerts">${wa ? 'Add WhatsApp' : 'Manage alerts'}</a></div>`
     : `<div class="cta-band dark"><span><b>Get each new deal the day it is listed.</b> ${wa ? 'By email, and on WhatsApp in one tap. Free.' : 'By email. Free.'}</span>${captureForm(source)}</div>`;
-  if (wa && !S.me.whatsapp) return '<div class="cta-band dark"><span><b>Get new deals on WhatsApp.</b> One tap to connect. Deals reach your phone the moment they are listed.</span><a class="btn inv" href="/alerts">Connect WhatsApp</a></div>';
-  if (!S.me.deal_emails) return '<div class="cta-band"><span><b>New-deal emails are off.</b> Turn them on to hear about every deal.</span><a class="btn" href="/alerts">Turn on emails</a></div>';
+  // A member can put the invitation away; it comes back after two weeks.
+  if (Date.now() - Number(store.get('bandOff') || 0) < 14 * 86400000) return '';
+  const later = '<button type="button" class="linkbtn small" data-bandoff>Not now</button>';
+  if (wa && !S.me.whatsapp) return `<div class="cta-band dark"><span><b>Get new deals on WhatsApp.</b> One tap to connect. Deals reach your phone the moment they are listed.</span><span class="acts"><a class="btn inv" href="/alerts">Connect WhatsApp</a>${later}</span></div>`;
+  if (!S.me.deal_emails) return `<div class="cta-band"><span><b>New-deal emails are off.</b> Turn them on to hear about every deal.</span><span class="acts"><a class="btn" href="/alerts">Turn on emails</a>${later}</span></div>`;
   return '';
 }
 let alertsPoll = null;

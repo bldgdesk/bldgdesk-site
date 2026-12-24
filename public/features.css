@@ -201,3 +201,5 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .form>p+p.hint{margin-top:12px}
 .cta-slim{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;max-width:none;margin:0 0 24px;padding:10px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);font-size:.9375rem} .cta-slim span{color:var(--muted)} .cta-slim a{font-weight:600}
 .hero{align-items:start;padding-top:8px} .hero>div:last-child>p:first-child{margin-top:6px}
+.cta-band>.acts{flex:none;display:flex;align-items:center;gap:16px} .cta-band.dark .acts .linkbtn{color:#fff}
+@media screen and (max-width:860px){ .cta-band>.acts{flex:1 1 100%;flex-wrap:wrap;justify-content:center} }
