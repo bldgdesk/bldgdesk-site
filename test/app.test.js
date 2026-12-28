@@ -770,3 +770,27 @@ test('a management company at a care-of address leads a headline only when a sec
   assert.match(app.namedHeadline(n, party('C/O BRICK MANAGEMENT CORP, 1 MAIN ST, NEW YORK, NY', { also_address: 'C/O BRICK MANAGEMENT CORP, 1 MAIN ST' })), /^Brick Management Corp buys/);
   assert.match(app.namedHeadline(n, { ...party('C/O BRICK MANAGEMENT CORP, 1 MAIN ST, NEW YORK, NY'), registration: { owner: 'Brick Management Corp', officers: [] } }), /^Brick Management Corp buys/);
 });
+
+test('an unconfirmed email is reminded once a day for a week, then left alone', () => {
+  const { db } = app, q = (s) => db.prepare(s);
+  const id = Number(q("INSERT INTO users (email, name, pass_hash, role, email_verified, created_at) VALUES ('late@example.com','Late','x','buyer',0, datetime('now','-3 days'))").run().lastInsertRowid);
+  const mine = (list) => list.filter((x) => x === id).length, t0 = Date.now();
+  assert.equal(mine(app.nudgeUnverified(new Date(t0), true)), 1);
+  assert.equal(mine(app.nudgeUnverified(new Date(t0 + 3600000), true)), 0); // not twice in a day
+  for (let d = 1; d <= 6; d++) assert.equal(mine(app.nudgeUnverified(new Date(t0 + d * 86400000), true)), 1);
+  assert.equal(mine(app.nudgeUnverified(new Date(t0 + 8 * 86400000), true)), 0); // seven sent: no more
+  assert.equal(q('SELECT verify_nudges n FROM users WHERE id=?').get(id).n, 7);
+  q('UPDATE users SET email_verified=1, verify_nudges=0, verify_nudged_at=NULL WHERE id=?').run(id);
+  assert.equal(mine(app.nudgeUnverified(new Date(t0 + 9 * 86400000), true)), 0); // confirmed: never
+  q('DELETE FROM users WHERE id=?').run(id);
+});
+
+test('a connected member who writes JOIN again is sent what is on the desk', async () => {
+  const { db } = app, q = (s) => db.prepare(s);
+  const id = Number(q("INSERT INTO users (email, name, pass_hash, role, email_verified, wa_phone, wa_optin_at) VALUES ('again@example.com','Again','x','buyer',1,'15550001234', datetime('now','-5 days'))").run().lastInsertRowid);
+  await app.waInbound({ from: '15550001234', id: 'wamid.again1', type: 'text', text: { body: 'Join' } });
+  const out = q("SELECT body FROM wa_messages WHERE user_id=? AND direction='out' ORDER BY id DESC LIMIT 1").get(id);
+  assert.ok(out && /^You're connected/.test(out.body), out && out.body);
+  assert.ok(!/with the .* team/.test(out.body));
+  q('DELETE FROM wa_messages WHERE user_id=?').run(id); q('DELETE FROM users WHERE id=?').run(id);
+});
