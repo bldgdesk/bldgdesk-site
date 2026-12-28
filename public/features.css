@@ -260,3 +260,8 @@ details.ask{margin-top:18px;border-top:1px solid var(--rule);padding-top:12px} d
 .ch-key{display:inline-block;width:14px;height:3px;margin:0 6px 3px 12px;vertical-align:middle} .ch-key:first-child{margin-left:0}
 .rentfind{margin:18px 0 26px;max-width:640px} .rentfind label{display:block;font-weight:600;margin:0 0 6px} .rentfind input{flex:1 1 260px;min-width:0}
 .aerials figure{margin:0;flex:0 0 auto} .aerials figcaption{margin-top:4px}
+
+details.fold{margin:0;border-top:1px solid var(--ink);padding:14px 0}details.fold>summary{font-family:var(--display);font-stretch:75%;font-size:1.375rem;font-weight:700;text-decoration:none;width:auto}details.fold[open]>summary{margin-bottom:14px}details.fold fieldset>legend{display:none}details.fold>summary .tag{margin-left:8px}
+.review{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px 32px;padding:16px 0;border-top:1px solid var(--ink)}.review p{margin:0 0 4px}.review .rt{font-weight:600;font-size:17px}.review .ra{display:grid;gap:10px;align-content:start;min-width:260px}
+.review-bar{display:flex;flex-wrap:wrap;gap:12px 24px;justify-content:space-between;align-items:center}
+@media(max-width:700px){.review{grid-template-columns:1fr}}
