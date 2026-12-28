@@ -165,6 +165,7 @@ function open(dataDir) {
     kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   `);
+  addCol('users', 'verify_nudged_at', 'TEXT'); addCol('users', 'verify_nudges', 'INTEGER NOT NULL DEFAULT 0');
   addCol('users', 'deal_emails', 'INTEGER NOT NULL DEFAULT 1'); addCol('users', 'unsub_key', "TEXT DEFAULT ''");
   // Deals that were already live when this column arrived are marked as announced, so members are not emailed about old deals.
   if (addCol('listings', 'broadcast_at', 'TEXT')) db.exec("UPDATE listings SET broadcast_at=datetime('now') WHERE published_at IS NOT NULL");

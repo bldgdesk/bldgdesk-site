@@ -213,6 +213,20 @@ function useTotp(u, code) {
   q('UPDATE users SET totp_last_step=? WHERE id=?').run(step, u.id); return true;
 }
 const dropOtherSessions = (ctx, userId) => q('DELETE FROM sessions WHERE user_id=? AND token_hash != ?').run(userId, sha(cookies(ctx.req).sid || ''));
+// A person who has not confirmed their email gets no deal emails. They are reminded once a day, in working hours New York time, for a week;
+// then the reminders stop, since an address nobody confirms may belong to someone else.
+const NUDGE_MAX = 7;
+function nudgeUnverified(now, force) {
+  const at = now || new Date(), hour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hour12: false }).format(at)) % 24, out = [];
+  if (!force && (!CFG.requireVerified || hour < 9 || hour >= 18)) return out;
+  const iso = (ms) => new Date(at.getTime() - ms).toISOString().slice(0, 19).replace('T', ' ');
+  for (const u of q("SELECT * FROM users WHERE email_verified=0 AND disabled=0 AND email NOT LIKE '%@whatsapp.invalid' AND created_at < ? AND (verify_nudged_at IS NULL OR verify_nudged_at < ?) AND verify_nudges < ? ORDER BY id LIMIT 100").all(iso(20 * 3600000), iso(23 * 3600000), NUDGE_MAX)) {
+    const n = (u.verify_nudges || 0) + 1, last = n >= NUDGE_MAX;
+    sendEmail(u.email, `${CFG.siteName}: confirm your email to get new deals`, `You signed up for ${CFG.siteName}, but this email address has not been confirmed, so new deals are not reaching your inbox.\n\nConfirm it here:\n\n${CFG.baseUrl}/verify?token=${makeToken(u.id, 'verify', 72)}\n\n${last ? 'This is the last reminder.' : `We will remind you once a day for ${NUDGE_MAX - n} more ${NUDGE_MAX - n === 1 ? 'day' : 'days'}.`} If you did not sign up, ignore this email and the reminders will stop on their own.${CFG.mailingAddress ? `\n\n${CFG.siteName}, ${CFG.mailingAddress}` : ''}`);
+    q('UPDATE users SET verify_nudged_at=?, verify_nudges=? WHERE id=?').run(iso(0), n, u.id); out.push(u.id);
+  }
+  return out;
+}
 function sendVerification(u, why) {
   sendEmail(u.email, `${CFG.siteName}: confirm your email`, `Confirm your email to ${why || 'finish setting up your account'}:\n\n${CFG.baseUrl}/verify?token=${makeToken(u.id, 'verify', 72)}\n\nIf you did not ask for this, ignore this email and nothing more will be sent.`);
 }
@@ -814,7 +828,7 @@ const waName = (u) => u.name || (String(u.email).endsWith(`@${WA_ONLY}`) ? `What
 const WA_CAP = Number(env('WA_MONTHLY_CAP', '20')), WA_RATE = { template: Number(env('WA_TEMPLATE_RATE', '0.025')), reply: Number(env('WA_REPLY_RATE', '0.0034')) };
 function waSpend() {
   const c = (w) => q(`SELECT COUNT(*) c FROM wa_messages WHERE direction='out' AND body ${w} AND created_at >= date('now','start of month')`).get().c;
-  const templates = c("LIKE '[template]%'"), replies = c("NOT LIKE '[template]%' AND body NOT LIKE '[refused%'");
+  const templates = c("LIKE '[template]%'"), replies = c("NOT LIKE '[template]%' AND body NOT LIKE '[refused%' AND body NOT LIKE '[not delivered]%'");
   return { template_set: wa.hasTemplate(), templates, replies, spent: Math.round((templates * WA_RATE.template + replies * WA_RATE.reply) * 100) / 100, cap: WA_CAP };
 }
 // The admins are told once at 80% of the ceiling and once when it is reached. Members are told nothing.
@@ -944,6 +958,12 @@ async function waInbound(m) {
   }
   q("UPDATE users SET wa_last_in=datetime('now') WHERE id=?").run(u.id); u = q('SELECT * FROM users WHERE id=?').get(u.id);
   const word = text.toUpperCase().replace(/[^A-Z]/g, '');
+  // A member who is already connected and writes JOIN or DEALS is asking what there is: alerts are switched on and the live deals are sent.
+  if (['JOIN', 'DEALS', 'SUBSCRIBE'].includes(word)) {
+    if (!u.wa_optin_at) q("UPDATE users SET wa_optin_at=datetime('now') WHERE id=?").run(u.id);
+    const live = q("SELECT * FROM listings WHERE status='live' AND deleted_at IS NULL ORDER BY COALESCE(public_at, published_at) DESC LIMIT 20").all().filter((l) => canSeeEarly(l, u)).map((l) => dealBlurb(l)).filter((t) => !waSealed(t, null)).slice(0, 3);
+    return waSay(u, phone, live.length ? `You're connected, and new deals arrive here the day they are listed. On the desk now:\n\n${live.join('\n\n')}\n\nType STOP to turn this off.` : `You're connected. Nothing is on the desk right now; new deals arrive here the day they are listed. Type STOP to turn this off.`);
+  }
   if (['STOP', 'UNSUBSCRIBE', 'CANCEL'].includes(word)) { q('UPDATE users SET wa_optin_at=NULL WHERE id=?').run(u.id); return waSay(u, phone, `Done. ${CFG.siteName} will not send you deals on WhatsApp. Type START to turn them back on.`); }
   if (word === 'START') { q("UPDATE users SET wa_optin_at=datetime('now') WHERE id=?").run(u.id); return waSay(u, phone, 'New deals are back on. Type STOP any time.'); }
   if (['TEAM', 'HUMAN', 'AGENT', 'PERSON'].includes(word)) { waHandoff(u, 'Asked for a person'); return waSay(u, phone, `I've passed this to the ${CFG.siteName} team. Someone will follow up here or by email.`); }
@@ -983,6 +1003,14 @@ route('POST', '/api/whatsapp/webhook', async (ctx) => {
   let ev; try { ev = JSON.parse(raw.toString('utf8')); } catch { bad('Bad event.'); }
   const msgs = [];
   for (const e of (ev && ev.entry) || []) for (const c of e.changes || []) for (const m of (c.value && c.value.messages) || []) msgs.push(m);
+  // WhatsApp reports a message it accepted but could not deliver. That is written to the log, so the admin page shows it.
+  try {
+    for (const e of (ev && ev.entry) || []) for (const c of e.changes || []) for (const st of (c.value && c.value.statuses) || []) {
+      if (st.status !== 'failed') continue;
+      const phone = String(st.recipient_id || '').replace(/\D/g, ''), u = phone ? q('SELECT id FROM users WHERE wa_phone=?').get(phone) : null, er = (st.errors || [])[0] || {};
+      if (u) waOut(u.id, phone, `[not delivered] WhatsApp could not deliver a message: ${str(er.title || er.message || 'no reason given', 200)}${er.code ? ` (code ${Number(er.code)})` : ''}`);
+    }
+  } catch (e2) { console.error('[whatsapp status]', e2.message); }
   // Answer Meta at once and do the work afterwards; a slow reply makes Meta send the event again.
   setImmediate(async () => { for (const m of msgs.slice(0, 20)) { try { await waInbound(m); } catch (e) { console.error('[whatsapp inbound]', e); } } });
   return { ok: true };
@@ -1619,6 +1647,7 @@ route('PATCH', '/api/admin/users/(\\d+)', async (ctx, id) => {
     if (uid === admin.id && b.role !== 'admin') bad('You cannot remove your own admin access.');
     q('UPDATE users SET role=? WHERE id=?').run(b.role, uid);
   }
+  if (b.resend_verify) { const t = q('SELECT * FROM users WHERE id=?').get(uid) || bad('That account was not found.', 404); if (t.email_verified) bad('That email is already confirmed.'); if (t.email.endsWith('@whatsapp.invalid')) bad('That account has no email address.'); rateLimit(`reverify:${uid}`, 5, 86400000); sendVerification(t, `start getting new ${CFG.siteName} deals`); }
   if (b.reset_totp) q("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_step=0 WHERE id=?").run(uid);
   if (b.pof_verified !== undefined) q('UPDATE users SET pof_verified=? WHERE id=?').run(b.pof_verified ? 1 : 0, uid);
   if (b.disabled !== undefined) {
@@ -2774,6 +2803,7 @@ if (require.main === module) {
     q("DELETE FROM nyc_cache WHERE fetched_at < datetime('now','-30 days')").run(); q("DELETE FROM nyc_views WHERE day < date('now','-2 days')").run();
     try { expireListings(); } catch (e) { console.error(e); }
     try { broadcastDeals(); } catch (e) { console.error(e); }
+    try { nudgeUnverified(); } catch (e) { console.error('[confirm reminder]', e); }
     sendDigests().catch((e) => console.error(e));
     try { sendWeeklyNews(); } catch (e) { console.error('[weekly]', e); }
     try { sendRecordsNews(); } catch (e) { console.error('[records email]', e); }
@@ -2813,4 +2843,4 @@ if (require.main === module) {
   process.on('SIGTERM', () => { server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); }); setTimeout(() => process.exit(0), 10000).unref(); });
   server.listen(CFG.port, () => console.log(`${CFG.siteName} running at http://localhost:${CFG.port}`));
 }
-module.exports = { eventNews, waSpend, waCapOk, recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
+module.exports = { nudgeUnverified, eventNews, waSpend, waCapOk, recordsNews, sendRecordsNews, namedHeadline, refreshLoansNews, loanArticle, refreshTapes, sendWeeklyNews, weeklyNews, building, dealPath, applyPending, refreshFilingsNews, filingArticle, identifies, checkWatches, refreshBoroughReports, refreshSalesNews, saleArticle, broadcastDeals, waInbound, refreshRankings, checkFeeds, db, CFG, server, hashPassword, verifyStripe, publish, ASSET_TYPES, STATES, totp, totpCheck, expireListings, sendDigests, makeToken, backfill, ensureAdmin };
