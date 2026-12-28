@@ -626,6 +626,9 @@ async function newsExtra(bbl, kind, docId) {
     if (kind === 'sale' && p.source === 'Housing registration' && p.date < docDate && (!deal.prior_sale || p.date >= deal.prior_sale.date) && cos.some((y) => y.side === 'Seller')) { p.tie = 'lot'; p.side = 'Seller'; }
   }
   for (const side of kind === 'loan' ? ['Borrower', 'Lender'] : kind === 'sale' ? ['Buyer', 'Seller'] : []) {
+    // A lender is never given a person this way. Its address is an office tower or a servicer's, and whoever else files from there
+    // has nothing to do with the loan.
+    if (side === 'Lender') continue;
     const y = cos.find((c) => c.side === side); if (!y || !y.address || people.some((p) => p.side === side)) continue;
     const via = (y.address.match(/C\/O[:.]?\s*([^,]{4,60})/i) || String(y.also_address || '').match(/C\/O[:.]?\s*([^,]{4,60})/i) || [])[1];
     if (via && !isAdviser(via)) {
@@ -634,7 +637,7 @@ async function newsExtra(bbl, kind, docId) {
       if (people.some((p) => p.side === side)) continue;
     }
     const seg = y.address.toUpperCase().split(',').map((t) => t.trim()).find((t) => /^\d/.test(t)) || '', zip = (y.address.match(/\b(\d{5})(?:-?\d{4})?\s*$/) || [])[1];
-    const house = (seg.match(/^(\d+(?:-\d+)?)\b/) || [])[1], rest = seg.replace(/^\S+\s+/, ''), suite = (rest.match(/\b(?:SUITE|STE\.?|APT\.?|UNIT|RM|ROOM|FL|FLOOR|#)\s*#?\s*([A-Z0-9-]+)/) || [])[1] || '';
+    const house = (seg.match(/^(\d+(?:-\d+)?)\b/) || [])[1], rest = seg.replace(/^\S+\s+/, ''), whole = y.address.toUpperCase(), suite = (whole.match(/\b(?:SUITE|STE\.?|APT\.?|UNIT|RM|ROOM|FL|FLOOR|#)\s*#?\s*([A-Z0-9-]+)/) || whole.match(/\b(\d+)(?:ST|ND|RD|TH)?\s+(?:FLOOR|FL)\b/) || [])[1] || '';
     const key = (rest.match(/\b(\d+)(?:ST|ND|RD|TH)?\b/) || [])[1] || (rest.split(' ').find((w) => w.length >= 5 && !/^(NORTH|SOUTH|STREET|AVENUE|SUITE|FLOOR)$/.test(w)) || '');
     if (!house || !zip || !key) continue;
     // An address that is the building itself says nothing about who is behind the company: the registrations and companies found
@@ -642,7 +645,11 @@ async function newsExtra(bbl, kind, docId) {
     { const own = same(L && L.address); if (own && own.startsWith(`${house} `) && own.includes(key)) continue; }
     const rows = await part(() => soda(DS.hpdcontacts, { $select: 'firstname,lastname,businessapartment', $where: `businesshousenumber='${house}' AND businesszip like '${zip}%' AND upper(businessstreetname) like '%${key.replace(/'/g, '')}%' AND type in ('HeadOfficer','IndividualOwner','Officer')`, $limit: '200' }));
     const flat = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(SUITE|STE|APT|UNIT|RM|FL|FLOOR)/, ''), tally = new Map();
-    for (const r of rows || []) { if (suite && flat(r.businessapartment) !== flat(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
+    // The suite or floor has to agree. Where the company gave none, the address counts only when everyone registered there shares one office.
+    const apt = (t) => String(t || '').toUpperCase().replace(/\b(SUITE|STE|APT|UNIT|RM|ROOM|FL|FLOOR)\b/g, ' ').replace(/(\d+)(ST|ND|RD|TH)\b/g, '$1').replace(/[^A-Z0-9]/g, '');
+    const offices = new Set((rows || []).map((r) => apt(r.businessapartment)).filter(Boolean));
+    if (!suite && offices.size > 1) continue;
+    for (const r of rows || []) { if (suite && apt(r.businessapartment) !== apt(suite)) continue; const nm = person(r.firstname, r.lastname); if (!nm || isEntity(nm.toUpperCase())) continue; tally.set(nm.toUpperCase(), { name: nm, count: ((tally.get(nm.toUpperCase()) || {}).count || 0) + 1 }); }
     if (tally.size && (suite || tally.size <= 3)) {
       for (const t of [...tally.values()].sort((a2, b2) => b2.count - a2.count).slice(0, 2).reverse()) people.unshift({ name: t.name, role: `Head officer on ${t.count === 1 ? 'a housing registration' : `${t.count} housing registrations`} at the ${side.toLowerCase()}'s address`, for: '', source: 'Housing registration', date: '', tie: 'address', side, count: t.count });
       continue;
@@ -655,7 +662,7 @@ async function newsExtra(bbl, kind, docId) {
     const SKIPCO = /\b(BANK|MORTGAGE|N\.?A\.?|TITLE|ABSTRACT|ESCROW|TRUST CO|CREDIT UNION|LENDING|FUNDING|CAPITAL ONE|P\.?L\.?L\.?C|L\.?L\.?P|ESQ|LAW|ATTORNEY)\b/, sisters = new Set(), me = same(y.name);
     for (const r of near || []) {
       const nm = tidy(r.name).toUpperCase(); if (!nm || !isEntity(nm) || SKIPCO.test(nm) || isAdviser(nm) || parties.some((q) => same(q.name) === same(nm))) continue; // never the other side of this deal
-      if (suite && !flat(`${r.address_1 || ''} ${r.address_2 || ''}`).includes(flat(suite))) continue;
+      if (suite && (flat(suite).length < 2 || !flat(`${r.address_1 || ''} ${r.address_2 || ''}`).includes(flat(suite)))) continue;
       sisters.add(nm);
     }
     if (!sisters.size || sisters.size > 12) continue;
