@@ -41,6 +41,9 @@ CFG.proxyHops = Math.max(1, Number(env('TRUSTED_PROXY_HOPS', '1')));
 CFG.secureCookie = CFG.prod || CFG.baseUrl.startsWith('https:');
 CFG.googleId = env('GOOGLE_CLIENT_ID'); CFG.googleSecret = env('GOOGLE_CLIENT_SECRET');
 CFG.requireVerified = env('REQUIRE_VERIFIED_EMAIL', CFG.resendKey ? '1' : '0') === '1';
+// Whether an address must be confirmed before deal alerts, the weekly email and notices are sent to it. Off: people forget to confirm
+// and then hear nothing. Signing a confidentiality agreement and listing a deal still wait for a confirmed email (REQUIRE_VERIFIED_EMAIL).
+CFG.confirmForEmail = CFG.requireVerified && env('CONFIRM_BEFORE_EMAILS', '0') === '1';
 const LISTING_TERMS_VERSION = '2026-12.2';
 const NDA_VERSION = '2026-12.2';
 const ASSET_TYPES = ['Multifamily', 'Mixed-use', 'Retail', 'Office', 'Industrial', 'Hospitality', 'Self-storage', 'Land / development', 'Single-family portfolio', 'Other'];
@@ -168,7 +171,7 @@ async function drainOutbox() {
   } catch (e) { if (++m.tries < 4) setTimeout(() => { outbox.push(m); drainOutbox(); }, 2000 * 2 ** m.tries).unref(); else console.error('[email failed]', e.message); }
   sending--; setTimeout(drainOutbox, 350).unref();
 }
-const canEmail = (u) => !!u && !u.disabled && (!CFG.requireVerified || !!u.email_verified);
+const canEmail = (u) => !!u && !u.disabled && !String(u.email || '').endsWith('@whatsapp.invalid') && (!CFG.confirmForEmail || !!u.email_verified);
 function notify(userId, listingId, kind, body, email, path, more) {
   body = line(body, 400);
   q('INSERT INTO notifications (user_id, listing_id, kind, body) VALUES (?,?,?,?)').run(userId, listingId, kind, body);
@@ -218,7 +221,7 @@ const dropOtherSessions = (ctx, userId) => q('DELETE FROM sessions WHERE user_id
 const NUDGE_MAX = 7;
 function nudgeUnverified(now, force) {
   const at = now || new Date(), hour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hour12: false }).format(at)) % 24, out = [];
-  if (!force && (!CFG.requireVerified || hour < 9 || hour >= 18)) return out;
+  if (!force && (!CFG.confirmForEmail || hour < 9 || hour >= 18)) return out;
   const iso = (ms) => new Date(at.getTime() - ms).toISOString().slice(0, 19).replace('T', ' ');
   for (const u of q("SELECT * FROM users WHERE email_verified=0 AND disabled=0 AND email NOT LIKE '%@whatsapp.invalid' AND created_at < ? AND (verify_nudged_at IS NULL OR verify_nudged_at < ?) AND verify_nudges < ? ORDER BY id LIMIT 100").all(iso(20 * 3600000), iso(23 * 3600000), NUDGE_MAX)) {
     const n = (u.verify_nudges || 0) + 1, last = n >= NUDGE_MAX;
@@ -559,7 +562,7 @@ function expireListings() {
 }
 async function sendDigests() {
   let sent = 0;
-  for (const u of q("SELECT * FROM users WHERE disabled=0 AND (? = 0 OR email_verified=1) AND (last_digest_at IS NULL OR last_digest_at < datetime('now','-7 days')) AND id IN (SELECT user_id FROM criteria WHERE alerts=1)").all(CFG.requireVerified ? 1 : 0)) {
+  for (const u of q("SELECT * FROM users WHERE disabled=0 AND (? = 0 OR email_verified=1) AND (last_digest_at IS NULL OR last_digest_at < datetime('now','-7 days')) AND id IN (SELECT user_id FROM criteria WHERE alerts=1)").all(CFG.confirmForEmail ? 1 : 0)) {
     const boxes = q('SELECT * FROM criteria WHERE user_id=? AND alerts=1').all(u.id);
     const fresh = q("SELECT * FROM listings WHERE status='live' AND published_at > datetime('now','-7 days') AND owner_id != ?").all(u.id)
       .filter((l) => canSeeEarly(l, u) && boxes.some((c) => matches(c, l)));
@@ -746,17 +749,17 @@ function subscribe(ctx, email, source, news) {
   if (ex && !ex.lite) return { member: true };
   if (ex) {
     const mine = subUser(ctx);
-    if (!ex.email_verified && CFG.requireVerified) { rateLimit(`sub-acct:${email}`, 3, 3600000); sendVerification(ex, `start getting new ${CFG.siteName} deals`); }
+    if (!ex.email_verified && CFG.confirmForEmail) { rateLimit(`sub-acct:${email}`, 3, 3600000); sendVerification(ex, `start getting new ${CFG.siteName} deals`); }
     const own = !!mine && mine.id === ex.id; if (news && own) q('UPDATE users SET news_emails=1 WHERE id=?').run(ex.id);
-    return { u: ex, confirm: CFG.requireVerified && !ex.email_verified, own };
+    return { u: ex, confirm: CFG.confirmForEmail && !ex.email_verified, own };
   }
   const key = crypto.randomBytes(24).toString('hex');
   const id = Number(q("INSERT INTO users (email, pass_hash, name, role, email_verified, ref_code, lite, lite_key, source, news_emails) VALUES (?,?, '', 'buyer', ?, ?, 1, ?, ?, ?)")
     .run(email, hashPassword(crypto.randomBytes(24).toString('hex')), CFG.requireVerified ? 0 : 1, crypto.randomBytes(4).toString('hex'), sha(key), line(source, 40), news ? 1 : 0).lastInsertRowid);
   const u = q('SELECT * FROM users WHERE id=?').get(id);
-  if (CFG.requireVerified) sendVerification(u, news ? `start getting the weekly ${CFG.siteName} email` : `start getting new ${CFG.siteName} deals`);
+  if (CFG.confirmForEmail) sendVerification(u, news ? `start getting the weekly ${CFG.siteName} email` : `start getting new ${CFG.siteName} deals`);
   ctx.res.setHeader('Set-Cookie', `sub=${key}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${CFG.secureCookie ? '; Secure' : ''}`);
-  return { u, confirm: CFG.requireVerified, own: true };
+  return { u, confirm: CFG.confirmForEmail, own: true };
 }
 route('POST', '/api/subscribe', async (ctx) => {
   rateLimit(`sub:${ctx.ip}`, 8, 3600000);
@@ -766,7 +769,7 @@ route('POST', '/api/subscribe', async (ctx) => {
   if (r.member) return { ok: true, member: true };
   return { ok: true, confirm: r.confirm, email, news: !!b.news, whatsapp: r.own && !r.u.wa_phone ? waJoin(r.u) : null };
 });
-route('GET', '/api/subscribe', (ctx) => { const u = subUser(ctx); return u ? { subscribed: true, email: u.email, news: !!u.news_emails, confirmed: !!u.email_verified || !CFG.requireVerified, whatsapp: !!u.wa_phone && !!u.wa_optin_at } : { subscribed: false }; });
+route('GET', '/api/subscribe', (ctx) => { const u = subUser(ctx); return u ? { subscribed: true, email: u.email, news: !!u.news_emails, confirmed: !!u.email_verified || !CFG.confirmForEmail, whatsapp: !!u.wa_phone && !!u.wa_optin_at } : { subscribed: false }; });
 route('POST', '/api/subscribe/news', async (ctx) => { const u = subUser(ctx) || bad('Enter your email first.', 401); q('UPDATE users SET news_emails=? WHERE id=?').run((await readJson(ctx.req)).on === false ? 0 : 1, u.id); return { ok: true }; });
 route('POST', '/api/subscribe/whatsapp', (ctx) => { const u = subUser(ctx) || bad('Enter your email first.', 401); rateLimit(`wacode:${u.id}`, 10, 3600000); return { whatsapp: waJoin(u) }; });
 
@@ -972,8 +975,8 @@ async function waInbound(m) {
     const em = text.trim().toLowerCase();
     if (q('SELECT 1 FROM users WHERE email=?').get(em)) return waSay(u, phone, `That email already gets ${CFG.siteName} deals or has an account. You're all set here on WhatsApp.`);
     q('UPDATE users SET email=?, deal_emails=1, email_verified=? WHERE id=?').run(em, CFG.requireVerified ? 0 : 1, u.id);
-    if (CFG.requireVerified) sendVerification(q('SELECT * FROM users WHERE id=?').get(u.id), `start getting new ${CFG.siteName} deals by email`);
-    return waSay(u, phone, CFG.requireVerified ? `Thanks. We sent a link to ${em}. Open it and deals will reach your inbox too.` : `Thanks. New deals will reach ${em} too.`);
+    if (CFG.confirmForEmail) sendVerification(q('SELECT * FROM users WHERE id=?').get(u.id), `start getting new ${CFG.siteName} deals by email`);
+    return waSay(u, phone, CFG.confirmForEmail ? `Thanks. We sent a link to ${em}. Open it and deals will reach your inbox too.` : `Thanks. New deals will reach ${em} too.`);
   }
   if (!text) return waSay(u, phone, 'I can only read text messages. Type your question, or TEAM for a person.');
   if (q("SELECT COUNT(*) c FROM wa_messages WHERE user_id=? AND direction='out' AND created_at > datetime('now','-1 day')").get(u.id).c >= 60) return;
